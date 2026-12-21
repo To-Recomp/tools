@@ -117,12 +117,26 @@ Built from the generated project (above). Loads the same plain NCSD/NCCH the cod
 
 SVCs implemented (arguments and results as the 3dbrew register tables): `ControlMemory` (commit, free, protect; heap and linear heap), `QueryMemory`, `ExitProcess`, `CreateThread` (a host thread per guest thread, own TLS slot), `ExitThread`, `SleepThread`, `CreateMutex`, `ReleaseMutex`, `CreateSemaphore`, `ReleaseSemaphore`, `CreateEvent` (one-shot, sticky, pulse), `SignalEvent`, `ClearEvent`, `CreateAddressArbiter`, `ArbitrateAddress` (signal, wait-if-less-than, decrement-and-wait, with and without timeout), `GetResourceLimit` (the current process only), `GetResourceLimitLimitValues`, `GetResourceLimitCurrentValues` (the limits are the host's choice, 64 MiB commit and generous object counts; the current values are real: bytes committed, live threads, live handles of each kind), `DuplicateHandle`, `CloseHandle`, `WaitSynchronization1`, `WaitSynchronizationN` (any and all), `GetSystemTick` (host clock scaled to 268.111856 MHz), `GetThreadId`, `OutputDebugString`, `Break`, `ConnectToPort`, `SendSyncRequest`. Every other SVC is a fault that names it and prints `r0-r4` (or is answered with an error under `--lenient`).
 
-Services are **not** emulated. `ConnectToPort("srv:")` succeeds and `srv:RegisterClient` is acknowledged so that a title goes on to ask for services by name; everything else is reported and refused:
+Services are answered by `ctrhle` (below). `svcConnectToPort` serves `srv:` and `err:f`; any other port name is `3ds-run: service not implemented: <name> (svcConnectToPort)` with result `0xD88007FA`. `--save-dir DIR` is the host directory of the save-data archive; `--trace` also logs every IPC request and reply. At exit 3ds-run logs `hle: summary ...`: the services and commands the title requested, in the order of their first request, with counts. Exit status 71: the title called `err:f ThrowFatalError`.
 
-- `svcConnectToPort` of any other name: `3ds-run: service not implemented: <name> (svcConnectToPort)` and result `0xD88007FA`;
-- `svcSendSyncRequest` on the `srv:` session (other than RegisterClient), reported with the command header and the request words: `service not implemented: srv: GetServiceHandle "fs:USER" (svcSendSyncRequest) command header 00050100 (command 0x0005, 4 normal + 0 translate words): ...`, and the reply in the command buffer carries result `0xD88007FA`.
+## Service HLE (ctrhle)
 
-That log is the to-do list for service HLE: run the title, read which services it asks for, in order.
+`hle/`, a library that knows neither the runtime nor a game: it talks to the process through the `Env` interface (guest memory, kernel objects, events) and is driven in the tests by synthetic IPC command buffers. Command ids and parameters follow the 3dbrew pages of each service. `Hle::handle_request` reads the command buffer at TLS+0x80, dispatches by command id and writes the reply; an unknown command is logged and answered with `0xD900182F` (invalid command header); the first request of every command is logged.
+
+| service | what is real | what is not |
+| --- | --- | --- |
+| `srv:` | RegisterClient (required before GetServiceHandle, else `0xD8E06406`), GetServiceHandle with name length (`0xD9006405`) and embedded NUL (`0xD9006407`) checks, the title's service access list (`Title::allowed_services`), EnableNotification semaphore, Subscribe/Unsubscribe/ReceiveNotification/PublishToSubscriber, IsServiceRegistered | RegisterService/RegisterPort. A service that does not exist here (`soc:U`, `nwm::*`, `news:*`, ...) answers `0xD8E06406` and logs `service unavailable` |
+| `APT:U/S/A` | GetLockHandle, Initialize (notification and resume events), Enable, Receive/GlanceParameter, SendParameter to itself, InquireNotification, NotifyToWait, CPU time limit, startup argument, PrepareToCloseApplication/CloseApplication; the state machine Idle, Initialized, Enabled (Wakeup parameter queued, resume event signalled), Running (Wakeup received), Closing | library/system applets, jumps, sleep, shared font (answers not supported), AppletUtility (undocumented: input logged, output zero) |
+| `err:f` | ThrowFatalError: the error (type, result with level/summary/module/description, pc, message or exception registers) is logged and the process stops, exit status 71 | the error screen |
+| `fs:USER` | Initialize, OpenFile, OpenFileDirectly, OpenArchive, CloseArchive, CreateFile, DeleteFile, CreateDirectory, FormatSaveData, file Read/Write/GetSize/SetSize/Close; archive SelfNCCH: RomFS (level 3 of the IVFC image, as fs shows it) and ExeFS files from the player's plain NCCH; archive SaveData: a host directory (`--save-dir`), unformatted until FormatSaveData (`0xC8804464`) | OpenDirectory (not supported), every other archive (`0xC8804465` not mounted; SDMC `0xC8804482` media not found) |
+| `hid:USER` | GetIPCHandles, the shared memory block and five events, pad entry header updated at every frame | all input is neutral; no touch, accelerometer or gyroscope data |
+| `gsp::Gpu` | AcquireRight/ReleaseRight, RegisterInterruptRelayQueue with the shared memory (interrupt queues, framebuffer info taken over each frame, GX command queue), TriggerCmdReqQueue, FlushDataCache, WriteHWRegs/ReadHWRegs (a register file), SetBufferSwap, PDC0/PDC1 at 60 Hz, PSC0/PSC1/PPF/P3D/DMA answers to the GX commands | what the commands do: every GX command (RequestDma, ProcessCommandList, MemoryFill, DisplayTransfer, TextureCopy, FlushCacheRegions) is logged with its parameters and acknowledged; nothing is filled, copied, drawn or shown |
+| `cfg:u` | region from the product code, language, a few config blocks, system model | other blocks answer an error; the console-unique hash is derived from the program id |
+| `ptm:u`, `ac:u`, `ndm:u` | battery full, charger in, shell open; no network connection; nothing to suspend | |
+| `dsp::DSP` | events, semaphores, the audio pipe handshake (Initialize answered with 15 structure addresses, DSP memory mapped at `0x1FF00000`), a frame counter in the first structure | stub: LoadComponent says loaded, no DSP code runs, no audio |
+| `y2r:u` | answers the service name; no command | everything |
+
+Results follow the 3dbrew error code layout (`mk_result`). Tests: `test_hle` (every service through synthetic command buffers, 3ds-run end to end in `arm11_host_hle_*`).
 
 ## Tests
 
@@ -173,14 +187,14 @@ Code generation and runtime:
 
 3ds-run:
 
-- One process, no scheduler: guest priorities and processor ids are ignored, threads are host threads that run in parallel. Handle values, result codes of error paths other than those named in the source, and the `WaitSynchronizationN` wait-all index are approximations of the kernel's. No timers, address arbiters, shared memory blocks, `MapMemory`, process or resource limit objects, and no `svcSendSyncRequest` to anything but the `srv:` stub.
+- One process, no scheduler: guest priorities and processor ids are ignored, threads are host threads that run in parallel. Handle values, result codes of error paths other than those named in the source, and the `WaitSynchronizationN` wait-all index are approximations of the kernel's. No kernel timers, `MapMemory`, or process objects; shared memory blocks are only those the services hand out (`svcMapMemoryBlock`).
 - The configuration page is zero except the application memory type and size (64 MiB); the shared page is zero. A title that reads the firmware or kernel version gets 0.
 - Memory limits of the application are not enforced (the heap and linear heap are unbounded).
 - Initial registers are all zero: the real loader passes none that this host knows of.
 
-## What the next phase needs (services, GPU, audio)
+## What the next phase needs (GPU, audio)
 
-- Service HLE for what the title asks (run `3ds-run` and read the `service not implemented` lines: the next phase's to-do list), starting with `srv:` itself (GetServiceHandle, notifications), `fs:USER` (RomFS and save data through the host file system), `apt:`, `hid:`, `gsp::Gpu`, `cfg:`, `ac:`, `dsp::DSP`, as they appear.
-- The memory blocks the services hand out (shared memory for `hid:`, `gsp::Gpu` and `dsp::DSP`) and the address arbiter (`svcArbitrateAddress`, used by lock implementations), timers, `svcDuplicateHandle`.
-- GPU: the PICA200 command processor and shaders (a host graphics API behind GSP), the LCD framebuffers; audio: the DSP.
-- Missed functions: an interpreter fallback or more discovery for the dispatcher faults the analysis leaves.
+- GPU: the PICA200 command processor (ProcessCommandList buffers, shaders), memory fill, display transfer and texture copy, a host graphics API, the LCD framebuffers.
+- Audio: the DSP program's behaviour (source configuration and status structures, the mixer) behind `dsp::DSP`.
+- The services the title asks next (run `3ds-run` and read `hle: first request` / `service unavailable` lines).
+- Missed functions: there is still no interpreter fallback (ADR 0003); a dispatcher fault names the address.
