@@ -91,6 +91,7 @@ int main(int argc, char** argv) {
         std::printf("functions: %" PRIu64 ", instructions: %" PRIu64 ", files: %" PRIu64 "\n", r.stats.functions, r.stats.instructions, r.stats.files);
         std::printf("jump tables as switch: %" PRIu64 ", calls through mov lr,pc: %" PRIu64 ", function-to-function transfers: %" PRIu64 ", untranslatable addresses: %" PRIu64 "\n",
                     r.stats.switches, r.stats.lr_calls, r.stats.tail_nodes, r.stats.stubs);
+        std::printf("regions: %" PRIu64 " (%" PRIu64 " functions with architectural control flow)\n", r.stats.regions, r.stats.region_functions);
     } catch (const std::exception& e) {
         std::fprintf(stderr, "arm11-gen: %s\n", e.what());
         return 1;

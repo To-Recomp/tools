@@ -85,10 +85,10 @@ public:
     std::string function(const Function& f, uint64_t& count) {
         nodes_.clear();
         used_.clear();
-        conts_.clear();
+        region_ = false;
         entry_ = f.addr;
         entry_thumb_ = f.thumb;
-        walk(f);
+        walk({&f});
         std::vector<std::pair<uint32_t, std::string>> bodies;
         bodies.reserve(nodes_.size());
         count = 0;
@@ -109,6 +109,58 @@ public:
         return out;
     }
 
+    // True when the function's code sets LR to an address inside itself that shared code returns to (the C++ call/return model of
+    // ADR 0002 cannot express that): such functions are emitted in regions.
+    bool irregular(const Function& f) {
+        if (f.thumb) return false;
+        const GenStats saved = st_;  // the probe walk counts stubs and tail nodes again
+        nodes_.clear();
+        used_.clear();
+        region_ = false;
+        entry_ = f.addr;
+        walk({&f});
+        st_ = saved;
+        return irregular_;
+    }
+
+    // One C++ function for a group of functions, with architectural control flow: PC and LR are values, every instruction of the group is
+    // a label, calls inside the group are jumps, returns and indirect branches jump to `np` through a switch over all addresses.
+    // Leaving the region: `np` equals the return address of the C++ caller (return), or a function outside (it runs as a tail transfer
+    // and the region goes on where it returned to, Cpu::rv).
+    std::string region(const std::vector<const Function*>& group, unsigned id, uint64_t& count) {
+        nodes_.clear();
+        used_.clear();
+        members_.clear();
+        for (const Function* f : group) members_.insert(f->addr);
+        region_ = true;
+        entry_ = group.front()->addr;
+        walk(group);
+        std::vector<std::pair<uint32_t, std::string>> bodies;
+        count = 0;
+        for (auto it = nodes_.begin(); it != nodes_.end(); ++it) {
+            auto nx = std::next(it);
+            const uint32_t next_addr = nx == nodes_.end() ? 0xFFFFFFFFu : nx->first;
+            bodies.emplace_back(it->first, node_body(it->first, it->second, next_addr));
+            if (it->second.kind == Node::Code) count++;
+        }
+        for (const auto& kv : nodes_) used_.insert(kv.first);  // every instruction is a case of the dispatch switch
+        std::string out = S("static void rg_%04u(Cpu& c, uint32_t np) {\n    goto Ldispatch;\n", id);
+        for (auto& b : bodies) {
+            if (used_.count(b.first)) out += S("L%08x:;\n", b.first);
+            out += b.second;
+        }
+        out += "Ldispatch:;\n    poll(c);\n    switch (np) {\n";
+        for (const auto& kv : nodes_) out += S("        case %s: goto L%08x;\n", hex(kv.first | (kv.second.thumb ? 1u : 0u)).c_str(), kv.first);
+        out += "        default: break;\n    }\n";
+        out += "    if (np == c.ra[c.depth - 1]) {\n        c.rv = np;\n        return;\n    }\n";
+        out += "    tail_key(c, np);\n    np = c.rv;\n    goto Ldispatch;\n}\n\n";
+        for (const Function* f : group)
+            out += S("void %s(Cpu& c) {\n    enter(c, %s);\n    rg_%04u(c, %s);\n}\n\n", fn_name(f->addr, f->thumb).c_str(), hex(f->addr).c_str(), id, hex(f->addr).c_str());
+        st_.regions++;
+        st_.region_functions += group.size();
+        return out;
+    }
+
 private:
     const Image& img_;
     const Analysis& an_;
@@ -117,7 +169,9 @@ private:
     std::map<uint32_t, JumpTable> tables_;
     std::map<uint32_t, Node> nodes_;
     std::set<uint32_t> used_;
-    std::set<uint32_t> conts_;  // addresses LR is set to inside the function: shared code returns to them
+    bool region_ = false;             // emitting a region: functions whose control flow is architectural (see region())
+    bool irregular_ = false;          // the walk met a branch with LR set to code inside the function
+    std::set<uint32_t> members_;      // region: entry addresses of its functions
     uint32_t entry_ = 0;
     bool entry_thumb_ = false;
 
@@ -148,8 +202,10 @@ private:
         st_.stubs++;
     }
 
-    void walk(const Function& f) {
-        std::vector<std::pair<uint32_t, bool>> work{{f.addr, f.thumb}};
+    void walk(const std::vector<const Function*>& fns) {
+        irregular_ = false;
+        std::vector<std::pair<uint32_t, bool>> work;
+        for (const Function* f : fns) work.emplace_back(f->addr, f->thumb);
         while (!work.empty()) {
             auto [a, th] = work.back();
             work.pop_back();
@@ -159,7 +215,7 @@ private:
                     stub(a, th, "outside the executable segment");
                     break;
                 }
-                if (a != entry_) {
+                if (region_ ? members_.count(a) == 0 : a != entry_) {
                     auto it = an_.functions.find(a);
                     if (it != an_.functions.end() && it->second.thumb == th) {
                         Node n;
@@ -192,8 +248,8 @@ private:
                 const bool lr_call = an_.lr_calls.count(a) != 0;
                 auto lc = an_.lr_conts.find(a);
                 if (lc != an_.lr_conts.end() && !th) {
-                    conts_.insert(lc->second);
-                    work.emplace_back(lc->second, false);
+                    irregular_ = true;
+                    if (region_) work.emplace_back(lc->second, false);
                 }
                 if (in.flow == Flow::Branch && !lr_call) {
                     if (in.has_target) work.emplace_back(in.target, in.target_thumb);
@@ -229,7 +285,9 @@ private:
         std::string out;
         switch (n.kind) {
             case Node::Stub: return S("    fell_off(c, %s, \"%s\");\n", hex(at).c_str(), n.msg.c_str());
-            case Node::FnTail: return indent(tail(S("%s(c);\n", fn_name(n.target, n.thumb).c_str())));
+            case Node::FnTail:
+                if (region_) return S("    tail_key(c, %s);\n    np = c.rv;\n    goto Ldispatch;\n", hex(n.target | (n.thumb ? 1u : 0u)).c_str());
+                return S("    %s(c);\n    return;\n", fn_name(n.target, n.thumb).c_str());
             case Node::Code: break;
         }
         const Insn& in = n.in;
@@ -319,48 +377,42 @@ private:
 
     std::string call_to(const Insn& in, uint32_t target, bool target_thumb, bool set_lr) {
         std::string s;
-        if (set_lr) s += S("c.r[14] = %s;\n", hex(in.thumb ? (in.addr + in.size) | 1 : in.addr + in.size).c_str());
+        const std::string ret_addr = hex(in.thumb ? (in.addr + in.size) | 1 : in.addr + in.size);
+        if (set_lr) s += S("c.r[14] = %s;\n", ret_addr.c_str());
+        if (region_ && !target_thumb && members_.count(target)) {  // inside the region a call is a jump: LR is just a register
+            if (target <= in.addr) s += "poll(c);\n";
+            return s + S("goto %s;\n", label(target).c_str());
+        }
         auto it = an_.functions.find(target);
         if (it != an_.functions.end() && it->second.thumb == target_thumb) s += S("call(c, %s);\n", fn_name(target, target_thumb).c_str());
         else s += S("icall_key(c, %s);\n", hex(target | (target_thumb ? 1 : 0)).c_str());
+        // the callee may have returned somewhere else than the next instruction (it popped a frame that held another address)
+        if (region_) s += S("if (c.rv != %s) {\nnp = c.rv;\ngoto Ldispatch;\n}\n", ret_addr.c_str());
         return s;
     }
 
-    // A return to `value`. The function returns to its C++ caller, unless LR holds an address inside the function (shared code reached
-    // with LR set by `add lr,pc,#n`): then execution goes on there.
+    // A return to `value`. Normally the function returns to its C++ caller and records where it went (Cpu::rv: a callee that popped a
+    // frame returns somewhere else than LR, which only a region can follow). In a region the return is a jump to the address.
     std::string ret(const std::string& value) {
-        if (conts_.empty()) return S("c.rv = %s;\nreturn;\n", value.c_str());
-        std::string s = S("{\nuint32_t rt = %s;\nif (rt != c.ra[c.depth - 1]) {\nswitch (rt) {\n", value.c_str());
-        for (uint32_t a : conts_)
-            if (nodes_.count(a)) s += S("case %s: goto %s;\n", hex(a).c_str(), label(a).c_str());
-        s += "default: break;\n}\n}\nc.rv = rt;\nreturn;\n}\n";
-        return s;
+        if (region_) return S("np = key_of(%s);\ngoto Ldispatch;\n", value.c_str());
+        return S("c.rv = %s;\nreturn;\n", value.c_str());
     }
 
-    // A transfer of control that ends the function: `call` runs the target, whose return goes to LR. In a function with LR continuations
-    // that LR may be one of them, so the return after the target is a return to the LR the transfer started with.
-    std::string tail(const std::string& call) {
-        if (conts_.empty()) return call + "return;\n";
-        return "{\n" + call + ret("c.rv") + "}\n";
-    }
+    // A transfer of control that ends the function: `call` runs the target, whose return is ours.
+    std::string tail(const std::string& call) { return call + "return;\n"; }
 
     // Indirect transfer of control to `value`. interwork: bit 0 selects the state (BX, LDR/LDM to PC); otherwise the state is kept.
     // is_call: LR is already set, run the target as a nested call and continue. Else the transfer ends the instruction.
     std::string indirect(const Insn& in, const std::string& value, bool interwork, bool is_call) {
         std::string s;
         const std::string key = interwork ? S("key_of(%s)", value.c_str()) : in.thumb ? S("key_thumb(%s)", value.c_str()) : S("key_arm(%s)", value.c_str());
+        if (region_) return S("np = %s;\ngoto Ldispatch;\n", key.c_str());  // LR is set, if the code sets it: nothing else to do
         s += S("uint32_t t = %s;\n", key.c_str());
         if (is_call) {
             s += "icall_key(c, t);\n";
             return s;
         }
         auto tab = tables_.find(in.addr);
-        auto lc = an_.lr_conts.find(in.addr);
-        if (tab == tables_.end() && lc != an_.lr_conts.end() && !in.thumb) {
-            // LR holds an address inside this function: the target is a function that returns there
-            s += S("icall_key(c, t);\ngoto %s;\n", label(lc->second).c_str());
-            return s;
-        }
         if (tab != tables_.end()) {
             const JumpTable& jt = tab->second;
             std::set<uint32_t> keys;
@@ -685,7 +737,8 @@ private:
                 code += call_to(in, in.target, in.target_thumb, true);
                 return;
             case Op::BlxReg:
-                code += S("uint32_t t = key_of(%s);\nc.r[14] = %s;\nicall_key(c, t);\n", R(in, in.rm).c_str(), hex(in.thumb ? (in.addr + in.size) | 1 : in.addr + in.size).c_str());
+                if (region_) code += S("np = key_of(%s);\nc.r[14] = %s;\ngoto Ldispatch;\n", R(in, in.rm).c_str(), hex(in.thumb ? (in.addr + in.size) | 1 : in.addr + in.size).c_str());
+                else code += S("uint32_t t = key_of(%s);\nc.r[14] = %s;\nicall_key(c, t);\n", R(in, in.rm).c_str(), hex(in.thumb ? (in.addr + in.size) | 1 : in.addr + in.size).c_str());
                 return;
             default:  // Bx, Bxj
                 if (in.flow == Flow::Return) {
@@ -842,12 +895,35 @@ GenResult generate(const Image& img, const Analysis& an, const GenOptions& opt, 
         unit.clear();
         unit_insns = 0;
     };
+    // Functions the C++ call model cannot express go in regions: runs of them (entries less than kRegionGap apart) form one region.
+    constexpr uint32_t kRegionGap = 0x2000;
+    std::map<uint32_t, unsigned> region_of;                // function address -> region id
+    std::map<unsigned, std::vector<const Function*>> regions;
+    {
+        const Function* prev = nullptr;
+        unsigned id = 0;
+        for (const auto& kv : an.functions) {
+            if (!gen.irregular(kv.second)) continue;
+            if (prev && kv.first - prev->addr > kRegionGap) id++;
+            region_of[kv.first] = id;
+            regions[id].push_back(&kv.second);
+            prev = &kv.second;
+        }
+    }
+    std::set<unsigned> emitted;
     for (const auto& kv : an.functions) {
         uint64_t n = 0;
-        unit += gen.function(kv.second, n);
+        auto ro = region_of.find(kv.first);
+        if (ro != region_of.end()) {
+            if (!emitted.insert(ro->second).second) continue;  // the whole region was emitted with its first function
+            unit += gen.region(regions[ro->second], ro->second, n);
+            res.stats.functions += regions[ro->second].size();
+        } else {
+            unit += gen.function(kv.second, n);
+            res.stats.functions++;
+        }
         unit_insns += n;
         res.stats.instructions += n;
-        res.stats.functions++;
         if (unit_insns >= opt.insns_per_file) flush();
     }
     flush();

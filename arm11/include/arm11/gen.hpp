@@ -31,6 +31,7 @@ struct GenStats {
     uint64_t lr_calls = 0;       // mov lr,pc idiom calls
     uint64_t tail_nodes = 0;     // places where a function runs into / branches to another function
     uint64_t stubs = 0;          // addresses the walk reached that cannot be translated (data, undecodable, not analysed)
+    uint64_t regions = 0, region_functions = 0;  // groups of functions emitted with architectural control flow, and the functions in them
     uint64_t files = 0;
 };
 

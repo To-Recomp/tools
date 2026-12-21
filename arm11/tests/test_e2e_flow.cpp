@@ -171,6 +171,7 @@ int main() {
         CHECK_EQ(prog.gen.stats.stubs, uint64_t(1));  // the word after the call in call_noreturn
         CHECK(prog.gen.stats.switches >= 4);          // the three table shapes and the long one
         CHECK(prog.gen.stats.lr_calls >= 4);
+        CHECK_EQ(prog.gen.stats.regions, uint64_t(1));  // lr_pair, lr_far, lr_shared, lr_shared_tail, lr_pop_cont are laid out within the gap
         if (variant == 1) CHECK(prog.gen.files.size() > 5);
         check_programs(prog, variant == 1);
     }
