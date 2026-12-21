@@ -1,0 +1,119 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// PICA200 GPU, in software (3dbrew "GPU/Internal Registers", "GPU/Command Lists", GX commands). Project-agnostic: it works on physical addresses through
+// `PhysicalMemory` and knows nothing about processes, GSP or a title.
+//
+// What is implemented: the command list interpreter (register writes with byte masks, consecutive-write groups, nested command buffers), the
+// vertex pipeline (attribute loaders and formats, fixed attributes, index buffers, vertex shader in software with `pica_shader.hpp`, output
+// semantic map), primitive assembly (list, strip, fan), near-plane clipping, viewport transform, a scanline rasterizer with perspective-correct
+// attributes, three texture units (nearest filtering, all 2D formats incl. ETC1/ETC1A4, wrap modes, border colour), the six texture environment
+// stages with the combiner buffer, alpha test, stencil and depth test (D16/D24/D24S8), blending, logic ops and the write masks into the tiled colour
+// and depth buffers, and the GX memory fill, display transfer and texture copy.
+//
+// Not implemented (said by a log line when a command list asks for it): geometry shaders, fragment lighting, procedural textures, fog, gas and
+// shadow rendering, cube and projective texture types (treated as 2D), linear/mipmap filtering, LOD, texture units 1-2 coordinate quirks, clip planes
+// beyond near, the 24-bit float rounding, per-draw timing and hardware error behaviour (a command that would hang the GPU is skipped).
+#pragma once
+#include <cstdint>
+#include <functional>
+#include <map>
+#include <string>
+#include <vector>
+
+#include "ctrhle/pica_shader.hpp"
+
+namespace ctrhle::pica {
+
+class PhysicalMemory {
+public:
+    virtual ~PhysicalMemory() = default;
+    virtual bool read(uint32_t paddr, void* dst, uint32_t n) = 0;
+    virtual bool write(uint32_t paddr, const void* src, uint32_t n) = 0;
+};
+
+// Colour formats of display transfers and the LCD framebuffers (numbering of the transfer flags).
+enum class PixelFormat : uint8_t { RGBA8 = 0, RGB8 = 1, RGB565 = 2, RGB5A1 = 3, RGBA4 = 4 };
+uint32_t bytes_per_pixel(PixelFormat f);
+
+struct Rgba {
+    uint8_t r = 0, g = 0, b = 0, a = 0;
+};
+Rgba decode_pixel(PixelFormat f, const uint8_t* p);
+void encode_pixel(PixelFormat f, Rgba c, uint8_t* p);
+// Offset of pixel (x, y) in 8x8 Morton tiles of a surface `width` pixels wide with `bpp` bytes per pixel.
+uint32_t tiled_offset(uint32_t x, uint32_t y, uint32_t width, uint32_t bpp);
+
+struct MemoryFill {  // physical addresses, end exclusive
+    uint32_t start = 0, end = 0, value = 0;
+    bool fill24 = false, fill32 = false;
+};
+struct DisplayTransfer {
+    uint32_t src = 0, dst = 0;
+    uint32_t in_width = 0, in_height = 0, out_width = 0, out_height = 0;
+    uint32_t flags = 0;  // bit 0 flip, 1 linear input, 2 crop, 3 texture copy, 5 no swizzle, 8-10 input format, 12-14 output format, 24-25 scaling
+};
+struct TextureCopy {
+    uint32_t src = 0, dst = 0, size = 0, in_width = 0, in_gap = 0, out_width = 0, out_gap = 0;  // widths and gaps in 16-byte units
+};
+
+struct Stats {
+    uint64_t lists = 0, register_writes = 0, draws = 0, indexed_draws = 0, vertices = 0, triangles = 0, triangles_clipped = 0, fragments = 0;
+    uint64_t shader_invocations = 0, shader_steps = 0, shader_faults = 0;
+    uint64_t fills = 0, display_transfers = 0, texture_copies = 0;
+    uint64_t texture_reads = 0;
+    std::map<std::string, uint64_t> unsupported;  // feature name -> times a draw asked for it
+};
+
+// An image read back from an LCD framebuffer.
+struct Image {
+    uint32_t width = 0, height = 0;
+    uint32_t address = 0, stride = 0, format = 0;  // where it was read from (set by Hle::screenshot)
+    std::vector<uint8_t> rgba;  // width * height * 4
+};
+// Reads a screen of the LCD: `width` x `height` pixels as displayed (the framebuffer is stored column by column, bottom pixel first).
+bool read_lcd_framebuffer(PhysicalMemory& mem, uint32_t paddr, PixelFormat f, uint32_t stride, uint32_t width, uint32_t height, Image& out);
+
+class Gpu {
+public:
+    Gpu(PhysicalMemory& mem, std::function<void(const std::string&)> log);
+    ~Gpu();
+    Gpu(const Gpu&) = delete;
+    Gpu& operator=(const Gpu&) = delete;
+
+    void memory_fill(const MemoryFill& f);
+    void display_transfer(const DisplayTransfer& t);
+    void texture_copy(const TextureCopy& t);
+    // Runs the command list at `paddr` of `bytes` bytes.
+    void process_command_list(uint32_t paddr, uint32_t bytes);
+
+    // One register write as a command list entry does it: `mask` selects bytes (bit n = byte n).
+    void write_register(uint32_t index, uint32_t value, uint32_t byte_mask = 0xF);
+    // Log every draw (target, viewport, vertices, textures, blending) and every command list.
+    void set_verbose(bool v) { verbose_ = v; }
+    uint32_t reg(uint32_t index) const { return index < kNumRegs ? regs_[index] : 0; }
+    const Stats& stats() const { return stats_; }
+    const ShaderSetup& vertex_shader() const { return vs_; }
+
+    static constexpr uint32_t kNumRegs = 0x300;
+
+private:
+    struct Impl;
+    Impl* impl_ = nullptr;
+    PhysicalMemory& mem_;
+    std::function<void(const std::string&)> log_;
+    uint32_t regs_[kNumRegs] = {};
+    ShaderSetup vs_;
+    Stats stats_;
+    uint32_t uniform_index_ = 0, uniform_count_ = 0, uniform_buf_[4] = {};
+    uint32_t program_offset_ = 0, swizzle_offset_ = 0;
+    uint32_t default_attr_index_ = 0, default_count_ = 0, default_buf_[4] = {};
+    Vec4 default_attr_[16];
+    uint32_t depth_ = 0;
+    bool verbose_ = false;
+    std::map<std::string, bool> reported_;
+
+    void on_write(uint32_t index, uint32_t value);
+    void draw(bool indexed);
+    void note_unsupported(const char* what);
+};
+
+}  // namespace ctrhle::pica

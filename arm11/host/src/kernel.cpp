@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "kernel.hpp"
 
+#include "ctrhle/png.hpp"
+
 #include <algorithm>
 #include <cinttypes>
 #include <cstdarg>
@@ -46,6 +48,7 @@ Kernel::Kernel(rt::System& sys, const arm11::Executable& exe, const rt::Program&
     cfg.title.exefs = exe.exefs;
     cfg.title.save_dir = opt.save_dir;
     cfg.vblank_thread = opt.frame_thread;
+    serialize_ = !opt.parallel;
     cfg.trace = sys.trace;
     hle_ = std::make_unique<ctrhle::Hle>(static_cast<ctrhle::Env&>(*this), std::move(cfg));
     install();
@@ -111,6 +114,12 @@ void Kernel::start_main() {
 }
 
 void Kernel::thread_main(std::shared_ptr<Cpu> cpu, uint32_t entry_key, std::shared_ptr<KObject> self) {
+    if (cpu->thread_id < kMaxThreads) tinfo_[cpu->thread_id].cpu = cpu.get();
+    struct Core {
+        Baton* b;
+        explicit Core(Baton* x) : b(x) { if (b) b->lock(); }
+        ~Core() { if (b) b->unlock(); }
+    } core(serialize_ ? &baton_ : nullptr);
     try {
         rt::run_function(*cpu, entry_key);
         if (cpu->thread_id == 0) hostlog(sys_, "the entry function of the main thread returned");
@@ -150,6 +159,10 @@ int Kernel::wait(double timeout_s) {
     if (timeout_s > 0) {
         if (!cv_.wait_for(lk, std::chrono::duration<double>(timeout_s), done)) {
             hostlog(sys_, "timeout after %g s", timeout_s);
+            lk.unlock();
+            dump_threads();
+            dump_arbiters();
+            lk.lock();
             exit_requested_ = true;
             exit_code_ = 124;
             sys_.stop = true;
@@ -161,13 +174,91 @@ int Kernel::wait(double timeout_s) {
     return exit_code_;
 }
 
+void Kernel::dump_threads() {
+    for (uint32_t t = 0; t < kMaxThreads; t++) {
+        ThreadInfo& ti = tinfo_[t];
+        Cpu* cpu = ti.cpu;
+        if (!cpu) continue;
+        std::string waiting;
+        {
+            std::lock_guard<std::mutex> g(mu_);
+            waiting = ti.waiting;
+        }
+        const uint32_t svc = ti.svc;
+        std::string line = "thread " + std::to_string(t) + ": ";
+        if (ti.in_svc && svc != 0xFFFF) {
+            char b[96];
+            std::snprintf(b, sizeof b, "in svc 0x%02x %s (r0=%08x r1=%08x r2=%08x)", svc, svc_name(svc), ti.args[0].load(), ti.args[1].load(), ti.args[2].load());
+            line += b;
+            if (!waiting.empty() && (svc == 0x24 || svc == 0x25)) line += " waiting on " + waiting;
+        } else {
+            char b[64];
+            std::snprintf(b, sizeof b, "running guest code (last svc 0x%02x %s, %llu svcs)", svc, svc == 0xFFFF ? "-" : svc_name(svc), static_cast<unsigned long long>(ti.svcs.load()));
+            line += b;
+        }
+        hostlog(sys_, "%s%s", line.c_str(), rt::guest_backtrace(*cpu).c_str());
+    }
+}
+
+void Kernel::dump_arbiters() {
+    std::lock_guard<std::mutex> g(mu_);
+    for (auto& h : handles_) {
+        if (h.second->type != KObject::Arbiter) continue;
+        for (auto& w : h.second->waiters) {
+            uint32_t word = 0;
+            sys_.mem.read(w->addr, &word, 4);
+            hostlog(sys_, "arbiter 0x%x: thread %u waits on 0x%08x (word %d)%s", h.first, w->thread, w->addr, int32_t(word), w->woken ? ", already woken" : "");
+        }
+    }
+}
+
 void Kernel::log_service_summary() {
+    hostlog(sys_, "hle: %s", hle_->gpu_summary().c_str());
     std::string last;
     for (const auto& r : hle_->requests()) {
         if (r.service != last) hostlog(sys_, "hle: summary service %s", r.service.c_str());
         last = r.service;
         hostlog(sys_, "hle: summary   0x%04x %s x%llu", r.id, r.name.empty() ? "(not implemented)" : r.name.c_str(), static_cast<unsigned long long>(r.count));
     }
+}
+
+bool Kernel::screenshot(const std::string& file) {
+    std::string stem = file;
+    if (stem.size() > 4 && stem.compare(stem.size() - 4, 4, ".png") == 0) stem.resize(stem.size() - 4);
+    bool any = false;
+    for (uint32_t screen = 0; screen < 2; screen++) {
+        ctrhle::pica::Image img;
+        if (!hle_->screenshot(screen, img)) {
+            hostlog(sys_, "screenshot: the %s screen has no framebuffer yet", screen ? "bottom" : "top");
+            continue;
+        }
+        const std::string path = stem + (screen ? "-bottom.png" : "-top.png");
+        size_t lit = 0;
+        for (size_t i = 0; i < img.rgba.size(); i += 4) lit += (img.rgba[i] | img.rgba[i + 1] | img.rgba[i + 2]) != 0;
+        if (!ctrhle::write_png(path, img.width, img.height, img.rgba.data())) {
+            hostlog(sys_, "screenshot: cannot write %s", path.c_str());
+            continue;
+        }
+        hostlog(sys_, "screenshot: %s %ux%u from 0x%08x (stride %u, format 0x%x), %.1f%% of the pixels are not black", path.c_str(), img.width, img.height, img.address, img.stride, img.format,
+                100.0 * double(lit) / double(img.width * img.height));
+        any = true;
+    }
+    return any;
+}
+
+void Kernel::peek(uint32_t addr, uint32_t words) {
+    std::string line;
+    char b[16];
+    for (uint32_t i = 0; i < words; i++) {
+        uint32_t v = 0;
+        if (!sys_.mem.read(addr + 4 * i, &v, 4)) {
+            line += " --------";
+            continue;
+        }
+        std::snprintf(b, sizeof b, " %08x", v);
+        line += b;
+    }
+    hostlog(sys_, "peek 0x%08x:%s", addr, line.c_str());
 }
 
 // ---- handles and waiting ------------------------------------------------------------------------------------------------
@@ -182,6 +273,12 @@ uint32_t Kernel::add(std::shared_ptr<KObject> o) {
     std::lock_guard<std::mutex> g(mu_);
     const uint32_t h = next_handle_;
     next_handle_ += 4;
+    if (o->name.empty()) {  // guest-created objects are named by their handle, for the wait trace
+        static const char* kinds[] = {"mutex", "semaphore", "event", "thread", "session", "arbiter", "resource limit", "shared memory", "timer"};
+        char b[48];
+        std::snprintf(b, sizeof b, "guest %s 0x%x", kinds[o->type], h);
+        o->name = b;
+    }
     handles_[h] = std::move(o);
     return h;
 }
@@ -192,6 +289,7 @@ bool Kernel::signaled(const KObject& o, uint32_t tid, uint64_t snapshot) const {
         case KObject::Semaphore: return o.count > 0;
         case KObject::Event: return o.reset == 2 ? o.pulse_gen != snapshot : o.signaled;
         case KObject::Thread: return o.finished;
+        case KObject::Timer: return o.signaled;
         case KObject::Session:
         case KObject::Arbiter:
         case KObject::ResourceLimit:
@@ -200,11 +298,25 @@ bool Kernel::signaled(const KObject& o, uint32_t tid, uint64_t snapshot) const {
     return false;
 }
 
+void Kernel::update_timer(KObject& o) {
+    if (o.type != KObject::Timer || !o.timer_active) return;
+    const auto now = std::chrono::steady_clock::now();
+    if (now < o.timer_next) return;
+    o.signaled = true;
+    if (o.timer_interval_ns > 0) {
+        const int64_t late = std::chrono::duration_cast<std::chrono::nanoseconds>(now - o.timer_next).count();
+        o.timer_next += std::chrono::nanoseconds((late / o.timer_interval_ns + 1) * o.timer_interval_ns);
+    } else {
+        o.timer_active = false;
+    }
+}
+
 void Kernel::acquire(KObject& o, uint32_t tid) {
     switch (o.type) {
         case KObject::Mutex: o.owner = tid, o.lock_count++; break;
         case KObject::Semaphore: o.count--; break;
-        case KObject::Event: if (o.reset == 0) o.signaled = false; break;
+        case KObject::Event:
+        case KObject::Timer: if (o.reset == 0) o.signaled = false; break;
         default: break;
     }
 }
@@ -215,8 +327,22 @@ uint32_t Kernel::wait_objects(Cpu& c, const std::vector<std::shared_ptr<KObject>
     for (auto& o : objs) snap.push_back(o->pulse_gen);
     const bool forever = timeout_ns < 0;
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::nanoseconds(forever ? 0 : timeout_ns);
+    bool has_timer = false;
+    for (auto& o : objs) has_timer = has_timer || o->type == KObject::Timer;
+    if (c.thread_id < kMaxThreads) {
+        std::string what;
+        for (auto& o : objs) what += (what.empty() ? "" : ", ") + o->name;
+        tinfo_[c.thread_id].waiting = what;
+    }
+    if (sys_.trace) {
+        std::string what;
+        for (auto& o : objs) what += (what.empty() ? "" : ", ") + o->name;
+        std::lock_guard<std::mutex> g(sys_.log_mu);
+        std::fprintf(sys_.trace_out, "[t%u] wait%s on %s (timeout %lld ns)\n", c.thread_id, all ? " all" : "", what.c_str(), static_cast<long long>(timeout_ns));
+    }
     for (;;) {
         if (sys_.stop) throw rt::ProcessExit{124};
+        for (auto& o : objs) update_timer(*o);
         if (all) {
             bool ok = true;
             for (size_t i = 0; i < objs.size(); i++) ok = ok && signaled(*objs[i], c.thread_id, snap[i]);
@@ -235,7 +361,7 @@ uint32_t Kernel::wait_objects(Cpu& c, const std::vector<std::shared_ptr<KObject>
         }
         const auto now = std::chrono::steady_clock::now();
         if (!forever && now >= deadline) return kResultTimeout;
-        auto until = now + std::chrono::milliseconds(20);  // wake regularly to notice a stop request
+        auto until = now + std::chrono::milliseconds(has_timer ? 1 : 20);  // wake regularly to notice a stop request (and an expired timer)
         if (!forever && deadline < until) until = deadline;
         cv_.wait_until(lk, until);
     }
@@ -355,6 +481,12 @@ void Kernel::svc_arbitrate_address(Cpu& c) {
     if (type > 4) { c.r[0] = kResultBadEnum; return; }
     if (addr & 3) { c.r[0] = kResultMisaligned; return; }
     std::unique_lock<std::mutex> lk(mu_);
+    if (sys_.trace) {
+        uint32_t w = 0;
+        sys_.mem.read(addr, &w, 4);
+        std::lock_guard<std::mutex> g(sys_.log_mu);
+        std::fprintf(sys_.trace_out, "[t%u] arbitrate 0x%08x type %u value %d (word %d, %zu waiting)\n", c.thread_id, addr, type, value, int32_t(w), arb->waiters.size());
+    }
     if (type == 0) {
         int32_t n = value;
         for (auto& w : arb->waiters)
@@ -366,14 +498,17 @@ void Kernel::svc_arbitrate_address(Cpu& c) {
         c.r[0] = kResultSuccess;
         return;
     }
-    uint32_t word;
-    if (!sys_.mem.read(addr, &word, 4)) { c.r[0] = kResultBadAddress; return; }
-    if (int32_t(word) >= value) { c.r[0] = kResultSuccess; return; }  // nothing to wait for
-    if (type == 2 || type == 4) {
-        const uint32_t dec = word - 1;
-        sys_.mem.write(addr, &dec, 4);
+    // The compare and the decrement are one atomic step against the guest's own LDREX/STREX users of the word (the kernel does them with an
+    // exclusive pair): a plain read and write here would overwrite a concurrent unlock and leave the lock held for ever.
+    uint32_t* hw = sys_.mem.host_word(addr);
+    if (!hw) { c.r[0] = kResultBadAddress; return; }
+    for (;;) {
+        uint32_t word = __atomic_load_n(hw, __ATOMIC_SEQ_CST);
+        if (int32_t(word) >= value) { c.r[0] = kResultSuccess; return; }  // nothing to wait for
+        if (type != 2 && type != 4) break;
+        if (__atomic_compare_exchange_n(hw, &word, word - 1, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) break;
     }
-    auto me = std::make_shared<KObject::Waiter>(KObject::Waiter{addr, false});
+    auto me = std::make_shared<KObject::Waiter>(KObject::Waiter{addr, false, c.thread_id});
     arb->waiters.push_back(me);
     const bool forever = type < 3;
     const int64_t ns = int64_t(pair64(c.r[4], c.r[5]));
@@ -654,6 +789,43 @@ void Kernel::install() {
     };
     h[0x2D] = [this](Cpu& c, uint32_t) { svc_connect_to_port(c); };
     h[0x32] = [this](Cpu& c, uint32_t) { svc_send_sync_request(c); };
+    h[0x1A] = [this](Cpu& c, uint32_t) {  // CreateTimer(reset type in r1) -> r1
+        if (c.r[1] > 2) { c.r[0] = kResultBadEnum; return; }
+        auto o = std::make_shared<KObject>(KObject::Timer);
+        o->reset = int(c.r[1]);
+        c.r[1] = add(o);
+        c.r[0] = kResultSuccess;
+    };
+    h[0x1B] = [this](Cpu& c, uint32_t) {  // SetTimer(handle r0, initial r3:r2 ns, interval r4:r1 ns)
+        auto o = get(c.r[0]);
+        if (!o || o->type != KObject::Timer) { c.r[0] = kResultBadHandle; return; }
+        const int64_t initial = int64_t(pair64(c.r[2], c.r[3])), interval = int64_t(pair64(c.r[1], c.r[4]));
+        if (initial < 0 || interval < 0) { c.r[0] = kResultBadEnum; return; }
+        std::lock_guard<std::mutex> g(mu_);
+        o->timer_active = true;
+        o->timer_next = std::chrono::steady_clock::now() + std::chrono::nanoseconds(initial);
+        o->timer_interval_ns = interval;
+        c.r[0] = kResultSuccess;
+    };
+    h[0x1C] = [this](Cpu& c, uint32_t) {  // CancelTimer
+        auto o = get(c.r[0]);
+        if (!o || o->type != KObject::Timer) { c.r[0] = kResultBadHandle; return; }
+        std::lock_guard<std::mutex> g(mu_);
+        o->timer_active = false;
+        c.r[0] = kResultSuccess;
+    };
+    h[0x1D] = [this](Cpu& c, uint32_t) {  // ClearTimer
+        auto o = get(c.r[0]);
+        if (!o || o->type != KObject::Timer) { c.r[0] = kResultBadHandle; return; }
+        std::lock_guard<std::mutex> g(mu_);
+        o->signaled = false;
+        c.r[0] = kResultSuccess;
+    };
+    h[0x35] = [this](Cpu& c, uint32_t) {  // GetProcessId(handle in r1) -> r1: the one process of this host
+        if (c.r[1] != kHandleCurrentProcess) { c.r[0] = kResultBadHandle; return; }
+        c.r[1] = process_id();
+        c.r[0] = kResultSuccess;
+    };
     h[0x37] = [this](Cpu& c, uint32_t) {  // GetThreadId(handle in r1) -> r1
         std::shared_ptr<KObject> o;
         if (c.r[1] == kHandleCurrentThread) {
@@ -690,6 +862,43 @@ void Kernel::install() {
         c.r[0] = kResultSuccess;
     };
 
+    if (serialize_) {  // the application core is free while a thread sleeps or waits, and a long-running thread is preempted at its slow polls
+        for (unsigned i : {0x0Au, 0x22u, 0x24u, 0x25u}) {  // SleepThread, ArbitrateAddress, WaitSynchronization1/N
+            auto inner = h[i];
+            h[i] = [this, inner](Cpu& c, uint32_t imm) {
+                baton_.unlock();
+                try {
+                    inner(c, imm);
+                } catch (...) {
+                    baton_.lock();
+                    throw;
+                }
+                baton_.lock();
+            };
+        }
+        sys_.poll_hook = [this](Cpu&) {
+            if (baton_.contended()) {
+                baton_.unlock();
+                baton_.lock();
+            }
+        };
+    }
+    for (unsigned i = 0; i < 256; i++) {  // what every thread is doing, for the dump at a timeout
+        auto inner = h[i];
+        h[i] = [this, i, inner](Cpu& c, uint32_t imm) {
+            if (c.thread_id < kMaxThreads) {
+                ThreadInfo& ti = tinfo_[c.thread_id];
+                ti.args[0] = c.r[0], ti.args[1] = c.r[1], ti.args[2] = c.r[2];
+                ti.svc = i;
+                ti.svcs++;
+                ti.in_svc = true;
+                inner(c, imm);
+                ti.in_svc = false;
+            } else {
+                inner(c, imm);
+            }
+        };
+    }
     if (sys_.trace) {  // log every SVC with its arguments and results
         for (unsigned i = 0; i < 256; i++) {
             auto inner = h[i];

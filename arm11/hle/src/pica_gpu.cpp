@@ -1,0 +1,842 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// PICA200 GPU in software: see ctrhle/pica.hpp for what is and is not implemented.
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+
+#include "ctrhle/pica.hpp"
+#include "pica_texture.hpp"
+
+namespace ctrhle::pica {
+
+namespace {
+
+// register indices (3dbrew "GPU/Internal Registers")
+enum : uint32_t {
+    R_CULL = 0x40, R_VP_X = 0x41, R_VP_Y = 0x43, R_VP_DEPTH_RANGE = 0x4D, R_VP_DEPTH_NEAR = 0x4E, R_VS_OUT_TOTAL = 0x4F, R_VS_OUT_ATTR = 0x50,
+    R_SCISSOR = 0x65, R_VP_CORNER = 0x68, R_DEPTHMAP = 0x6D,
+    R_TEX_MAIN = 0x80, R_TEX0 = 0x81, R_TEX0_FMT = 0x8E, R_LIGHTING_ENABLE = 0x8F, R_TEX1 = 0x91, R_TEX1_FMT = 0x96, R_TEX2 = 0x99, R_TEX2_FMT = 0x9E,
+    R_TEV0 = 0xC0, R_TEV1 = 0xC8, R_TEV2 = 0xD0, R_TEV3 = 0xD8, R_FOG_MODE = 0xE0, R_TEV4 = 0xF0, R_TEV5 = 0xF8, R_TEV_BUF_COLOR = 0xFD,
+    R_OM = 0x100, R_FB_ALLOW_COLOR = 0x113, R_FB_ALLOW_DEPTH = 0x115, R_FB_DEPTH_FMT = 0x116, R_FB_COLOR_FMT = 0x117, R_FB_DEPTH_ADDR = 0x11C,
+    R_FB_COLOR_ADDR = 0x11D, R_FB_DIM = 0x11E,
+    R_ATTR_BASE = 0x200, R_ATTR_CFG_LO = 0x201, R_ATTR_CFG_HI = 0x202, R_ATTR_LOADERS = 0x203, R_INDEX_ARRAY = 0x227, R_NUM_VERTICES = 0x228, R_USE_GS = 0x229,
+    R_VERTEX_OFFSET = 0x22A, R_TRIGGER_DRAW = 0x22E, R_TRIGGER_DRAW_INDEXED = 0x22F, R_DEFAULT_ATTR_INDEX = 0x232, R_DEFAULT_ATTR_DATA = 0x233,
+    R_CMDBUF_SIZE = 0x238, R_CMDBUF_ADDR = 0x23A, R_CMDBUF_TRIGGER = 0x23C, R_TOPOLOGY = 0x25E,
+    R_VS_BOOL = 0x2B0, R_VS_INT = 0x2B1, R_VS_INPUT_CFG = 0x2B9, R_VS_MAIN = 0x2BA, R_VS_ATTR_MAP_LO = 0x2BB, R_VS_ATTR_MAP_HI = 0x2BC, R_VS_OUTPUT_MASK = 0x2BD,
+    R_VS_UNIFORM_INDEX = 0x2C0, R_VS_UNIFORM_DATA = 0x2C1, R_VS_PROGRAM_OFFSET = 0x2CB, R_VS_PROGRAM_DATA = 0x2CC, R_VS_SWIZZLE_OFFSET = 0x2D5,
+    R_VS_SWIZZLE_DATA = 0x2D6,
+};
+
+inline uint32_t bits(uint32_t v, int lo, int n) { return v >> lo & ((1u << n) - 1); }
+inline float clamp01(float x) { return x < 0 ? 0 : x > 1 ? 1 : x; }
+
+// semantic numbers of the output map (3dbrew "GPU/Internal Registers", register 0x50-0x56): index into Vertex::a
+enum { S_POS = 0, S_QUAT = 4, S_COLOR = 8, S_TC0 = 12, S_TC1 = 14, S_TC0W = 16, S_VIEW = 18, S_TC2 = 22, S_COUNT = 24 };
+
+struct Vertex {
+    float a[S_COUNT] = {};
+};
+
+struct ScreenVertex {
+    int64_t x = 0, y = 0;  // 28.4 fixed point in the window
+    float z = 0;           // z / w
+    float inv_w = 0;
+    float a[S_COUNT] = {};  // attributes divided by w
+};
+
+struct Target {
+    uint32_t color_addr = 0, depth_addr = 0, w = 0, h = 0, cfmt = 0, dfmt = 0;
+    bool valid = false, dirty = false;
+    std::vector<Rgba> color;     // [y * w + x], y as the rasterizer sees it (the memory row is h - 1 - y)
+    std::vector<uint32_t> depth; // 24-bit depth or 16-bit
+    std::vector<uint8_t> stencil;
+};
+
+PixelFormat color_format(uint32_t f) {  // framebuffer colour format numbering: 0 RGBA8, 1 RGB8, 2 RGB5A1, 3 RGB565, 4 RGBA4
+    switch (f) {
+        case 0: return PixelFormat::RGBA8;
+        case 1: return PixelFormat::RGB8;
+        case 2: return PixelFormat::RGB5A1;
+        case 3: return PixelFormat::RGB565;
+        default: return PixelFormat::RGBA4;
+    }
+}
+uint32_t depth_bytes(uint32_t f) { return f == 0 ? 2 : f == 2 ? 3 : 4; }
+
+bool compare(uint32_t func, uint32_t lhs, uint32_t rhs) {
+    switch (func) {
+        case 0: return false;
+        case 1: return true;
+        case 2: return lhs == rhs;
+        case 3: return lhs != rhs;
+        case 4: return lhs < rhs;
+        case 5: return lhs <= rhs;
+        case 6: return lhs > rhs;
+        default: return lhs >= rhs;
+    }
+}
+
+}  // namespace
+
+struct Gpu::Impl {
+    Gpu& g;
+    Target t;
+    std::map<uint32_t, std::vector<uint8_t>> tex_cache;  // by physical address and size, dropped at the end of a command list
+
+    explicit Impl(Gpu& gpu) : g(gpu) {}
+
+    // render target ---------------------------------------------------------------------------------------------------------------
+    void store() {
+        if (!t.valid || !t.dirty) return;
+        const PixelFormat f = color_format(t.cfmt);
+        const uint32_t bpp = bytes_per_pixel(f);
+        std::vector<uint8_t> raw(size_t(t.w) * t.h * bpp);
+        for (uint32_t y = 0; y < t.h; y++)
+            for (uint32_t x = 0; x < t.w; x++) encode_pixel(f, t.color[size_t(y) * t.w + x], &raw[tiled_offset(x, t.h - 1 - y, t.w, bpp)]);
+        g.mem_.write(t.color_addr, raw.data(), uint32_t(raw.size()));
+        if (t.depth_addr && !t.depth.empty()) {
+            const uint32_t db = depth_bytes(t.dfmt);
+            std::vector<uint8_t> dr(size_t(t.w) * t.h * db);
+            for (uint32_t y = 0; y < t.h; y++)
+                for (uint32_t x = 0; x < t.w; x++) {
+                    uint8_t* p = &dr[tiled_offset(x, t.h - 1 - y, t.w, db)];
+                    const uint32_t d = t.depth[size_t(y) * t.w + x];
+                    p[0] = uint8_t(d), p[1] = uint8_t(d >> 8);
+                    if (db >= 3) p[2] = uint8_t(d >> 16);
+                    if (db == 4) p[3] = t.stencil[size_t(y) * t.w + x];
+                }
+            g.mem_.write(t.depth_addr, dr.data(), uint32_t(dr.size()));
+        }
+        t.dirty = false;
+    }
+
+    bool bind() {
+        const uint32_t dim = g.regs_[R_FB_DIM];
+        const uint32_t w = bits(dim, 0, 11), h = bits(dim, 12, 10) + 1, cfmt = bits(g.regs_[R_FB_COLOR_FMT], 16, 3), dfmt = bits(g.regs_[R_FB_DEPTH_FMT], 0, 2);
+        const uint32_t caddr = bits(g.regs_[R_FB_COLOR_ADDR], 0, 28) * 8, daddr = bits(g.regs_[R_FB_DEPTH_ADDR], 0, 28) * 8;
+        if (t.valid && t.color_addr == caddr && t.depth_addr == daddr && t.w == w && t.h == h && t.cfmt == cfmt && t.dfmt == dfmt) return true;
+        store();
+        t = Target{};
+        if (!w || !h || w > 1024 || h > 1024 || cfmt > 4 || !caddr) return false;
+        t.color_addr = caddr, t.depth_addr = daddr, t.w = w, t.h = h, t.cfmt = cfmt, t.dfmt = dfmt;
+        const PixelFormat f = color_format(cfmt);
+        const uint32_t bpp = bytes_per_pixel(f);
+        std::vector<uint8_t> raw(size_t(w) * h * bpp);
+        if (!g.mem_.read(caddr, raw.data(), uint32_t(raw.size()))) {
+            g.log_("gpu: colour buffer outside physical memory: draw skipped");
+            return false;
+        }
+        t.color.resize(size_t(w) * h);
+        for (uint32_t y = 0; y < h; y++)
+            for (uint32_t x = 0; x < w; x++) t.color[size_t(y) * w + x] = decode_pixel(f, &raw[tiled_offset(x, h - 1 - y, w, bpp)]);
+        if (daddr && dfmt != 1) {
+            const uint32_t db = depth_bytes(dfmt);
+            std::vector<uint8_t> dr(size_t(w) * h * db);
+            if (g.mem_.read(daddr, dr.data(), uint32_t(dr.size()))) {
+                t.depth.resize(size_t(w) * h);
+                t.stencil.assign(size_t(w) * h, 0);
+                for (uint32_t y = 0; y < h; y++)
+                    for (uint32_t x = 0; x < w; x++) {
+                        const uint8_t* p = &dr[tiled_offset(x, h - 1 - y, w, db)];
+                        uint32_t d = p[0] | p[1] << 8;
+                        if (db >= 3) d |= p[2] << 16;
+                        t.depth[size_t(y) * w + x] = d;
+                        if (db == 4) t.stencil[size_t(y) * w + x] = p[3];
+                    }
+            }
+        }
+        t.valid = true;
+        return true;
+    }
+
+    // vertex input ----------------------------------------------------------------------------------------------------------------
+    struct Loader {
+        uint32_t offset = 0, bytes = 0, count = 0;
+        uint8_t comp[12] = {};
+    };
+    struct AttrSrc {
+        int loader = -1;
+        uint32_t offset = 0;  // inside the vertex
+    };
+
+    uint32_t attr_format(uint32_t n) const {
+        const uint32_t cfg = n < 8 ? g.regs_[R_ATTR_CFG_LO] : g.regs_[R_ATTR_CFG_HI];
+        return bits(cfg, (n & 7) * 4, 2);
+    }
+    uint32_t attr_elems(uint32_t n) const {
+        const uint32_t cfg = n < 8 ? g.regs_[R_ATTR_CFG_LO] : g.regs_[R_ATTR_CFG_HI];
+        return bits(cfg, (n & 7) * 4 + 2, 2) + 1;
+    }
+    static uint32_t fmt_size(uint32_t f) { return f == 3 ? 4 : f == 2 ? 2 : 1; }
+
+    // runs the vertex shader for each requested vertex index and appends the output vertices
+    bool run_vertices(const std::vector<uint32_t>& indices, std::vector<Vertex>& out) {
+        const uint32_t base = (g.regs_[R_ATTR_BASE] & 0x1FFFFFFE) * 8;
+        Loader ld[12];
+        AttrSrc src[12];
+        for (int i = 0; i < 12; i++) {
+            const uint32_t r = R_ATTR_LOADERS + 3 * i;
+            ld[i].offset = bits(g.regs_[r], 0, 28);
+            const uint32_t lo = g.regs_[r + 1], hi = g.regs_[r + 2];
+            for (int c = 0; c < 8; c++) ld[i].comp[c] = uint8_t(bits(lo, 4 * c, 4));
+            for (int c = 0; c < 4; c++) ld[i].comp[8 + c] = uint8_t(bits(hi, 4 * c, 4));
+            ld[i].bytes = bits(hi, 16, 8);
+            ld[i].count = bits(hi, 28, 4);
+            uint32_t off = 0;
+            for (uint32_t c = 0; c < ld[i].count && c < 12; c++) {
+                const uint32_t a = ld[i].comp[c];
+                if (a < 12) {
+                    const uint32_t es = fmt_size(attr_format(a));
+                    off = (off + es - 1) / es * es;
+                    src[a] = AttrSrc{i, off};
+                    off += es * attr_elems(a);
+                } else if (a < 16) {
+                    off = (off + 3) & ~3u;
+                    off += (a - 11) * 4;
+                }
+            }
+        }
+        const uint32_t mask = bits(g.regs_[R_ATTR_CFG_HI], 16, 12);
+        const uint32_t nattr = bits(g.regs_[R_ATTR_CFG_HI], 28, 4) + 1;
+        uint32_t map_lo = g.regs_[R_VS_ATTR_MAP_LO], map_hi = g.regs_[R_VS_ATTR_MAP_HI];
+        const uint64_t map = uint64_t(map_hi) << 32 | map_lo;
+
+        // each loader's data for the index range in one read
+        uint32_t lo_idx = 0xFFFFFFFF, hi_idx = 0;
+        for (uint32_t i : indices) lo_idx = std::min(lo_idx, i), hi_idx = std::max(hi_idx, i);
+        if (indices.empty()) return true;
+        std::vector<uint8_t> data[12];
+        for (int i = 0; i < 12; i++) {
+            bool used = false;
+            for (uint32_t a = 0; a < 12; a++) used = used || (src[a].loader == i && !(mask >> a & 1) && a < nattr);
+            if (!used || !ld[i].bytes) continue;
+            data[i].resize(size_t(hi_idx - lo_idx + 1) * ld[i].bytes);
+            if (!g.mem_.read(base + ld[i].offset + lo_idx * ld[i].bytes, data[i].data(), uint32_t(data[i].size()))) {
+                g.log_("gpu: vertex buffer outside physical memory: draw skipped");
+                return false;
+            }
+        }
+
+        ShaderUnit u;
+        out.reserve(out.size() + indices.size());
+        for (uint32_t idx : indices) {
+            for (uint32_t a = 0; a < 16; a++) u.v[a] = Vec4{};
+            for (uint32_t a = 0; a < nattr && a < 12; a++) {
+                const uint32_t reg = uint32_t(map >> (4 * a) & 0xF);
+                Vec4 v{{0, 0, 0, 1}};
+                if (mask >> a & 1) {
+                    v = g.default_attr_[a];
+                } else if (src[a].loader >= 0 && !data[src[a].loader].empty()) {
+                    const Loader& l = ld[src[a].loader];
+                    const uint8_t* p = &data[src[a].loader][size_t(idx - lo_idx) * l.bytes + src[a].offset];
+                    const uint32_t f = attr_format(a), n = attr_elems(a);
+                    for (uint32_t c = 0; c < n; c++) {
+                        switch (f) {
+                            case 0: v[c] = float(int8_t(p[c])); break;
+                            case 1: v[c] = float(p[c]); break;
+                            case 2: v[c] = float(int16_t(p[2 * c] | p[2 * c + 1] << 8)); break;
+                            default: {
+                                uint32_t b = p[4 * c] | p[4 * c + 1] << 8 | p[4 * c + 2] << 16 | uint32_t(p[4 * c + 3]) << 24;
+                                std::memcpy(&v[c], &b, 4);
+                            }
+                        }
+                    }
+                }
+                u.v[reg] = v;
+            }
+            run_shader(g.vs_, u);
+            g.stats_.shader_invocations++;
+            g.stats_.shader_steps += u.steps;
+            if (u.faulted) g.stats_.shader_faults++;
+            Vertex vtx;
+            const uint32_t total = bits(g.regs_[R_VS_OUT_TOTAL], 0, 3);
+            for (uint32_t o = 0; o < total && o < 7; o++) {
+                const uint32_t map_o = g.regs_[R_VS_OUT_ATTR + o];
+                for (int c = 0; c < 4; c++) {
+                    const uint32_t sem = bits(map_o, 8 * c, 5);
+                    if (sem < S_COUNT) vtx.a[sem] = u.o[o][c];
+                }
+            }
+            for (int c = 0; c < 4; c++) vtx.a[S_COLOR + c] = clamp01(vtx.a[S_COLOR + c]);
+            out.push_back(vtx);
+        }
+        return true;
+    }
+
+    // clipping ----------------------------------------------------------------------------------------------------------------------
+    static void lerp(Vertex& r, const Vertex& a, const Vertex& b, float t) {
+        for (int i = 0; i < S_COUNT; i++) r.a[i] = a.a[i] + (b.a[i] - a.a[i]) * t;
+    }
+    // keeps the part with z + w >= 0 and w > epsilon (the PICA clip volume is -w <= z <= 0; only the near plane matters for what is visible)
+    static void clip_near(std::vector<Vertex>& poly) {
+        auto dist_z = [](const Vertex& v) { return v.a[S_POS + 2] + v.a[S_POS + 3]; };
+        auto dist_w = [](const Vertex& v) { return v.a[S_POS + 3] - 1e-6f; };
+        for (int plane = 0; plane < 2; plane++) {
+            std::vector<Vertex> out;
+            const size_t n = poly.size();
+            for (size_t i = 0; i < n; i++) {
+                const Vertex& a = poly[i];
+                const Vertex& b = poly[(i + 1) % n];
+                const float da = plane ? dist_w(a) : dist_z(a), db = plane ? dist_w(b) : dist_z(b);
+                if (da >= 0) out.push_back(a);
+                if ((da >= 0) != (db >= 0)) {
+                    Vertex m;
+                    lerp(m, a, b, da / (da - db));
+                    out.push_back(m);
+                }
+            }
+            poly = std::move(out);
+            if (poly.size() < 3) return;
+        }
+    }
+
+    ScreenVertex to_screen(const Vertex& v) const {
+        ScreenVertex s;
+        const float hx = f24_to_f32(g.regs_[R_VP_X]), hy = f24_to_f32(g.regs_[R_VP_Y]);
+        const float inv_w = 1.0f / v.a[S_POS + 3];
+        const float cx = float(bits(g.regs_[R_VP_CORNER], 0, 10)), cy = float(bits(g.regs_[R_VP_CORNER], 16, 10));
+        s.x = int64_t(std::lround(((v.a[S_POS] * inv_w + 1.0f) * hx + cx) * 16.0f));
+        s.y = int64_t(std::lround(((v.a[S_POS + 1] * inv_w + 1.0f) * hy + cy) * 16.0f));
+        s.z = v.a[S_POS + 2] * inv_w;
+        s.inv_w = inv_w;
+        for (int i = 0; i < S_COUNT; i++) s.a[i] = v.a[i] * inv_w;
+        return s;
+    }
+
+    // triangle ----------------------------------------------------------------------------------------------------------------------
+    static int64_t edge(const ScreenVertex& a, const ScreenVertex& b, int64_t px, int64_t py) { return (b.x - a.x) * (py - a.y) - (b.y - a.y) * (px - a.x); }
+    static bool top_left(const ScreenVertex& a, const ScreenVertex& b) {
+        const int64_t dx = b.x - a.x, dy = b.y - a.y;
+        return dy < 0 || (dy == 0 && dx < 0);
+    }
+
+    void triangle(const Vertex& v0, const Vertex& v1, const Vertex& v2) {
+        std::vector<Vertex> poly{v0, v1, v2};
+        bool inside = true;
+        for (const auto& v : poly) inside = inside && v.a[S_POS + 2] + v.a[S_POS + 3] >= 0 && v.a[S_POS + 3] > 1e-6f;
+        if (!inside) {
+            g.stats_.triangles_clipped++;
+            clip_near(poly);
+            if (poly.size() < 3) return;
+        }
+        for (size_t i = 1; i + 1 < poly.size(); i++) raster(to_screen(poly[0]), to_screen(poly[i]), to_screen(poly[i + 1]));
+    }
+
+    void raster(ScreenVertex a, ScreenVertex b, ScreenVertex c) {
+        const uint32_t cull = bits(g.regs_[R_CULL], 0, 2);
+        int64_t area = edge(a, b, c.x, c.y);
+        if (cull == 0 || cull == 3) {
+            if (area == 0) return;
+            if (area < 0) std::swap(b, c), area = -area;
+        } else {
+            if (cull == 1) std::swap(b, c), area = edge(a, b, c.x, c.y);  // keep clockwise: turn it around
+            if (area <= 0) return;
+        }
+        g.stats_.triangles++;
+        // bounding box in pixels
+        const int64_t minx = std::min({a.x, b.x, c.x}) >> 4, maxx = (std::max({a.x, b.x, c.x}) + 15) >> 4;
+        const int64_t miny = std::min({a.y, b.y, c.y}) >> 4, maxy = (std::max({a.y, b.y, c.y}) + 15) >> 4;
+        int64_t x0 = std::max<int64_t>(minx, 0), x1 = std::min<int64_t>(maxx, t.w), y0 = std::max<int64_t>(miny, 0), y1 = std::min<int64_t>(maxy, t.h);
+        const uint32_t smode = bits(g.regs_[R_SCISSOR], 0, 2);
+        const int64_t sx1 = bits(g.regs_[R_SCISSOR + 1], 0, 10), sy1 = bits(g.regs_[R_SCISSOR + 1], 16, 10), sx2 = bits(g.regs_[R_SCISSOR + 2], 0, 10),
+                      sy2 = bits(g.regs_[R_SCISSOR + 2], 16, 10);
+        if (smode == 3) x0 = std::max(x0, sx1), x1 = std::min(x1, sx2 + 1), y0 = std::max(y0, sy1), y1 = std::min(y1, sy2 + 1);
+        if (x0 >= x1 || y0 >= y1) return;
+        const int64_t bias0 = top_left(b, c) ? 0 : -1, bias1 = top_left(c, a) ? 0 : -1, bias2 = top_left(a, b) ? 0 : -1;
+        const float depth_scale = f24_to_f32(g.regs_[R_VP_DEPTH_RANGE]), depth_offset = f24_to_f32(g.regs_[R_VP_DEPTH_NEAR]);
+        const bool wbuffer = bits(g.regs_[R_DEPTHMAP], 0, 1) == 0;
+        for (int64_t y = y0; y < y1; y++) {
+            for (int64_t x = x0; x < x1; x++) {
+                const int64_t px = x * 16 + 8, py = y * 16 + 8;
+                const int64_t w0 = edge(b, c, px, py) + bias0, w1 = edge(c, a, px, py) + bias1, w2 = edge(a, b, px, py) + bias2;
+                if (w0 < 0 || w1 < 0 || w2 < 0) continue;
+                if (smode == 1 && x >= sx1 && x <= sx2 && y >= sy1 && y <= sy2) continue;
+                const float f0 = float(w0), f1 = float(w1), f2 = float(w2), sum = f0 + f1 + f2;
+                if (sum <= 0) continue;
+                const float iw = f0 * a.inv_w + f1 * b.inv_w + f2 * c.inv_w;
+                if (iw == 0) continue;
+                const float rw = 1.0f / iw;
+                float z = (a.z * f0 + b.z * f1 + c.z * f2) / sum * depth_scale + depth_offset;
+                if (wbuffer) z *= rw * sum;
+                z = z < 0 ? 0 : z > 1 ? 1 : z;
+                float at[S_COUNT];
+                for (int i = 4; i < S_COUNT; i++) at[i] = (a.a[i] * f0 + b.a[i] * f1 + c.a[i] * f2) * rw;
+                fragment(uint32_t(x), uint32_t(y), z, at);
+            }
+        }
+    }
+
+    // fragment pipeline -------------------------------------------------------------------------------------------------------------
+    struct Color4 {
+        int r = 0, g = 0, b = 0, a = 0;
+    };
+
+    std::vector<uint8_t>& texture_data(uint32_t addr, uint32_t bytes) {
+        auto& v = tex_cache[addr ^ (bytes * 0x9E3779B1u)];
+        if (v.empty()) {
+            v.resize(bytes);
+            g.stats_.texture_reads++;
+            if (!g.mem_.read(addr, v.data(), bytes)) std::fill(v.begin(), v.end(), 0);
+        }
+        return v;
+    }
+
+    Color4 sample(uint32_t unit, float u, float v) {
+        const uint32_t cfg = unit == 0 ? R_TEX0 : unit == 1 ? R_TEX1 : R_TEX2;
+        const uint32_t fmt = bits(g.regs_[unit == 0 ? R_TEX0_FMT : unit == 1 ? R_TEX1_FMT : R_TEX2_FMT], 0, 4);
+        const uint32_t addr = bits(g.regs_[cfg + 4], 0, 28) * 8;
+        const uint32_t w = bits(g.regs_[cfg + 1], 16, 11), h = bits(g.regs_[cfg + 1], 0, 11);
+        if (!addr) return {0, 0, 0, 255};
+        if (!w || !h || fmt > 13) return {0, 0, 0, 255};
+        const uint32_t params = g.regs_[cfg + 2];
+        const uint32_t wrap_s = bits(params, 12, 3), wrap_t = bits(params, 8, 3), type = bits(params, 28, 3);
+        if (unit == 0 && type != 0) g.note_unsupported("texture type other than 2D (treated as 2D)");
+        int32_t s = int32_t(u * float(w)), tt = int32_t(v * float(h));
+        const uint32_t border = g.regs_[cfg];
+        auto border_color = [&] { return Color4{int(border & 0xFF), int(border >> 8 & 0xFF), int(border >> 16 & 0xFF), int(border >> 24)}; };
+        if ((wrap_s == 1 && (s < 0 || s >= int32_t(w))) || (wrap_s == 5 && s >= int32_t(w))) return border_color();
+        if ((wrap_t == 1 && (tt < 0 || tt >= int32_t(h))) || (wrap_t == 5 && tt >= int32_t(h))) return border_color();
+        s = wrap_coord(wrap_s, s, int32_t(w));
+        tt = int32_t(h) - 1 - wrap_coord(wrap_t, tt, int32_t(h));
+        const auto& data = texture_data(addr, texture_bytes(fmt, w, h));
+        const Rgba c = decode_texel(fmt, data.data(), uint32_t(data.size()), w, uint32_t(s), uint32_t(tt));
+        return {c.r, c.g, c.b, c.a};
+    }
+
+    static int sat(int x) { return x < 0 ? 0 : x > 255 ? 255 : x; }
+
+    void fragment(uint32_t x, uint32_t y, float depth, const float* at) {
+        const uint32_t om_mode = bits(g.regs_[R_OM], 0, 2);
+        if (om_mode != 0) {
+            g.note_unsupported("shadow/gas fragment operation mode");
+            return;
+        }
+        g.stats_.fragments++;
+        const uint32_t main = g.regs_[R_TEX_MAIN];
+        Color4 tex[4];
+        for (uint32_t i = 0; i < 3; i++) {
+            if (!(main >> i & 1)) continue;
+            const uint32_t coord = (i == 2 && (main >> 13 & 1)) ? 1 : i;
+            const float u = coord == 0 ? at[S_TC0] : coord == 1 ? at[S_TC1] : at[S_TC2], v = coord == 0 ? at[S_TC0 + 1] : coord == 1 ? at[S_TC1 + 1] : at[S_TC2 + 1];
+            tex[i] = sample(i, u, v);
+        }
+        if (main >> 10 & 1) g.note_unsupported("procedural texture unit 3");
+        if (g.regs_[R_LIGHTING_ENABLE] & 1) g.note_unsupported("fragment lighting");
+        if (bits(g.regs_[R_FOG_MODE], 0, 3) == 5) g.note_unsupported("fog");
+        const Color4 primary{int(std::lround(clamp01(at[S_COLOR]) * 255)), int(std::lround(clamp01(at[S_COLOR + 1]) * 255)),
+                             int(std::lround(clamp01(at[S_COLOR + 2]) * 255)), int(std::lround(clamp01(at[S_COLOR + 3]) * 255))};
+        const Color4 out = tev(tex, primary);
+
+        // alpha test
+        const uint32_t at_reg = g.regs_[R_OM + 4];
+        if (at_reg & 1 && !compare(bits(at_reg, 4, 3), uint32_t(out.a), bits(at_reg, 8, 8))) return;
+
+        const size_t i = size_t(y) * t.w + x;
+        // depth and stencil
+        const bool has_depth = !t.depth.empty();
+        const uint32_t dmax = t.dfmt == 0 ? 0xFFFFu : 0xFFFFFFu;
+        const uint32_t new_depth = uint32_t(depth * float(dmax));
+        const uint32_t depth_color_mask = g.regs_[R_OM + 7];
+        const uint32_t stencil_func = g.regs_[R_OM + 5], stencil_op = g.regs_[R_OM + 6];
+        const bool stencil_on = has_depth && t.dfmt == 3 && (stencil_func & 1);
+        uint8_t old_stencil = has_depth && t.dfmt == 3 ? t.stencil[i] : 0;
+        auto stencil_apply = [&](uint32_t action) {
+            const uint32_t ref = bits(stencil_func, 16, 8), wmask = bits(stencil_func, 8, 8);
+            uint32_t r = old_stencil;
+            switch (action) {
+                case 0: break;
+                case 1: r = 0; break;
+                case 2: r = ref; break;
+                case 3: r = old_stencil == 255 ? 255 : old_stencil + 1u; break;
+                case 4: r = old_stencil == 0 ? 0 : old_stencil - 1u; break;
+                case 5: r = uint8_t(~old_stencil); break;
+                case 6: r = uint8_t(old_stencil + 1); break;
+                default: r = uint8_t(old_stencil - 1); break;
+            }
+            t.stencil[i] = uint8_t((old_stencil & ~wmask) | (r & wmask));
+            t.dirty = true;
+        };
+        if (stencil_on) {
+            const uint32_t in_mask = bits(stencil_func, 24, 8), ref = bits(stencil_func, 16, 8);
+            if (!compare(bits(stencil_func, 4, 3), ref & in_mask, old_stencil & in_mask)) {
+                stencil_apply(bits(stencil_op, 0, 3));
+                return;
+            }
+        }
+        if (has_depth && (depth_color_mask & 1)) {
+            if (!compare(bits(depth_color_mask, 4, 3), new_depth, t.depth[i])) {
+                if (stencil_on) stencil_apply(bits(stencil_op, 4, 3));
+                return;
+            }
+        }
+        if (stencil_on) stencil_apply(bits(stencil_op, 8, 3));
+        if (has_depth && bits(g.regs_[R_FB_ALLOW_DEPTH], 0, 2) && (depth_color_mask >> 12 & 1)) {
+            t.depth[i] = new_depth;
+            t.dirty = true;
+        }
+        if (!bits(g.regs_[R_FB_ALLOW_COLOR], 0, 4)) return;
+        const Rgba d = t.color[i];
+        const Color4 dst{d.r, d.g, d.b, d.a};
+        Color4 res = out;
+        if (g.regs_[R_OM] >> 8 & 1) {
+            res = blend(out, dst);
+        } else {
+            res = logic_op(out, dst, bits(g.regs_[R_OM + 2], 0, 4));
+        }
+        Rgba o = d;
+        if (depth_color_mask >> 8 & 1) o.r = uint8_t(res.r);
+        if (depth_color_mask >> 9 & 1) o.g = uint8_t(res.g);
+        if (depth_color_mask >> 10 & 1) o.b = uint8_t(res.b);
+        if (depth_color_mask >> 11 & 1) o.a = uint8_t(res.a);
+        t.color[i] = o;
+        t.dirty = true;
+    }
+
+    static Color4 logic_op(const Color4& s, const Color4& d, uint32_t op) {
+        auto f = [op](int a, int b) -> int {
+            switch (op) {
+                case 0: return 0;
+                case 1: return a & b;
+                case 2: return a & ~b & 255;
+                case 3: return a;
+                case 4: return 255;
+                case 5: return ~a & 255;
+                case 6: return b;
+                case 7: return ~b & 255;
+                case 8: return ~(a & b) & 255;
+                case 9: return a | b;
+                case 10: return ~(a | b) & 255;
+                case 11: return a ^ b;
+                case 12: return ~(a ^ b) & 255;
+                case 13: return ~a & b;
+                case 14: return a | (~b & 255);
+                default: return (~a & 255) | b;
+            }
+        };
+        return {f(s.r, d.r), f(s.g, d.g), f(s.b, d.b), f(s.a, d.a)};
+    }
+
+    Color4 blend(const Color4& s, const Color4& d) {
+        const uint32_t ab = g.regs_[R_OM + 1], bc = g.regs_[R_OM + 3];
+        const Color4 cc{int(bc & 0xFF), int(bc >> 8 & 0xFF), int(bc >> 16 & 0xFF), int(bc >> 24)};
+        auto factor = [&](uint32_t f, int ch) -> int {
+            const int sv[4] = {s.r, s.g, s.b, s.a}, dv[4] = {d.r, d.g, d.b, d.a}, cv[4] = {cc.r, cc.g, cc.b, cc.a};
+            switch (f) {
+                case 0: return 0;
+                case 1: return 255;
+                case 2: return sv[ch];
+                case 3: return 255 - sv[ch];
+                case 4: return dv[ch];
+                case 5: return 255 - dv[ch];
+                case 6: return s.a;
+                case 7: return 255 - s.a;
+                case 8: return d.a;
+                case 9: return 255 - d.a;
+                case 10: return cv[ch];
+                case 11: return 255 - cv[ch];
+                case 12: return cc.a;
+                case 13: return 255 - cc.a;
+                default: return ch == 3 ? 255 : std::min(s.a, 255 - d.a);
+            }
+        };
+        auto eq = [](uint32_t e, int sv, int sf, int dv, int df) {
+            const int a = sv * sf / 255, b = dv * df / 255;
+            switch (e) {
+                case 0: return sat(a + b);
+                case 1: return sat(a - b);
+                case 2: return sat(b - a);
+                case 3: return std::min(sv, dv);
+                default: return std::max(sv, dv);
+            }
+        };
+        const uint32_t erg = bits(ab, 0, 3), ea = bits(ab, 8, 3), fsr = bits(ab, 16, 4), fdr = bits(ab, 20, 4), fsa = bits(ab, 24, 4), fda = bits(ab, 28, 4);
+        Color4 r;
+        r.r = eq(erg, s.r, factor(fsr, 0), d.r, factor(fdr, 0));
+        r.g = eq(erg, s.g, factor(fsr, 1), d.g, factor(fdr, 1));
+        r.b = eq(erg, s.b, factor(fsr, 2), d.b, factor(fdr, 2));
+        r.a = eq(ea, s.a, factor(fsa, 3), d.a, factor(fda, 3));
+        return r;
+    }
+
+    // texture environment -------------------------------------------------------------------------------------------------------------
+    Color4 tev(const Color4* tex, const Color4& primary) {
+        static const uint32_t stage_reg[6] = {R_TEV0, R_TEV1, R_TEV2, R_TEV3, R_TEV4, R_TEV5};
+        const uint32_t bufc = g.regs_[R_TEV_BUF_COLOR], upd = g.regs_[R_FOG_MODE];
+        Color4 out{}, buffer{}, next{int(bufc & 0xFF), int(bufc >> 8 & 0xFF), int(bufc >> 16 & 0xFF), int(bufc >> 24)};
+        for (uint32_t s = 0; s < 6; s++) {
+            const uint32_t* r = &g.regs_[stage_reg[s]];
+            const uint32_t src = r[0], mod = r[1], ops = r[2], cst = r[3], scl = r[4];
+            const Color4 constant{int(cst & 0xFF), int(cst >> 8 & 0xFF), int(cst >> 16 & 0xFF), int(cst >> 24)};
+            auto get = [&](uint32_t sel) -> Color4 {
+                switch (sel) {
+                    case 0: return primary;
+                    case 1: case 2: return Color4{};  // fragment lighting colours (lighting is not implemented)
+                    case 3: return tex[0];
+                    case 4: return tex[1];
+                    case 5: return tex[2];
+                    case 6: return tex[3];
+                    case 13: return buffer;
+                    case 14: return constant;
+                    case 15: return out;
+                    default: return Color4{};
+                }
+            };
+            int cin[3][3], ain[3];
+            for (int k = 0; k < 3; k++) {
+                const Color4 c = get(bits(src, 4 * k, 4));
+                const uint32_t m = bits(mod, 4 * k, 4);
+                int v[3];
+                switch (m) {
+                    case 0: v[0] = c.r, v[1] = c.g, v[2] = c.b; break;
+                    case 1: v[0] = 255 - c.r, v[1] = 255 - c.g, v[2] = 255 - c.b; break;
+                    case 2: v[0] = v[1] = v[2] = c.a; break;
+                    case 3: v[0] = v[1] = v[2] = 255 - c.a; break;
+                    case 4: v[0] = v[1] = v[2] = c.r; break;
+                    case 5: v[0] = v[1] = v[2] = 255 - c.r; break;
+                    case 8: v[0] = v[1] = v[2] = c.g; break;
+                    case 9: v[0] = v[1] = v[2] = 255 - c.g; break;
+                    case 12: v[0] = v[1] = v[2] = c.b; break;
+                    case 13: v[0] = v[1] = v[2] = 255 - c.b; break;
+                    default: v[0] = c.r, v[1] = c.g, v[2] = c.b; break;
+                }
+                for (int j = 0; j < 3; j++) cin[k][j] = v[j];
+                const Color4 ca = get(bits(src, 16 + 4 * k, 4));
+                const uint32_t am = bits(mod, 12 + 4 * k, 3);
+                switch (am) {
+                    case 0: ain[k] = ca.a; break;
+                    case 1: ain[k] = 255 - ca.a; break;
+                    case 2: ain[k] = ca.r; break;
+                    case 3: ain[k] = 255 - ca.r; break;
+                    case 4: ain[k] = ca.g; break;
+                    case 5: ain[k] = 255 - ca.g; break;
+                    case 6: ain[k] = ca.b; break;
+                    default: ain[k] = 255 - ca.b; break;
+                }
+            }
+            auto combine = [](uint32_t op, int a, int b, int c) -> int {
+                switch (op) {
+                    case 0: return a;
+                    case 1: return a * b / 255;
+                    case 2: return sat(a + b);
+                    case 3: return sat(a + b - 128);
+                    case 4: return (a * c + b * (255 - c)) / 255;
+                    case 5: return std::max(a - b, 0);
+                    case 8: return sat(a * b / 255 + c);
+                    case 9: return sat(a + b) * c / 255;
+                    default: return a;
+                }
+            };
+            const uint32_t cop = bits(ops, 0, 4), aop = bits(ops, 16, 4);
+            int res[3];
+            if (cop == 6 || cop == 7) {
+                const int dot = (cin[0][0] * 2 - 255) * (cin[1][0] * 2 - 255) + (cin[0][1] * 2 - 255) * (cin[1][1] * 2 - 255) + (cin[0][2] * 2 - 255) * (cin[1][2] * 2 - 255);
+                res[0] = res[1] = res[2] = sat(dot / 255);
+            } else {
+                for (int j = 0; j < 3; j++) res[j] = combine(cop, cin[0][j], cin[1][j], cin[2][j]);
+            }
+            int ares = (cop == 7) ? res[0] : combine(aop, ain[0], ain[1], ain[2]);
+            const int cs = bits(scl, 0, 2) < 3 ? 1 << bits(scl, 0, 2) : 1, as = bits(scl, 16, 2) < 3 ? 1 << bits(scl, 16, 2) : 1;
+            out = Color4{sat(res[0] * cs), sat(res[1] * cs), sat(res[2] * cs), sat(ares * as)};
+            buffer = next;
+            if (s < 4) {
+                if (upd >> (8 + s) & 1) next.r = out.r, next.g = out.g, next.b = out.b;
+                if (upd >> (12 + s) & 1) next.a = out.a;
+            }
+        }
+        return out;
+    }
+
+    // drawing -----------------------------------------------------------------------------------------------------------------------------
+    void draw(bool indexed) {
+        Stats& st = g.stats_;
+        st.draws++;
+        if (bits(g.regs_[R_USE_GS], 0, 2) == 2 || bits(g.regs_[R_TOPOLOGY], 8, 2) == 3) {
+            g.note_unsupported("geometry shader");
+            return;
+        }
+        if (bits(g.regs_[R_VS_INPUT_CFG], 24, 8) != 0xA0 && bits(g.regs_[R_VS_INPUT_CFG], 24, 8) != 0x00) g.note_unsupported("unknown shader mode");
+        const uint32_t count = g.regs_[R_NUM_VERTICES];
+        if (!count || count > 0x10000) return;
+        if (!bind()) return;
+        if (g.verbose_) {
+            char b[600];
+            const uint32_t main = g.regs_[R_TEX_MAIN];
+            std::snprintf(b, sizeof b,
+                          "gpu: draw %u vertices%s topology %u target %ux%u fmt %u @0x%08x depth fmt %u @0x%08x viewport %.1fx%.1f corner %u,%u depth range %.3f+%.3f cull %u "
+                          "tex %u/%u/%u (fmt %u/%u/%u %ux%u @0x%08x) blend %u rgb eq/src/dst %u/%u/%u depth test %u func %u write %u color mask %x tev0 src 0x%06x ops 0x%08x",
+                          count, indexed ? " (indexed)" : "", bits(g.regs_[R_TOPOLOGY], 8, 2), t.w, t.h, t.cfmt, t.color_addr, t.dfmt, t.depth_addr,
+                          f24_to_f32(g.regs_[R_VP_X]) * 2, f24_to_f32(g.regs_[R_VP_Y]) * 2, bits(g.regs_[R_VP_CORNER], 0, 10), bits(g.regs_[R_VP_CORNER], 16, 10),
+                          f24_to_f32(g.regs_[R_VP_DEPTH_RANGE]), f24_to_f32(g.regs_[R_VP_DEPTH_NEAR]), bits(g.regs_[R_CULL], 0, 2), main & 1, main >> 1 & 1, main >> 2 & 1,
+                          bits(g.regs_[R_TEX0_FMT], 0, 4), bits(g.regs_[R_TEX1_FMT], 0, 4), bits(g.regs_[R_TEX2_FMT], 0, 4), bits(g.regs_[R_TEX0 + 1], 16, 11),
+                          bits(g.regs_[R_TEX0 + 1], 0, 11), bits(g.regs_[R_TEX0 + 4], 0, 28) * 8, g.regs_[R_OM] >> 8 & 1, bits(g.regs_[R_OM + 1], 0, 3),
+                          bits(g.regs_[R_OM + 1], 16, 4), bits(g.regs_[R_OM + 1], 20, 4), g.regs_[R_OM + 7] & 1, bits(g.regs_[R_OM + 7], 4, 3),
+                          g.regs_[R_OM + 7] >> 12 & 1, bits(g.regs_[R_OM + 7], 8, 4), g.regs_[R_TEV0] & 0xFFFFFF, g.regs_[R_TEV0 + 2]);
+            g.log_(b);
+        }
+        std::vector<uint32_t> idx(count);
+        if (indexed) {
+            st.indexed_draws++;
+            const uint32_t base = (g.regs_[R_ATTR_BASE] & 0x1FFFFFFE) * 8, off = bits(g.regs_[R_INDEX_ARRAY], 0, 28), shorts = g.regs_[R_INDEX_ARRAY] >> 31;
+            std::vector<uint8_t> raw(size_t(count) * (shorts ? 2 : 1));
+            if (!g.mem_.read(base + off, raw.data(), uint32_t(raw.size()))) {
+                g.log_("gpu: index buffer outside physical memory: draw skipped");
+                return;
+            }
+            for (uint32_t i = 0; i < count; i++) idx[i] = shorts ? raw[2 * i] | raw[2 * i + 1] << 8 : raw[i];
+        } else {
+            for (uint32_t i = 0; i < count; i++) idx[i] = g.regs_[R_VERTEX_OFFSET] + i;
+        }
+        std::vector<Vertex> verts;
+        if (!run_vertices(idx, verts)) return;
+        st.vertices += count;
+        if (g.verbose_) {
+            for (size_t i = 0; i < verts.size() && i < 8; i++) {
+                const auto& v = verts[i].a;
+                char b[300];
+                std::snprintf(b, sizeof b, "gpu:   v%zu idx %u pos %.3f %.3f %.3f %.3f color %.2f %.2f %.2f %.2f tc0 %.3f %.3f", i, idx[i], v[0], v[1], v[2], v[3], v[8], v[9], v[10], v[11],
+                              v[12], v[13]);
+                g.log_(b);
+            }
+        }
+        const uint32_t topo = bits(g.regs_[R_TOPOLOGY], 8, 2);
+        const size_t n = verts.size();
+        if (topo == 0) {
+            for (size_t i = 0; i + 2 < n; i += 3) triangle(verts[i], verts[i + 1], verts[i + 2]);
+        } else if (topo == 1) {
+            for (size_t i = 0; i + 2 < n; i++) {
+                if (i & 1) triangle(verts[i + 1], verts[i], verts[i + 2]);
+                else triangle(verts[i], verts[i + 1], verts[i + 2]);
+            }
+        } else {
+            for (size_t i = 1; i + 1 < n; i++) triangle(verts[0], verts[i], verts[i + 1]);
+        }
+    }
+};
+
+// ---- Gpu -------------------------------------------------------------------------------------------------------------------------------
+
+Gpu::Gpu(PhysicalMemory& mem, std::function<void(const std::string&)> log) : mem_(mem), log_(std::move(log)) {
+    impl_ = new Impl(*this);
+}
+
+Gpu::~Gpu() { delete impl_; }
+
+void Gpu::note_unsupported(const char* what) {
+    stats_.unsupported[what]++;
+    if (!reported_[what]) {
+        reported_[what] = true;
+        log_(std::string("gpu: not implemented, ignored: ") + what);
+    }
+}
+
+void Gpu::draw(bool indexed) { impl_->draw(indexed); }
+
+void Gpu::write_register(uint32_t index, uint32_t value, uint32_t byte_mask) {
+    if (index >= kNumRegs) return;
+    uint32_t m = 0;
+    for (int i = 0; i < 4; i++)
+        if (byte_mask >> i & 1) m |= 0xFFu << (8 * i);
+    regs_[index] = (regs_[index] & ~m) | (value & m);
+    stats_.register_writes++;
+    on_write(index, regs_[index]);
+}
+
+void Gpu::on_write(uint32_t index, uint32_t value) {
+    switch (index) {
+        case R_VS_BOOL: vs_.b = uint16_t(value); return;
+        case R_VS_INT: case R_VS_INT + 1: case R_VS_INT + 2: case R_VS_INT + 3:
+            for (int c = 0; c < 4; c++) vs_.i[index - R_VS_INT][c] = uint8_t(value >> (8 * c));
+            return;
+        case R_VS_MAIN: vs_.main_offset = value & 0xFFFF; return;
+        case R_VS_UNIFORM_INDEX: uniform_index_ = value & 0x7F; uniform_count_ = 0; return;
+        case R_DEFAULT_ATTR_INDEX: default_attr_index_ = value & 0xF; default_count_ = 0; return;
+        case R_VS_PROGRAM_OFFSET: program_offset_ = value & 0xFFF; return;
+        case R_VS_SWIZZLE_OFFSET: swizzle_offset_ = value & 0xFFF; return;
+        case R_TRIGGER_DRAW: draw(false); return;
+        case R_TRIGGER_DRAW_INDEXED: draw(true); return;
+        case R_CMDBUF_TRIGGER: case R_CMDBUF_TRIGGER + 1: {
+            const uint32_t ch = index - R_CMDBUF_TRIGGER;
+            if (!value || depth_ > 2) return;
+            depth_++;
+            process_command_list(bits(regs_[R_CMDBUF_ADDR + ch], 0, 28) * 8, bits(regs_[R_CMDBUF_SIZE + ch], 0, 20) * 8);
+            depth_--;
+            return;
+        }
+        default: break;
+    }
+    if (index >= R_VS_UNIFORM_DATA && index < R_VS_UNIFORM_DATA + 8) {
+        const bool f32 = regs_[R_VS_UNIFORM_INDEX] >> 31;
+        uniform_buf_[uniform_count_++] = value;
+        if (uniform_count_ == (f32 ? 4u : 3u)) {
+            uniform_count_ = 0;
+            if (uniform_index_ < kNumFloatUniforms) {
+                Vec4& u = vs_.f[uniform_index_];
+                if (f32) {
+                    for (int c = 0; c < 4; c++) std::memcpy(&u[3 - c], &uniform_buf_[c], 4);
+                } else {
+                    u[3] = f24_to_f32(uniform_buf_[0] >> 8);
+                    u[2] = f24_to_f32((uniform_buf_[0] & 0xFF) << 16 | uniform_buf_[1] >> 16);
+                    u[1] = f24_to_f32((uniform_buf_[1] & 0xFFFF) << 8 | uniform_buf_[2] >> 24);
+                    u[0] = f24_to_f32(uniform_buf_[2] & 0xFFFFFF);
+                }
+            }
+            uniform_index_++;
+        }
+        return;
+    }
+    if (index >= R_DEFAULT_ATTR_DATA && index < R_DEFAULT_ATTR_DATA + 3) {
+        default_buf_[default_count_++] = value;
+        if (default_count_ == 3) {
+            default_count_ = 0;
+            Vec4& u = default_attr_[default_attr_index_ & 15];
+            u[3] = f24_to_f32(default_buf_[0] >> 8);
+            u[2] = f24_to_f32((default_buf_[0] & 0xFF) << 16 | default_buf_[1] >> 16);
+            u[1] = f24_to_f32((default_buf_[1] & 0xFFFF) << 8 | default_buf_[2] >> 24);
+            u[0] = f24_to_f32(default_buf_[2] & 0xFFFFFF);
+            default_attr_index_++;
+        }
+        return;
+    }
+    if (index >= R_VS_PROGRAM_DATA && index < R_VS_PROGRAM_DATA + 8) {
+        if (program_offset_ < kMaxProgram) vs_.program[program_offset_] = value;
+        program_offset_++;
+        return;
+    }
+    if (index >= R_VS_SWIZZLE_DATA && index < R_VS_SWIZZLE_DATA + 8) {
+        if (swizzle_offset_ < kMaxSwizzle) vs_.swizzle[swizzle_offset_] = value;
+        swizzle_offset_++;
+        return;
+    }
+}
+
+void Gpu::process_command_list(uint32_t paddr, uint32_t bytes) {
+    stats_.lists++;
+    if (verbose_ && depth_ == 0) {
+        char b[100];
+        std::snprintf(b, sizeof b, "gpu: command list @0x%08x, %u bytes", paddr, bytes);
+        log_(b);
+    }
+    std::vector<uint32_t> w(bytes / 4);
+    if (w.empty() || !mem_.read(paddr, w.data(), uint32_t(w.size() * 4))) {
+        log_("gpu: command list outside physical memory ignored");
+        return;
+    }
+    size_t i = 0;
+    while (i + 1 < w.size()) {
+        const uint32_t param = w[i], header = w[i + 1];
+        uint32_t id = header & 0xFFFF;
+        const uint32_t mask = header >> 16 & 0xF, extra = header >> 20 & 0x7FF;
+        const bool group = header >> 31;
+        i += 2;
+        write_register(id, param, mask);
+        for (uint32_t k = 0; k < extra && i < w.size(); k++, i++) write_register(group ? id + 1 + k : id, w[i], mask);
+        if (extra & 1) i++;  // commands are padded to 8 bytes
+    }
+    if (depth_ == 0) {
+        impl_->store();
+        impl_->tex_cache.clear();
+    }
+}
+
+}  // namespace ctrhle::pica

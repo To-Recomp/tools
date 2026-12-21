@@ -6,7 +6,9 @@
 #include <cstring>
 #include <deque>
 
+#include "ctrhle/dsp_model.hpp"
 #include "ctrhle/hle.hpp"
+#include "ctrhle/pica.hpp"
 
 namespace ctrhle {
 
@@ -73,7 +75,12 @@ public:
     const char* name() const override { return "gsp::Gpu"; }
     // One display frame: PDC0 and PDC1 interrupts to every registered client, the new framebuffer info is taken over.
     void vblank();
+    ~Gsp() override;
     uint64_t gx_commands() const { return gx_commands_; }
+    pica::Gpu& gpu() { return *gpu_; }
+    // The screen (0 top, 1 bottom) as the LCD shows it now: the active framebuffer the title handed over, read from physical memory.
+    bool read_screen(uint32_t screen, pica::Image& img);
+    std::string gpu_summary() const;
     uint64_t frames() const { return frames_; }
 
     static constexpr uint32_t kMaxClients = 4;
@@ -88,6 +95,14 @@ private:
     uint64_t gx_commands_ = 0, frames_ = 0;
     std::map<uint32_t, uint32_t> regs_;  // GPU registers written through WriteHWRegs, read back by ReadHWRegs
     uint32_t fb_seen_[2][3] = {};
+    uint32_t fb_logged_ = 0;
+    struct Fb {
+        uint32_t left = 0, right = 0, stride = 0, format = 0;
+    } fb_[2];
+    struct PhysMem;
+    std::unique_ptr<PhysMem> phys_;
+    std::unique_ptr<pica::Gpu> gpu_;
+    uint32_t gx_seen_ = 0;  // bit n: the log line of GX command n was printed
     bool shm_ready();
     void queue_interrupt(uint32_t client, Interrupt i);
     void signal_all();
@@ -101,17 +116,20 @@ private:
 class Dsp : public TableService {
 public:
     // DSP memory as the process sees it (3dbrew "DSP Services"): 0x1FF00000, data memory from +0x40000, two bytes per DSP word.
-    static constexpr uint32_t kDspVaddr = 0x1FF40000, kStructCount = 15, kStructBase = 0x8000, kStructStride = 0x400;  // in DSP words
+    static constexpr uint32_t kDspVaddr = 0x1FF40000;
     explicit Dsp(Hle& h);
+    ~Dsp() override;
     const char* name() const override { return "dsp::DSP"; }
-    void audio_frame();  // one DSP audio frame elapsed
+    void audio_frame();  // one DSP audio frame elapsed (the service lock is held by the caller)
+    const DspModel& model() const;
 
 private:
+    struct Mem;
+    std::unique_ptr<Mem> mem_;
+    std::unique_ptr<DspModel> model_;
+    uint32_t events_[3][4] = {};  // interrupt type, pipe
     uint32_t sem_event_ = 0;
-    uint32_t pipe_event_[4] = {};
-    std::vector<uint8_t> pipe_data_[4];
-    bool audio_on_ = false;
-    uint16_t frame_counter_ = 0;
+    uint16_t sem_ = 0, sem_mask_ = 0;
 };
 
 // hid:USER -------------------------------------------------------------------------------------------------------------------

@@ -95,14 +95,19 @@ Hle::Hle(Env& env, Config cfg) : env_(env), cfg_(std::move(cfg)) {
     services_["ndm:u"] = make_ndm(*this);
     services_["y2r:u"] = make_y2r(*this);
     if (cfg_.vblank_thread) {
+        // One host thread keeps both clocks: the display interrupts at 60 Hz and the DSP audio frames (160 samples at 32 728.5 Hz).
         frame_thread_ = std::thread([this] {
+            using clock = std::chrono::steady_clock;
+            constexpr auto kVblank = std::chrono::nanoseconds(16666667);
+            constexpr auto kAudio = std::chrono::nanoseconds(uint64_t(dsp::kFrameTicks) * 1000000000ull / 268111856ull);
             std::unique_lock<std::mutex> lk(stop_mu_);
-            auto next = std::chrono::steady_clock::now();
+            auto next_v = clock::now() + kVblank, next_a = clock::now() + kAudio;
             while (!stop_) {
-                next += std::chrono::nanoseconds(16666667);
-                if (stop_cv_.wait_until(lk, next, [this] { return stop_; })) break;
+                if (stop_cv_.wait_until(lk, std::min(next_v, next_a), [this] { return stop_; })) break;
                 lk.unlock();
-                vblank();
+                const auto now = clock::now();
+                if (now >= next_v) vblank(), next_v += kVblank;
+                if (now >= next_a) audio_frame(), next_a += kAudio;
                 lk.lock();
             }
         });
@@ -122,6 +127,20 @@ void Hle::vblank() {
     std::lock_guard<std::mutex> g(mu_);
     gsp_->vblank();
     hid_->update();
+}
+
+bool Hle::screenshot(uint32_t screen, pica::Image& img) {
+    std::lock_guard<std::mutex> g(mu_);
+    return gsp_->read_screen(screen, img);
+}
+
+std::string Hle::gpu_summary() {
+    std::lock_guard<std::mutex> g(mu_);
+    return gsp_->gpu_summary();
+}
+
+void Hle::audio_frame() {
+    std::lock_guard<std::mutex> g(mu_);
     dsp_->audio_frame();
 }
 

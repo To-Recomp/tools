@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // 3ds-run end to end: a program assembled from host_programs/<name>.s is wrapped in a synthetic NCCH, arm11-gen turns it into C++,
 // the host compiler builds it with the 3ds-run host library, and the resulting 3ds-run is started on the image.
-// Usage: test_host <basic|threads|arbiter|hle_srv|hle_gsp|hle_errf|unimplemented_svc|spin|bad_call>
+// Usage: test_host <basic|threads|arbiter|hle_srv|hle_gsp|hle_errf|unimplemented_svc|spin|bad_call|timer>
 #include <cstring>
 #include <fstream>
 
@@ -14,6 +14,7 @@
 #include "host_programs/hle_gsp.inc"
 #include "host_programs/hle_srv.inc"
 #include "host_programs/spin.inc"
+#include "host_programs/timer.inc"
 #include "host_programs/threads.inc"
 #include "host_programs/unimplemented_svc.inc"
 #include "synth.hpp"
@@ -51,6 +52,7 @@ int main(int argc, char** argv) {
     else if (name == "hle_errf") text = bytes_of(kHostHleErrfWords, sizeof kHostHleErrfWords / 4);
     else if (name == "unimplemented_svc") text = bytes_of(kHostUnimplementedSvcWords, sizeof kHostUnimplementedSvcWords / 4);
     else if (name == "spin") text = bytes_of(kHostSpinWords, sizeof kHostSpinWords / 4);
+    else if (name == "timer") text = bytes_of(kHostTimerWords, sizeof kHostTimerWords / 4);
     else if (name == "arbiter") text = bytes_of(kHostArbiterWords, sizeof kHostArbiterWords / 4);
     else if (name == "bad_call") text = bytes_of(kHostBadCallWords, sizeof kHostBadCallWords / 4);
     else return 2;
@@ -131,6 +133,10 @@ int main(int argc, char** argv) {
             CHECK(has(out, "svc 0x11 (GetCurrentProcessorNumber) is not implemented (answered with an error)"));
         } else if (name == "arbiter") {
             rc = run("--timeout 30", out);
+            if (rc != 0) std::fprintf(stderr, "%s\n", out.c_str());
+            CHECK_EQ(rc, 0);
+        } else if (name == "timer") {
+            rc = run("--timeout 20", out);
             if (rc != 0) std::fprintf(stderr, "%s\n", out.c_str());
             CHECK_EQ(rc, 0);
         } else if (name == "spin") {

@@ -88,6 +88,12 @@ public:
     bool write(uint32_t addr, const void* src, uint32_t n);
     bool read_cstr(uint32_t addr, std::string& out, uint32_t max) const;
 
+    // The host address of a guest word (any permission; null when the page is not mapped): for kernel code that must update a word atomically with
+    // the guest's own LDREX/STREX (address arbiter).
+    uint32_t* host_word(uint32_t addr) const {
+        uint8_t* p = host_[addr >> kPageShift];
+        return p ? reinterpret_cast<uint32_t*>(p + (addr & (kPageSize - 1))) : nullptr;
+    }
     uint8_t* const* read_table() const { return rd_; }
     uint8_t* const* write_table() const { return wr_; }
 

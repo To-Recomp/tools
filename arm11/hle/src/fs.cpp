@@ -373,7 +373,7 @@ private:
     uint32_t unavailable(uint32_t id) {
         if (id == kArchiveSaveData && !hle_->config().title.save_dir.empty()) {
             hle_->logf("hle: fs:USER OpenArchive SaveData: the save archive is not formatted");
-            return res::FsArchiveNotFound;
+            return res::FsNotFormatted;
         }
         if (id == 0x9 || id == 0xA) {  // SDMC: there is no SD card
             hle_->logf("hle: fs:USER archive 0x%x (SDMC): no SD card (answered: media not found)", id);

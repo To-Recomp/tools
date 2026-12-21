@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // gsp::Gpu (3dbrew "GSPGPU", "GSP Shared Memory"). The service layer is complete enough for a title to start rendering: rendering right,
 // interrupt relay queue and shared memory, GX command queue, framebuffer info, display interrupts at 60 Hz, command acknowledgements.
-// What the GPU does with a GX command is NOT implemented: every command is logged with its parameters, accepted, and answered with the
-// interrupt the real GPU raises when it is done (MemoryFill: PSC0/PSC1, DisplayTransfer and TextureCopy: PPF, ProcessCommandList: P3D,
-// RequestDma: DMA). No memory is filled, copied or drawn and nothing is displayed.
+// The GX commands run on the PICA200 model (ctrhle/pica.hpp) synchronously while the title's TriggerCmdReqQueue is handled; the interrupt the real
+// GPU raises when it is done follows at once (MemoryFill: PSC0/PSC1, DisplayTransfer and TextureCopy: PPF, ProcessCommandList: P3D, RequestDma: DMA).
+// The first command of each kind is logged with its parameters (all of them with --trace).
 #include <cstring>
 
 #include "internal.hpp"
@@ -20,6 +20,64 @@ const char* gx_name(uint32_t id) {
     return id < 6 ? n[id] : "unknown";
 }
 }  // namespace
+
+// Physical memory of the GPU as the process sees it: VRAM at 0x18000000 is mapped at 0x1F000000, the linear heap at 0x14000000 is the start of FCRAM
+// at 0x20000000 (3dbrew "Memory layout"; the application memory region starts at the beginning of FCRAM here).
+namespace {
+bool p2v(uint32_t p, uint32_t& v) {
+    if (p >= 0x20000000 && p < 0x28000000) return v = p - 0x20000000 + 0x14000000, true;
+    if (p >= 0x18000000 && p < 0x18600000) return v = p - 0x18000000 + 0x1F000000, true;
+    return false;
+}
+bool v2p(uint32_t v, uint32_t& p) {
+    if (v >= 0x14000000 && v < 0x1C000000) return p = v - 0x14000000 + 0x20000000, true;
+    if (v >= 0x1F000000 && v < 0x1F600000) return p = v - 0x1F000000 + 0x18000000, true;
+    return false;
+}
+}  // namespace
+
+struct Gsp::PhysMem : pica::PhysicalMemory {
+    Env& env;
+    explicit PhysMem(Env& e) : env(e) {}
+    bool contiguous(uint32_t p, uint32_t n, uint32_t& v) const {
+        uint32_t e;
+        return n && p2v(p, v) && p2v(p + n - 1, e) && e - v == n - 1;
+    }
+    bool read(uint32_t p, void* d, uint32_t n) override {
+        uint32_t v;
+        return n == 0 || (contiguous(p, n, v) && env.read(v, d, n));
+    }
+    bool write(uint32_t p, const void* s, uint32_t n) override {
+        uint32_t v;
+        return n == 0 || (contiguous(p, n, v) && env.write(v, s, n));
+    }
+};
+
+Gsp::~Gsp() = default;
+
+bool Gsp::read_screen(uint32_t screen, pica::Image& img) {
+    if (screen > 1 || !fb_[screen].left) return false;
+    uint32_t p;
+    if (!v2p(fb_[screen].left, p)) return false;
+    if (!pica::read_lcd_framebuffer(*phys_, p, pica::PixelFormat(std::min<uint32_t>(fb_[screen].format & 7, 4)), fb_[screen].stride, screen == 0 ? 400 : 320, 240, img)) return false;
+    img.address = fb_[screen].left, img.stride = fb_[screen].stride, img.format = fb_[screen].format;
+    return true;
+}
+
+std::string Gsp::gpu_summary() const {
+    const pica::Stats& s = gpu_->stats();
+    char b[700];
+    std::snprintf(b, sizeof b,
+                  "gpu: %llu command lists, %llu register writes, %llu draws (%llu indexed), %llu vertices, %llu triangles (%llu clipped), %llu fragments, %llu shader runs "
+                  "(%llu steps, %llu faults), %llu fills, %llu display transfers, %llu texture copies",
+                  (unsigned long long)s.lists, (unsigned long long)s.register_writes, (unsigned long long)s.draws, (unsigned long long)s.indexed_draws,
+                  (unsigned long long)s.vertices, (unsigned long long)s.triangles, (unsigned long long)s.triangles_clipped, (unsigned long long)s.fragments,
+                  (unsigned long long)s.shader_invocations, (unsigned long long)s.shader_steps, (unsigned long long)s.shader_faults, (unsigned long long)s.fills,
+                  (unsigned long long)s.display_transfers, (unsigned long long)s.texture_copies);
+    std::string r = b;
+    for (const auto& u : s.unsupported) r += "; not implemented: " + u.first + " x" + std::to_string(u.second);
+    return r;
+}
 
 bool Gsp::shm_ready() { return shm_ != nullptr; }
 
@@ -56,7 +114,9 @@ void Gsp::take_framebuffer_info(uint32_t client) {
         if (!(hdr[1] & 1)) continue;
         const uint8_t* e = hdr + 4 + (hdr[0] & 1) * 0x1C;  // the entry the client wrote: header index selects it
         const uint32_t left = rd32(e + 4), right = rd32(e + 8), fmt = rd32(e + 16);
-        if (left != fb_seen_[screen][0] || fmt != fb_seen_[screen][1]) {
+        fb_[screen] = Fb{left, right, rd32(e + 12), fmt};
+        if ((left != fb_seen_[screen][0] || fmt != fb_seen_[screen][1]) && fb_logged_ < 6) {
+            fb_logged_++;
             hle_->logf("hle: gsp framebuffer info %s screen: left 0x%08x right 0x%08x stride %u format 0x%x", screen ? "bottom" : "top", left, right, rd32(e + 12), fmt);
             fb_seen_[screen][0] = left;
             fb_seen_[screen][1] = fmt;
@@ -79,30 +139,49 @@ void Gsp::vblank() {
 void Gsp::gx_command(uint32_t client, const uint32_t* w) {
     const uint32_t id = w[0] & 0xFF;
     gx_commands_++;
+    const bool log = hle_->config().trace || (id < 32 && !(gx_seen_ >> id & 1));
+    if (id < 32) gx_seen_ |= 1u << id;
+    uint32_t a, b;
     switch (id) {
-        case 0:
-            hle_->logf("hle: gx RequestDma src 0x%08x dst 0x%08x size 0x%x flush %u", w[1], w[2], w[3], w[7]);
+        case 0: {  // RequestDma: [1] source, [2] destination, [3] size (virtual addresses): a plain copy
+            if (log) hle_->logf("hle: gx RequestDma src 0x%08x dst 0x%08x size 0x%x flush %u", w[1], w[2], w[3], w[7]);
+            std::vector<uint8_t> buf(w[3]);
+            if (!hle_->env().read(w[1], buf.data(), w[3]) || !hle_->env().write(w[2], buf.data(), w[3])) hle_->logf("hle: gx RequestDma outside mapped memory ignored");
             queue_interrupt(client, DMA);
             break;
+        }
         case 1:
-            hle_->logf("hle: gx ProcessCommandList buffer 0x%08x size 0x%x update gas %u flush %u", w[1], w[2], w[3], w[7]);
+            if (log) hle_->logf("hle: gx ProcessCommandList buffer 0x%08x size 0x%x update gas %u flush %u", w[1], w[2], w[3], w[7]);
+            if (v2p(w[1], a)) gpu_->process_command_list(a, w[2]);
+            else hle_->logf("hle: gx ProcessCommandList buffer 0x%08x is not GPU memory: ignored", w[1]);
             queue_interrupt(client, P3D);
             break;
-        case 2:
-            hle_->logf("hle: gx MemoryFill buf0 0x%08x-0x%08x value 0x%08x, buf1 0x%08x-0x%08x value 0x%08x, control 0x%08x", w[1], w[3], w[2], w[4], w[6], w[5], w[7]);
-            if (w[1]) queue_interrupt(client, PSC0);
-            if (w[4]) queue_interrupt(client, PSC1);
+        case 2:  // MemoryFill: two buffers, [1] start [2] value [3] end, [4] start [5] value [6] end, [7] controls (16 bits each)
+            if (log) hle_->logf("hle: gx MemoryFill buf0 0x%08x-0x%08x value 0x%08x, buf1 0x%08x-0x%08x value 0x%08x, control 0x%08x", w[1], w[3], w[2], w[4], w[6], w[5], w[7]);
+            for (int k = 0; k < 2; k++) {
+                const uint32_t s0 = w[1 + 3 * k], v = w[2 + 3 * k], e0 = w[3 + 3 * k], ctl = k ? w[7] >> 16 : w[7] & 0xFFFF;
+                if (!s0) continue;
+                if (v2p(s0, a) && v2p(e0 - 1, b)) gpu_->memory_fill(pica::MemoryFill{a, b + 1, v, bool(ctl >> 8 & 1), bool(ctl >> 9 & 1)});
+                else hle_->logf("hle: gx MemoryFill range 0x%08x-0x%08x is not GPU memory: ignored", s0, e0);
+                queue_interrupt(client, k ? PSC1 : PSC0);
+            }
             break;
-        case 3:
-            hle_->logf("hle: gx DisplayTransfer src 0x%08x dst 0x%08x in dim 0x%08x out dim 0x%08x flags 0x%08x", w[1], w[2], w[3], w[4], w[5]);
+        case 3: {  // DisplayTransfer
+            if (log) hle_->logf("hle: gx DisplayTransfer src 0x%08x dst 0x%08x in dim 0x%08x out dim 0x%08x flags 0x%08x", w[1], w[2], w[3], w[4], w[5]);
+            if (v2p(w[1], a) && v2p(w[2], b))
+                gpu_->display_transfer(pica::DisplayTransfer{a, b, w[3] & 0xFFFF, w[3] >> 16, w[4] & 0xFFFF, w[4] >> 16, w[5]});
+            else hle_->logf("hle: gx DisplayTransfer addresses are not GPU memory: ignored");
             queue_interrupt(client, PPF);
             break;
-        case 4:
-            hle_->logf("hle: gx TextureCopy src 0x%08x dst 0x%08x size 0x%x in 0x%08x out 0x%08x flags 0x%08x", w[1], w[2], w[3], w[4], w[5], w[6]);
+        }
+        case 4:  // TextureCopy: [1] source, [2] destination, [3] size, [4] input width (low) and gap (high), [5] output width and gap, [6] flags
+            if (log) hle_->logf("hle: gx TextureCopy src 0x%08x dst 0x%08x size 0x%x in 0x%08x out 0x%08x flags 0x%08x", w[1], w[2], w[3], w[4], w[5], w[6]);
+            if (v2p(w[1], a) && v2p(w[2], b)) gpu_->texture_copy(pica::TextureCopy{a, b, w[3], w[4] & 0xFFFF, w[4] >> 16, w[5] & 0xFFFF, w[5] >> 16});
+            else hle_->logf("hle: gx TextureCopy addresses are not GPU memory: ignored");
             queue_interrupt(client, PPF);
             break;
-        case 5:
-            hle_->logf("hle: gx FlushCacheRegions 0x%08x+0x%x 0x%08x+0x%x 0x%08x+0x%x", w[1], w[2], w[3], w[4], w[5], w[6]);
+        case 5:  // FlushCacheRegions: the caches are not modelled
+            if (log) hle_->logf("hle: gx FlushCacheRegions 0x%08x+0x%x 0x%08x+0x%x 0x%08x+0x%x", w[1], w[2], w[3], w[4], w[5], w[6]);
             break;
         default:
             hle_->logf("hle: gx command 0x%02x unknown: %08x %08x %08x %08x %08x %08x %08x %08x", id, w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]);
@@ -129,6 +208,9 @@ void Gsp::process_queue(uint32_t client) {
 
 Gsp::Gsp(Hle& h) {
     hle_ = &h;
+    phys_ = std::make_unique<PhysMem>(h.env());
+    gpu_ = std::make_unique<pica::Gpu>(*phys_, [this](const std::string& l) { hle_->log(l); });
+    gpu_->set_verbose(h.config().trace);
     cmd(0x0013, "RegisterInterruptRelayQueue", [this](Call& c) {  // [1] flags, [2] descriptor, [3] event. Reply: result, thread index, descriptor, shared memory
         if (clients_ >= kMaxClients) return c.done(res::OutOfRange);
         if (!shm_handle_) {

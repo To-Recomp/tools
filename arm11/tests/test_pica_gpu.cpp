@@ -1,0 +1,151 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// PICA200 GPU model: pixel codecs, GX fill/transfer/copy, ETC1, a triangle through the whole command-list path, PNG output.
+#include <cstring>
+
+#include "check.hpp"
+#include "ctrhle/pica.hpp"
+#include "ctrhle/png.hpp"
+#include "pica_texture.hpp"
+
+using namespace ctrhle::pica;
+
+namespace {
+struct Mem : PhysicalMemory {
+    std::vector<uint8_t> vram = std::vector<uint8_t>(0x100000);
+    bool at(uint32_t p, uint32_t n, uint8_t*& h) {
+        if (p < 0x18000000 || uint64_t(p) + n > 0x18000000u + vram.size()) return false;
+        h = &vram[p - 0x18000000];
+        return true;
+    }
+    bool read(uint32_t p, void* d, uint32_t n) override { uint8_t* h; return at(p, n, h) && (std::memcpy(d, h, n), true); }
+    bool write(uint32_t p, const void* s, uint32_t n) override { uint8_t* h; return at(p, n, h) && (std::memcpy(h, s, n), true); }
+};
+constexpr uint32_t B = 0x18000000;
+
+uint32_t f24(float f) {
+    uint32_t b;
+    std::memcpy(&b, &f, 4);
+    if (!(b << 1)) return 0;
+    return (b >> 31) << 23 | (((b >> 23 & 0xFF) - 127 + 63) & 0x7F) << 16 | (b >> 7 & 0xFFFF);
+}
+
+void cl(std::vector<uint32_t>& w, uint32_t id, std::initializer_list<uint32_t> v) {  // consecutive-write group
+    std::vector<uint32_t> d(v);
+    w.push_back(d[0]);
+    w.push_back(id | 0xF0000u | uint32_t(d.size() - 1) << 20 | 1u << 31);
+    for (size_t i = 1; i < d.size(); i++) w.push_back(d[i]);
+    if ((d.size() - 1) & 1) w.push_back(0);
+}
+
+void test_codecs() {
+    uint8_t p[4];
+    for (int f = 0; f < 5; f++) {
+        encode_pixel(PixelFormat(f), Rgba{255, 0, 255, 255}, p);
+        const Rgba c = decode_pixel(PixelFormat(f), p);
+        CHECK(c.r == 255 && c.g == 0 && c.b == 255);
+    }
+    encode_pixel(PixelFormat::RGBA8, Rgba{1, 2, 3, 4}, p);
+    CHECK(p[0] == 4 && p[1] == 3 && p[2] == 2 && p[3] == 1);
+    CHECK_EQ(tiled_offset(1, 0, 16, 4), 4u);
+    CHECK_EQ(tiled_offset(0, 1, 16, 4), 8u);
+    CHECK_EQ(tiled_offset(8, 0, 16, 4), 256u);
+    CHECK_EQ(tiled_offset(0, 8, 16, 4), 16u * 8 * 4);
+}
+
+void test_blits() {
+    Mem m;
+    Gpu g(m, [](const std::string&) {});
+    g.memory_fill({B, B + 16, 0xAABBCCDD, false, true});
+    CHECK_EQ(m.vram[0], 0xDD); CHECK_EQ(m.vram[3], 0xAA); CHECK_EQ(m.vram[12], 0xDD);
+    g.memory_fill({B + 32, B + 38, 0x332211, true, false});
+    CHECK_EQ(m.vram[32], 0x11); CHECK_EQ(m.vram[35], 0x11); CHECK_EQ(m.vram[34], 0x33);
+    // texture copy with a gap: 16 bytes per line in, 32-byte lines out
+    for (int i = 0; i < 32; i++) m.vram[0x100 + i] = uint8_t(i);
+    g.texture_copy({B + 0x100, B + 0x200, 32, 1, 0, 1, 1});
+    CHECK_EQ(m.vram[0x200 + 15], 15); CHECK_EQ(m.vram[0x200 + 32], 16);
+    // display transfer: a tiled 8x8 RGBA8 surface to a linear RGB8 one, flipped; pixel (x, y) = (x, y, 0)
+    for (uint32_t y = 0; y < 8; y++)
+        for (uint32_t x = 0; x < 8; x++) encode_pixel(PixelFormat::RGBA8, Rgba{uint8_t(x), uint8_t(y), 0, 255}, &m.vram[0x1000 + tiled_offset(x, y, 8, 4)]);
+    g.display_transfer({B + 0x1000, B + 0x2000, 8, 8, 8, 8, 1u | 1u << 12});
+    uint8_t* o = &m.vram[0x2000 + (0 * 8 + 3) * 3];  // output row 0 = input row 7
+    CHECK_EQ(o[2], 3); CHECK_EQ(o[1], 7); CHECK_EQ(o[0], 0);
+}
+
+void test_etc1() {
+    uint8_t d[32] = {};
+    d[7] = 0xFF;  // block 0: individual mode, both bases red 15, table 0, all indices 0: red + 2
+    const Rgba c = decode_texel(12, d, 32, 8, 1, 2);
+    CHECK(c.r == 255 && c.g == 2 && c.b == 2 && c.a == 255);
+    const Rgba z = decode_texel(12, d, 32, 8, 5, 1);  // block 1 is all zero: black +2
+    CHECK(z.r == 2 && z.g == 2);
+}
+
+void test_triangle() {
+    Mem m;
+    std::vector<std::string> logs;
+    Gpu g(m, [&](const std::string& s) { logs.push_back(s); });
+    // vertices: position + colour, covering the left half of a 16x16 target
+    const float vtx[3][8] = {{-1, -1, -0.5f, 1, 1, 0, 0, 1}, {0, -1, -0.5f, 1, 1, 0, 0, 1}, {-1, 3, -0.5f, 1, 1, 0, 0, 1}};
+    std::memcpy(&m.vram[0x4000], vtx, sizeof vtx);
+    std::vector<uint32_t> w;
+    cl(w, 0x2CB, {0});  // shader: mov o0, v0; mov o1, v1; end
+    cl(w, 0x2CC, {0x13u << 26 | 0u << 21 | 0 << 12, 0x13u << 26 | 1u << 21 | 1u << 12, 0x22u << 26});
+    cl(w, 0x2D5, {0});
+    cl(w, 0x2D6, {0xF | 0x1B << 5 | 0x1B << 14});
+    cl(w, 0x2BA, {0});
+    cl(w, 0x2BB, {0x10});
+    cl(w, 0x4F, {2});
+    cl(w, 0x50, {0 | 1 << 8 | 2 << 16 | 3 << 24, 8 | 9 << 8 | 10 << 16 | 11 << 24});
+    cl(w, 0x41, {f24(8.0f)});
+    cl(w, 0x43, {f24(8.0f)});
+    cl(w, 0x4D, {f24(1.0f), 0});
+    cl(w, 0x68, {0});
+    cl(w, 0x6D, {1});
+    cl(w, 0x11E, {16u | 15u << 12});
+    cl(w, 0x117, {0});
+    cl(w, 0x11D, {(B >> 3)});
+    cl(w, 0x113, {0xF});
+    cl(w, 0x102, {3});
+    cl(w, 0x107, {0xF00});
+    cl(w, 0xC0, {0, 0, 0, 0, 0});  // stage 0: primary colour, replace
+    for (uint32_t s : {0xC8u, 0xD0u, 0xD8u, 0xF0u, 0xF8u}) cl(w, s, {0x000F000F, 0, 0, 0, 0});
+    cl(w, 0x200, {(B + 0x4000) >> 3});
+    cl(w, 0x201, {0xFF});
+    cl(w, 0x202, {0x10000000});
+    cl(w, 0x203, {0, 0x10, 0x20200000});
+    cl(w, 0x25E, {0});
+    cl(w, 0x228, {3});
+    cl(w, 0x22E, {1});
+    w.push_back(0);
+    w.push_back(0);
+    CHECK(m.write(B + 0x8000, w.data(), uint32_t(w.size() * 4)));
+    g.process_command_list(B + 0x8000, uint32_t(w.size() * 4));
+    CHECK_EQ(g.stats().draws, uint64_t(1));
+    CHECK_EQ(g.stats().triangles, uint64_t(1));
+    auto px = [&](uint32_t x, uint32_t y) { return decode_pixel(PixelFormat::RGBA8, &m.vram[tiled_offset(x, 15 - y, 16, 4)]); };
+    const Rgba in = px(2, 5), out = px(12, 5);
+    CHECK(in.r == 255 && in.g == 0 && in.a == 255);
+    CHECK(out.r == 0 && out.a == 0);
+}
+
+void test_png() {
+    const uint8_t img[2 * 2 * 4] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
+    const auto p = ctrhle::encode_png(2, 2, img);
+    CHECK(p.size() > 50 && p[1] == 'P' && p[2] == 'N' && p[3] == 'G');
+    // IDAT: zlib header, one stored block with the filtered rows
+    size_t i = 8 + 12 + 13 + 8;
+    CHECK(p[i - 4] == 'I' && p[i - 3] == 'D');
+    CHECK(p[i + 2] == 1);  // final stored block
+    CHECK_EQ(p[i + 7], 0);  // filter byte of row 0
+    CHECK(std::memcmp(&p[i + 8], img, 8) == 0);
+}
+}  // namespace
+
+int main() {
+    test_codecs();
+    test_blits();
+    test_etc1();
+    test_triangle();
+    test_png();
+    return check_result();
+}

@@ -13,6 +13,12 @@ add_executable(test_hle test_hle.cpp)
 target_link_libraries(test_hle PRIVATE arm11_testlib ctrhle)
 target_include_directories(test_hle PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../hle/src)
 add_test(NAME arm11_hle COMMAND test_hle)
+foreach(t dsp y2r pica_shader pica_gpu)
+  add_executable(test_${t} test_${t}.cpp)
+  target_link_libraries(test_${t} PRIVATE arm11_testlib ctrhle)
+  target_include_directories(test_${t} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../hle/src)
+  add_test(NAME arm11_${t} COMMAND test_${t})
+endforeach()
 
 # CLI end to end on a synthetic image written by the test itself.
 add_executable(test_cli_image test_cli_image.cpp)
@@ -36,7 +42,7 @@ foreach(t e2e_flow e2e_cases)
 endforeach()
 
 # 3ds-run end to end: arm11-gen on a synthetic NCCH, the generated sources built with the host library.
-foreach(t basic threads arbiter hle_srv hle_gsp hle_errf unimplemented_svc spin bad_call)
+foreach(t basic threads arbiter hle_srv hle_gsp hle_errf unimplemented_svc spin bad_call timer)
   add_executable(test_host_${t} test_host.cpp)
   target_link_libraries(test_host_${t} PRIVATE arm11_testlib)
   target_compile_definitions(test_host_${t} PRIVATE ${E2E_DEFS}

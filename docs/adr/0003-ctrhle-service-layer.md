@@ -19,3 +19,7 @@ A title that runs under `3ds-run` talks to the system modules over IPC (`srv:`, 
 - Adding a service is one file plus tests; the runtime does not change.
 - Handles, result codes outside 3dbrew's tables, and the APT applet manager are approximations of the system's; see the README table.
 - Running the title is non-deterministic in thread timing; the request list was identical over repeated runs and across US, EU and JP.
+
+## Amendment: one application core
+
+Guest threads run one at a time (a baton handed over when a thread sleeps, waits or is preempted at a slow poll), not truly in parallel, and `ArbitrateAddress` updates the guest word atomically. Titles are written for one core with a priority scheduler; the baton is first-come-first-served and ignores priorities. `--parallel` restores the old behaviour.

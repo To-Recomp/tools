@@ -335,6 +335,22 @@ int main() {
         CHECK(find(n, kBase + 0x10) == nullptr);
     }
 
+    // 12c. Gap pointer: an unreached word in the executable segment holding the address of unreached code (a function pointer cell).
+    {
+        Prog p;
+        const uint32_t mov1 = 0xE3A00001;
+        p.code(kBase, {kBxLr});
+        p.code(kBase + 0x20, {kBase + 0x80});            // the cell: nothing reads it as an instruction
+        p.code(kBase + 0x40, {kBase + 0x91});            // odd value (Thumb bit) and a target that is not code: ignored
+        p.code(kBase + 0x80, {mov1, kBxLr});             // preceded by unseen words, so neither the leaf scan nor a prologue finds it
+        p.code(kBase + 0xA0, {kBase + 0x84});            // points into the middle of a function: the target is not a head, refused
+        Analysis a = analyze(p.img);
+        CHECK(origin_is(a, kBase + 0x80, Origin::GapPointer));
+        CHECK(find(a, kBase + 0x84) == nullptr);
+        Analysis n = analyze(p.img, Options{true, false, true});
+        CHECK(find(n, kBase + 0x80) == nullptr);
+    }
+
     // 13. A direct call followed by data is a call that does not return: recorded, but it does not sink a speculative function.
     {
         Prog p;
