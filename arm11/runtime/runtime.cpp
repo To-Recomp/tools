@@ -116,12 +116,47 @@ void hint_yield(Cpu& c) {
 void vmsr(Cpu& c, uint32_t id, uint32_t v, uint32_t addr) {
     switch (id) {
         case 1:
-            if (v & 0x00370000u) unsupported(c, addr, "FPSCR with a vector length or stride (VFP short-vector mode)");
             c.fpscr = v;
             std::feclearexcept(FE_ALL_EXCEPT);
             return;
         case 8: c.fpexc = v; return;
         default: unsupported(c, addr, "vmsr to a VFP system register other than FPSCR and FPEXC");
+    }
+}
+
+// ---- VFP short vectors ---------------------------------------------------------------------------------------------------
+
+namespace {
+template <class T> T vec_apply(unsigned op, T acc, T a, T b) {
+    switch (op) {
+        case kVAdd: return fp_add(a, b);
+        case kVSub: return fp_sub(a, b);
+        case kVMul: return fp_mul(a, b);
+        case kVNmul: return -fp_mul(a, b);
+        case kVDiv: return fp_div(a, b);
+        case kVMla: return fp_add(acc, fp_mul(a, b));
+        case kVMls: return fp_sub(acc, fp_mul(a, b));
+        case kVNmla: return fp_sub(-acc, fp_mul(a, b));
+        case kVNmls: return fp_add(-acc, fp_mul(a, b));
+        case kVAbs: return std::fabs(b);
+        case kVNeg: return -b;
+        case kVSqrt: return fp_sqrt(b);
+        default: return b;  // kVCpy
+    }
+}
+}  // namespace
+
+void vfp_vector(Cpu& c, unsigned op, bool dbl, unsigned d, unsigned n, unsigned m) {
+    const unsigned bank = dbl ? 4 : 8, mask = bank - 1;
+    const unsigned stride = ((c.fpscr >> 20) & 3) == 3 ? 2 : 1;
+    const unsigned count = d < bank ? 1 : ((c.fpscr >> 16) & 7) + 1;
+    const bool m_scalar = m < bank;
+    for (unsigned i = 0; i < count; i++) {
+        const unsigned di = (d & ~mask) | ((d + i * stride) & mask);
+        const unsigned ni = (n & ~mask) | ((n + i * stride) & mask);
+        const unsigned mi = m_scalar ? m : (m & ~mask) | ((m + i * stride) & mask);
+        if (dbl) fset64(c, int(di), vec_apply<double>(op, fget64(c, int(di)), fget64(c, int(ni)), fget64(c, int(mi))));
+        else fset32(c, int(di), vec_apply<float>(op, fget32(c, int(di)), fget32(c, int(ni)), fget32(c, int(mi))));
     }
 }
 

@@ -23,7 +23,7 @@ Phase 2 of the ARM11 front end ([0001](0001-arm11-front-end.md)) turns the funct
 
 - A function returns to its C++ caller, never to the value in LR: `setjmp`/`longjmp`, coroutines built on LR and manual stack unwinding to a frame that is not the caller are not supported; they fault at the dispatcher or return to the wrong place. The return-through-a-copy case is the one exception that works because of `is_return`.
 - Code that exists only as data (a table of code in `.data`, code generated at run time) is not translated: calling it is a fault.
-- Cumulative VFP exception flags come from the host FPU, rounding is round-to-nearest except in conversions, flush-to-zero and default-NaN mode are not emulated, short-vector mode is refused. NaN results follow the VFP rules.
+- Cumulative VFP exception flags come from the host FPU, rounding is round-to-nearest except in conversions, flush-to-zero and default-NaN mode are not emulated, short vectors (FPSCR LEN/STRIDE) are run by `vfp_vector` when LEN is set (banks of 8 singles or 4 doubles, a source in bank 0 is a scalar, registers wrap inside the bank). NaN results follow the VFP rules.
 - LDREX/STREX is a host compare-and-swap on the value that was loaded, so a different thread that stores the same value back between them (ABA) goes unnoticed.
 - Unaligned loads and stores are plain host accesses (the ARM11 runs with unaligned access enabled on the 3DS); a store to the executable segment, an access to an unmapped page and a jump into data are faults.
 - Compile time and size of the output are proportional to the executable: 74 MiB of C++ for the US executable. The generated project defaults to `-O1`; nothing generated is committed or distributed.

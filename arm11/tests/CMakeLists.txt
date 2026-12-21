@@ -42,7 +42,7 @@ foreach(t e2e_flow e2e_cases)
 endforeach()
 
 # 3ds-run end to end: arm11-gen on a synthetic NCCH, the generated sources built with the host library.
-foreach(t basic threads arbiter hle_srv hle_gsp hle_errf unimplemented_svc spin bad_call timer)
+foreach(t basic threads mutex_exit arbiter hle_srv hle_gsp hle_errf unimplemented_svc spin bad_call timer)
   add_executable(test_host_${t} test_host.cpp)
   target_link_libraries(test_host_${t} PRIVATE arm11_testlib)
   target_compile_definitions(test_host_${t} PRIVATE ${E2E_DEFS}

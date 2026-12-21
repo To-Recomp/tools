@@ -547,11 +547,15 @@ private:
     // ---- speculative functions -----------------------------------------------------------------------------------
 
     // A function does not start in the middle of straight-line code: the word before is data, unseen, or ends a path.
-    bool boundary_ok(uint32_t a, bool thumb) const {
+    // Alignment padding (`nop`, `mov r0,r0`) before a function that starts with a push of LR also counts: the padding is not part of the
+    // function before it, and a caller may enter at the padding while a table points at the push.
+    bool boundary_ok(uint32_t a, bool thumb, const Insn& first) const {
         if (thumb || a < base_ + 4) return true;
         if (A_.state[(a - 4 - base_) / 2] != State::ArmHead) return true;
         Insn prev;
-        return !fetch(a - 4, false, prev) || prev.terminates();
+        if (!fetch(a - 4, false, prev) || prev.terminates()) return true;
+        const bool padding = !prev.conditional() && (prev.op == Op::Nop || (prev.op == Op::Mov && prev.op2 == Opnd::Reg && prev.rd == prev.rm && prev.shamt == 0 && !prev.s));
+        return padding && looks_like_prologue(first);
     }
 
     bool try_function(uint32_t value, Origin origin, bool need_prologue) {
@@ -560,7 +564,7 @@ private:
         if (A_.functions.count(a)) return false;
         if (!in_text(a, thumb ? 2 : 4) || (!thumb && (a & 3))) return false;
         Insn first;
-        if (!fetch(a, thumb, first) || !first.valid() || ((need_prologue || thumb) ? !looks_like_prologue(first) : !boundary_ok(a, thumb))) return false;
+        if (!fetch(a, thumb, first) || !first.valid() || ((need_prologue || thumb) ? !looks_like_prologue(first) : !boundary_ok(a, thumb, first))) return false;
         // A pointer into the literal pool of another function would decode as code: those words are addresses or small constants (top
         // nibble 0, condition EQ), so a function reached from a literal pool or a data pointer must start with an unconditional instruction.
         if ((origin == Origin::LiteralPool || origin == Origin::DataPointer || origin == Origin::LeafScan || origin == Origin::GapPointer || origin == Origin::OffsetTable) && first.cond != kCondAl) return false;

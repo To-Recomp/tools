@@ -182,6 +182,9 @@ struct RequestRecord {
     uint64_t count = 0;
 };
 
+// The HID key bit of a button name (A B X Y L R ZL ZR START SELECT UP DOWN LEFT RIGHT, any case); 0 for an unknown name.
+uint32_t key_bit(const std::string& name);
+
 class Hle {
 public:
     Hle(Env& env, Config cfg);
@@ -199,6 +202,8 @@ public:
     void audio_frame();
     // The LCD as the title last handed it over (screen 0 top 400x240, 1 bottom 320x240); false before the first framebuffer.
     bool screenshot(uint32_t screen, pica::Image& img);
+    // The keys held from the next input sample on (3dbrew HID key bits: A 0, B 1, Select 2, Start 3, Right 4, Left 5, Up 6, Down 7, R 8, L 9, X 10, Y 11, ZL 14, ZR 15).
+    void set_buttons(uint32_t held);
     // One line of GPU statistics, with the features a draw asked for that the model does not implement.
     std::string gpu_summary();
 

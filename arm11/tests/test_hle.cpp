@@ -380,6 +380,27 @@ void test_hid() {
     std::memcpy(&tick, m, 8);
     CHECK(tick > 1000);
     for (int i = 0; i < 16; i++) CHECK_EQ(m[0x28 + index * 0x10 + i], 0);  // the newest pad entry is neutral
+    // keys: held, newly pressed, newly released
+    auto entry = [&](uint32_t k) {
+        uint32_t idx, v[3];
+        std::memcpy(&idx, m + 0x10, 4);
+        std::memcpy(v, m + 0x28 + idx * 0x10, 12);
+        return v[k];
+    };
+    r.hle->set_buttons(ctrhle::key_bit("start") | ctrhle::key_bit("A"));
+    r.hle->vblank();
+    CHECK_EQ(entry(0), 0x9u);
+    CHECK_EQ(entry(1), 0x9u);
+    CHECK_EQ(entry(2), 0u);
+    r.hle->vblank();
+    CHECK_EQ(entry(0), 0x9u);
+    CHECK_EQ(entry(1), 0u);  // not new any more
+    r.hle->set_buttons(ctrhle::key_bit("A"));
+    r.hle->vblank();
+    CHECK_EQ(entry(0), 0x1u);
+    CHECK_EQ(entry(2), 0x8u);  // Start released
+    CHECK_EQ(ctrhle::key_bit("zr"), 1u << 15);
+    CHECK_EQ(ctrhle::key_bit("nothing"), 0u);
     CHECK_EQ(r.call(*hid, {0x00110000})[1], 0u);
     CHECK_EQ(r.call(*hid, {0x00170000})[0], 0x00170080u);
 }

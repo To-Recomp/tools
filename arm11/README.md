@@ -188,7 +188,7 @@ Threads: guest threads run one at a time on the one application core (the baton 
 ## Limits
 
 - Only plain NCCH. No CIA, 3DSX, ELF, RomFS, no ACI parsing beyond the program id, no New3DS-only ExHeader flags.
-- No Thumb-2 and no NEON (neither exists in ARMv6K). VFP short-vector mode (FPSCR LEN/STRIDE) is decoded as scalar; code that uses it needs the runtime to honour FPSCR.
+- No Thumb-2 and no NEON (neither exists in ARMv6K). VFP short-vector mode (FPSCR LEN/STRIDE) is decoded as scalar; the generated code honours FPSCR at run time (`vfp_vector`).
 - Discovery finds what control flow, literal pools, data pointers, static constructor lists and prologues reveal.  Code reached only by arithmetic on addresses, leaf functions never referenced, and replicated library routines with computed jumps (`add pc,Rn,Rm` offsets, `movle pc,Rn` over a PC-relative table) stay unresolved and are listed.
 - Calls that do not return and call inline data after them are recognised only when the data is unreachable as code or already marked as a pool.
 - A fall-through into data after a `nop` (a weak-symbol thunk) is not recognised and decodes a few data words as instructions.
@@ -197,7 +197,7 @@ Threads: guest threads run one at a time on the one application core (the baton 
 Code generation and runtime:
 
 - A function returns to its C++ caller. Code that returns by other means (`setjmp`/`longjmp`, coroutines on LR, a stack unwound by hand) is not supported; an indirect branch to an address that is not a recompiled function entry is a fault naming the address. Functions that use LR as data (shared code that returns through an LR set inside the function, a callee that pops its return address) are emitted as regions with architectural control flow (ADR 0004). There is no interpreter fallback, so every function the analysis missed (see `--unresolved`, `--gaps`) shows up as such a fault at run time.
-- VFP: rounding to nearest (conversions honour FPSCR RMODE), flush-to-zero and default-NaN mode are not emulated, short-vector mode (FPSCR LEN/STRIDE) is refused, the cumulative exception flags come from the host FPU (underflow is detected after rounding on x86, before on ARM), `vmrs` of FPSID/FPINST is refused.
+- VFP: rounding to nearest (conversions honour FPSCR RMODE), flush-to-zero and default-NaN mode are not emulated, short vectors (FPSCR LEN/STRIDE) are supported for the data-processing and copy instructions (the reference model QEMU takes STRIDE=0b11 as 4, so the stride-2 form has no recorded case), the cumulative exception flags come from the host FPU (underflow is detected after rounding on x86, before on ARM), `vmrs` of FPSID/FPINST is refused.
 - LDREX/STREX: host compare-and-swap on the loaded value; ABA goes unnoticed. Exclusive and SWP accesses must be aligned.
 - Privileged instructions (`cps`, `srs`, `rfe`, `msr`/`mrs` of SPSR, S-bit PC writes, CP15 forms other than the thread registers and barriers) are faults, not emulated. `LDRT`/`STRT` and `LDM ^` behave as the plain forms; there is one mode.
 - No flush of the instruction cache is needed or emulated (barriers and cache maintenance are a host memory fence).

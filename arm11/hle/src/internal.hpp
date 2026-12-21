@@ -138,7 +138,8 @@ class Hid : public TableService {
 public:
     explicit Hid(Hle& h);
     const char* name() const override { return "hid:USER"; }
-    void update();  // one input sample: all pads neutral, the pad events are signalled
+    void update();  // one input sample: the held keys (set_buttons), circle pad centred, the pad events are signalled
+    void set_buttons(uint32_t held) { buttons_ = held; }
 
 private:
     uint32_t shm_handle_ = 0;
@@ -146,6 +147,7 @@ private:
     uint32_t events_[5] = {};
     uint32_t index_ = 0;
     uint64_t tick_ = 0;
+    uint32_t buttons_ = 0, previous_ = 0;
 };
 
 // Parameters read from the guest at an offset of the command buffer, for the path forms fs uses.
