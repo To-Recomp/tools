@@ -4,7 +4,10 @@ to-recomp/tools
 
 Recompilation tools we write ourselves, such as a 65816 static recompiler for the SNES. Tools we only fork keep their original name and live as separate forks in the organization.
 
-Status: M0, repository skeleton only.
+## Tools
+
+- [`sdk-identify/`](sdk-identify/): names Dolphin SDK functions of a stripped GameCube DOL (Python).
+- [`arm11/`](arm11/): ARM11 (ARMv6K, VFPv2) front end for Nintendo 3DS static recompilation: container reader, ARM/Thumb decoder and disassembler, function discovery, `arm11-analyze` (C++17, CMake). Decision record: [`docs/adr/0001-arm11-front-end.md`](docs/adr/0001-arm11-front-end.md).
 
 Not affiliated with or endorsed by Bandai Namco Entertainment, Sony Interactive Entertainment, Nintendo or any game publisher or developer. This project contains no game files; you bring your own copy of the game.
 
