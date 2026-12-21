@@ -439,6 +439,15 @@ inline uint32_t vmrs(Cpu& c, uint32_t id, uint32_t addr) {
         default: unsupported(c, addr, "vmrs of a VFP system register other than FPSCR and FPEXC");
     }
 }
-void vmsr(Cpu& c, uint32_t id, uint32_t v, uint32_t addr);  // FPSCR (short-vector mode is refused), FPEXC
+void vmsr(Cpu& c, uint32_t id, uint32_t v, uint32_t addr);  // FPSCR, FPEXC
+
+// Short vectors: FPSCR LEN (bits 18:16, length LEN + 1) and STRIDE (bits 21:20, 0b00 stride 1, 0b11 stride 2). With LEN = 0 every operation
+// is scalar; otherwise the data-processing instructions below run through vfp_vector.
+inline bool vlen(const Cpu& c) { return (c.fpscr & 0x00070000u) != 0; }
+enum VecOp : unsigned { kVAdd, kVSub, kVMul, kVNmul, kVDiv, kVMla, kVMls, kVNmla, kVNmls, kVAbs, kVNeg, kVSqrt, kVCpy };
+// Fd, Fn, Fm are register numbers of the instruction (single: s0-s31, double: d0-d15). A destination in bank 0 (s0-s7, d0-d3) makes the
+// operation scalar; a source in bank 0 of a vector operation is the same scalar for every element; the others step through their bank
+// (8 singles, 4 doubles) and wrap inside it. The elements are computed in order on the register file.
+void vfp_vector(Cpu& c, unsigned op, bool dbl, unsigned d, unsigned n, unsigned m);
 
 }  // namespace arm11rt

@@ -357,6 +357,25 @@ case("vmov_scalar", s2=0x11111111, s3=0x22222222, r4=0x44444444, r5=0x55555555, 
 fn("vmrs_vmsr", "arm", "vmrs r0, fpscr", "vmsr fpscr, r1", "vmrs r3, fpscr")
 case("vmrs_vmsr", r1=0x03000000, vfp=1)
 case("vmrs_vmsr", r1=0x00000000, fpscr=0x80000000, vfp=1)
+comment("VFP short vectors (FPSCR LEN and STRIDE): banks of 8 singles / 4 doubles, a scalar operand in bank 0, wrapping inside the bank")
+LEN4, LEN3 = 0x00030000, 0x00020000  # no STRIDE cases: QEMU takes STRIDE=0b11 as 4, the manual says 2
+VA = dict(s16=f32(1.0), s17=f32(2.0), s18=f32(3.0), s19=f32(4.0), s24=f32(10.0), s25=f32(20.0), s26=f32(30.0), s27=f32(40.0))
+fn("vecf_add", "arm", "vadd.f32 s8, s16, s24")
+case("vecf_add", fpscr=LEN4, vfp=1, **VA)
+case("vecf_add", fpscr=LEN3, vfp=1, **VA)
+case("vecf_add", fpscr=0, vfp=1, **VA)
+fn("vecf_mul_scalar", "arm", "vmul.f32 s8, s16, s1")  # s1 is in bank 0: the same factor for every element
+case("vecf_mul_scalar", fpscr=LEN4, s1=f32(0.5), vfp=1, **VA)
+fn("vecf_dest_scalar", "arm", "vadd.f32 s2, s16, s24")  # destination in bank 0: scalar whatever LEN says
+case("vecf_dest_scalar", fpscr=LEN4, vfp=1, **VA)
+fn("vecf_wrap", "arm", "vadd.f32 s14, s22, s30")  # every operand wraps inside its bank: s14 s15 s8, s22 s23 s16, s30 s31 s24
+case("vecf_wrap", fpscr=LEN3, s22=f32(1.0), s23=f32(2.0), s16=f32(5.0), s30=f32(10.0), s31=f32(20.0), s24=f32(50.0), vfp=1)
+fn("vecf_cpy", "arm", "vmov.f32 s8, s16", "vneg.f32 s12, s24")
+case("vecf_cpy", fpscr=LEN3, vfp=1, **VA)
+fn("vecf_mac", "arm", "vmla.f32 s8, s16, s24")
+case("vecf_mac", fpscr=LEN4, s8=f32(100.0), s9=f32(200.0), s10=f32(300.0), s11=f32(400.0), vfp=1, **VA)
+fn("vecd_add", "arm", "vadd.f64 d4, d8, d12")
+case("vecd_add", fpscr=0x00010000, s16=0, s17=0x3ff00000, s18=0, s19=0x40000000, s24=0, s25=0x40240000, s26=0, s27=0x40340000, vfp=1)
 comment("VFP loads and stores")
 fn("vldr_vstr", "arm", "vldr s0, [r1, #4]", "vldr d1, [r1, #8]", "vstr s0, [r1, #32]", "vstr d1, [r1, #40]", "vldr s6, [r1, #-4]")
 case("vldr_vstr", r1=B, vfp=1, d_200120=0, d_200128=0, d_20012c=0, **MEM)

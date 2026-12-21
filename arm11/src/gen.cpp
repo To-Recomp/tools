@@ -776,22 +776,25 @@ private:
         const char* ty = in.dbl ? "64" : "32";
         auto get = [&](unsigned r) { return S("fget%s(c, %u)", ty, r); };
         auto set = [&](unsigned r, const std::string& e) { return S("fset%s(c, %u, %s);\n", ty, r, e.c_str()); };
+        // data-processing instructions: scalar, or a short vector when FPSCR LEN is set
+        auto arith = [&](const char* vop, const std::string& scalar) {
+            code += S("if (vlen(c)) {\nvfp_vector(c, %s, %s, %u, %u, %u);\n} else {\n", vop, in.dbl ? "true" : "false", d, n, m) + scalar + "}\n";
+        };
         switch (in.op) {
-            case Op::Vadd: code += set(d, "fp_add(" + get(n) + ", " + get(m) + ")"); return;
-            case Op::Vsub: code += set(d, "fp_sub(" + get(n) + ", " + get(m) + ")"); return;
-            case Op::Vmul: code += set(d, "fp_mul(" + get(n) + ", " + get(m) + ")"); return;
-            case Op::Vnmul: code += set(d, "-fp_mul(" + get(n) + ", " + get(m) + ")"); return;
-            case Op::Vdiv: code += set(d, "fp_div(" + get(n) + ", " + get(m) + ")"); return;
-            case Op::Vmla: code += set(d, "fp_add(" + get(d) + ", fp_mul(" + get(n) + ", " + get(m) + "))"); return;
-            case Op::Vmls: code += set(d, "fp_sub(" + get(d) + ", fp_mul(" + get(n) + ", " + get(m) + "))"); return;
-            case Op::Vnmla: code += set(d, "fp_sub(-" + get(d) + ", fp_mul(" + get(n) + ", " + get(m) + "))"); return;
-            case Op::Vnmls: code += set(d, "fp_add(-" + get(d) + ", fp_mul(" + get(n) + ", " + get(m) + "))"); return;
-            case Op::Vabs: code += set(d, "std::fabs(" + get(m) + ")"); return;
-            case Op::Vneg: code += set(d, "-" + get(m)); return;
-            case Op::Vsqrt: code += set(d, "fp_sqrt(" + get(m) + ")"); return;
+            case Op::Vadd: arith("kVAdd", set(d, "fp_add(" + get(n) + ", " + get(m) + ")")); return;
+            case Op::Vsub: arith("kVSub", set(d, "fp_sub(" + get(n) + ", " + get(m) + ")")); return;
+            case Op::Vmul: arith("kVMul", set(d, "fp_mul(" + get(n) + ", " + get(m) + ")")); return;
+            case Op::Vnmul: arith("kVNmul", set(d, "-fp_mul(" + get(n) + ", " + get(m) + ")")); return;
+            case Op::Vdiv: arith("kVDiv", set(d, "fp_div(" + get(n) + ", " + get(m) + ")")); return;
+            case Op::Vmla: arith("kVMla", set(d, "fp_add(" + get(d) + ", fp_mul(" + get(n) + ", " + get(m) + "))")); return;
+            case Op::Vmls: arith("kVMls", set(d, "fp_sub(" + get(d) + ", fp_mul(" + get(n) + ", " + get(m) + "))")); return;
+            case Op::Vnmla: arith("kVNmla", set(d, "fp_sub(-" + get(d) + ", fp_mul(" + get(n) + ", " + get(m) + "))")); return;
+            case Op::Vnmls: arith("kVNmls", set(d, "fp_add(-" + get(d) + ", fp_mul(" + get(n) + ", " + get(m) + "))")); return;
+            case Op::Vabs: arith("kVAbs", set(d, "std::fabs(" + get(m) + ")")); return;
+            case Op::Vneg: arith("kVNeg", set(d, "-" + get(m))); return;
+            case Op::Vsqrt: arith("kVSqrt", set(d, "fp_sqrt(" + get(m) + ")")); return;
             case Op::Vmov:
-                if (in.dbl) code += S("c.s[%u] = c.s[%u];\nc.s[%u] = c.s[%u];\n", 2 * d, 2 * m, 2 * d + 1, 2 * m + 1);
-                else code += S("c.s[%u] = c.s[%u];\n", d, m);
+                arith("kVCpy", in.dbl ? S("c.s[%u] = c.s[%u];\nc.s[%u] = c.s[%u];\n", 2 * d, 2 * m, 2 * d + 1, 2 * m + 1) : S("c.s[%u] = c.s[%u];\n", d, m));
                 return;
             case Op::Vcmp: case Op::Vcmpe:
                 code += S("vcmp(c, %s, %s, %s);\n", get(d).c_str(), in.op2 == Opnd::None ? "0.0" : get(m).c_str(), in.op == Op::Vcmpe ? "true" : "false");

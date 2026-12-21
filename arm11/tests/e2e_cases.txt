@@ -4330,6 +4330,39 @@ fn vmrs_vmsr arm
 case vmrs_vmsr | r1=3000000 vfp | -> r3=03000000 fpscr=03000000
 case vmrs_vmsr | r1=0 fpscr=80000000 vfp | -> r0=80000000 fpscr=00000000
 
+# VFP short vectors (FPSCR LEN and STRIDE): banks of 8 singles / 4 doubles, a scalar operand in bank 0, wrapping inside the bank
+fn vecf_add arm
+  ee384a0c  | vadd.f32 s8, s16, s24
+  e12fff1e  | bx lr
+case vecf_add | fpscr=30000 vfp s16=3f800000 s17=40000000 s18=40400000 s19=40800000 s24=41200000 s25=41a00000 s26=41f00000 s27=42200000 | -> s8=41300000 s9=41b00000 s10=42040000 s11=42300000
+case vecf_add | fpscr=20000 vfp s16=3f800000 s17=40000000 s18=40400000 s19=40800000 s24=41200000 s25=41a00000 s26=41f00000 s27=42200000 | -> s8=41300000 s9=41b00000 s10=42040000
+case vecf_add | fpscr=0 vfp s16=3f800000 s17=40000000 s18=40400000 s19=40800000 s24=41200000 s25=41a00000 s26=41f00000 s27=42200000 | -> s8=41300000
+fn vecf_mul_scalar arm
+  ee284a20  | vmul.f32 s8, s16, s1
+  e12fff1e  | bx lr
+case vecf_mul_scalar | fpscr=30000 s1=3f000000 vfp s16=3f800000 s17=40000000 s18=40400000 s19=40800000 s24=41200000 s25=41a00000 s26=41f00000 s27=42200000 | -> s8=3f000000 s9=3f800000 s10=3fc00000 s11=40000000
+fn vecf_dest_scalar arm
+  ee381a0c  | vadd.f32 s2, s16, s24
+  e12fff1e  | bx lr
+case vecf_dest_scalar | fpscr=30000 vfp s16=3f800000 s17=40000000 s18=40400000 s19=40800000 s24=41200000 s25=41a00000 s26=41f00000 s27=42200000 | -> s2=41300000
+fn vecf_wrap arm
+  ee3b7a0f  | vadd.f32 s14, s22, s30
+  e12fff1e  | bx lr
+case vecf_wrap | fpscr=20000 s22=3f800000 s23=40000000 s16=40a00000 s30=41200000 s31=41a00000 s24=42480000 vfp | -> s8=425c0000 s14=41300000 s15=41b00000
+fn vecf_cpy arm
+  eeb04a48  | vmov.f32 s8, s16
+  eeb16a4c  | vneg.f32 s12, s24
+  e12fff1e  | bx lr
+case vecf_cpy | fpscr=20000 vfp s16=3f800000 s17=40000000 s18=40400000 s19=40800000 s24=41200000 s25=41a00000 s26=41f00000 s27=42200000 | -> s8=3f800000 s9=40000000 s10=40400000 s12=c1200000 s13=c1a00000 s14=c1f00000
+fn vecf_mac arm
+  ee084a0c  | vmla.f32 s8, s16, s24
+  e12fff1e  | bx lr
+case vecf_mac | fpscr=30000 s8=42c80000 s9=43480000 s10=43960000 s11=43c80000 vfp s16=3f800000 s17=40000000 s18=40400000 s19=40800000 s24=41200000 s25=41a00000 s26=41f00000 s27=42200000 | -> s8=42dc0000 s9=43700000 s10=43c30000 s11=440c0000
+fn vecd_add arm
+  ee384b0c  | vadd.f64 d4, d8, d12
+  e12fff1e  | bx lr
+case vecd_add | fpscr=10000 s16=0 s17=3ff00000 s18=0 s19=40000000 s24=0 s25=40240000 s26=0 s27=40340000 vfp | -> s9=40260000 s11=40360000
+
 # VFP loads and stores
 fn vldr_vstr arm
   ed910a01  | vldr s0, [r1, #4]
@@ -4973,7 +5006,7 @@ fn t_pc thumb
   a102      | adr r1, #8
   46c0      | nop
   4770      | bx lr
-case t_pc |  | -> r0=00119f04 r1=00119f0c
+case t_pc |  | -> r0=0011a604 r1=0011a60c
 fn t_ldr_str thumb
   6848      | ldr r0, [r1, #4]
   588b      | ldr r3, [r1, r2]
