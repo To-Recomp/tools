@@ -311,6 +311,17 @@ void test_gs_variable_primitive() {
     CHECK_EQ(both->g.stats().triangles, uint64_t(3));
 }
 
+void test_output_mask_compaction() {
+    // outputs o0 (position) and o3 (colour) are the only enabled ones: they arrive as the first and second entries of the output semantic map
+    Scene s({red_at(-1, -1), red_at(3, -1), red_at(-1, 3)});
+    cl(s.w, 0x2CB, {0});
+    cl(s.w, 0x2CC, {mov(0, 0), mov(3, 1), end_op});
+    cl(s.w, 0x2BD, {1u << 0 | 1u << 3});
+    s.draw(3);
+    CHECK_EQ(s.coverage(), 256);
+    CHECK(s.px(8, 8).r == 255 && s.px(8, 8).g == 0);
+}
+
 void test_gs_unit_sharing() {
     // without the geometry unit's own configuration (VSH_COM_MODE bit 0) the vertex shader's code and swizzle data land in both units
     Scene s({red_at(0, 0)});
@@ -491,6 +502,7 @@ int main() {
     test_gs_fixed_primitive();
     test_gs_variable_primitive();
     test_gs_unit_sharing();
+    test_output_mask_compaction();
     test_texture_filter();
     test_texture_mipmaps();
     test_texture_through_gpu();
