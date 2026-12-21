@@ -153,9 +153,9 @@ class Dol:
         return found
 
     def version_strings(self):
-        """{module: address} of the '<< Dolphin SDK - X release build' strings."""
+        """{module: address} of the "<< Dolphin SDK - X" (GameCube) and "<< RVL_SDK - X" (Wii) release build strings."""
         out = {}
-        for m in re.finditer(rb"<< Dolphin SDK - (\w+)[\s]", self.data):
+        for m in re.finditer(rb"<< (?:Dolphin|RVL)_?\s?SDK - (\w+)[\s]", self.data):
             for o, a, s in self.sections:
                 if o <= m.start() < o + s:
                     out[m.group(1).decode()] = a + m.start() - o

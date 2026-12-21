@@ -1,6 +1,6 @@
 # sdk-identify
 
-Names the Dolphin SDK functions of a stripped GameCube `main.dol` by comparing it with reference games whose decompilation projects published symbol maps.
+Names the Dolphin and Revolution SDK functions of a stripped GameCube or Wii `main.dol` by comparing it with reference games whose decompilation projects published symbol maps.
 
 Python 3 standard library only (3.8 or later).
 
@@ -23,6 +23,14 @@ python3 -m unittest -v          # in this directory, synthetic data only
 - `--truth names.csv`: names established independently (`addr,name`, comments after `#`). The run prints how many the result gets right, wrong, or leaves unnamed, for the merged result and for each reference alone.
 - `--manual`: `addr,name  # evidence` lines that override automatic matches.
 - `--evaluate`: held-out evaluation, see below.
+
+## Companion tools
+
+- `make_reference.py`: turns a named `main.dol` (an `addr,name` CSV plus the `matches.tsv` this tool wrote for it) into the `symbols.txt` and `splits.txt` that `--reference` reads, so a game this tool already named can serve as a reference.
+- `strxref.py main.dol REGEX [--funcs FILE]`: the functions that build the address of a string matching REGEX (`lis`+`addi`): name an SDK function by its panic message.
+- `sdaxref.py main.dol ADDR [--funcs FILE]`: the functions that address a small-data variable through r13 or r2, for what `strxref.py` cannot see (a pointer to the version string, a global).
+
+The version-string anchors accept `<< Dolphin SDK - X` and `<< RVL_SDK - X`, so a Wii target lines up with GameCube references module by module. Wii games are named from GameCube references (the Revolution SDK keeps most of the Dolphin code of OS, GX, MTX, DVD, AI, VI): about 40% of the SDK functions of a Wii game are found, so hand names (`--manual`) matter more there.
 
 ## Method
 
