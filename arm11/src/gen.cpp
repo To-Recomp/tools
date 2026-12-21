@@ -229,7 +229,7 @@ private:
         std::string out;
         switch (n.kind) {
             case Node::Stub: return S("    fell_off(c, %s, \"%s\");\n", hex(at).c_str(), n.msg.c_str());
-            case Node::FnTail: return S("    %s(c);\n    return;\n", fn_name(n.target, n.thumb).c_str());
+            case Node::FnTail: return indent(tail(S("%s(c);\n", fn_name(n.target, n.thumb).c_str())));
             case Node::Code: break;
         }
         const Insn& in = n.in;
@@ -337,6 +337,13 @@ private:
         return s;
     }
 
+    // A transfer of control that ends the function: `call` runs the target, whose return goes to LR. In a function with LR continuations
+    // that LR may be one of them, so the return after the target is a return to the LR the transfer started with.
+    std::string tail(const std::string& call) {
+        if (conts_.empty()) return call + "return;\n";
+        return "{\nuint32_t lrv = c.r[14];\n" + call + ret("lrv") + "}\n";
+    }
+
     // Indirect transfer of control to `value`. interwork: bit 0 selects the state (BX, LDR/LDM to PC); otherwise the state is kept.
     // is_call: LR is already set, run the target as a nested call and continue. Else the transfer ends the instruction.
     std::string indirect(const Insn& in, const std::string& value, bool interwork, bool is_call) {
@@ -376,7 +383,8 @@ private:
                 s += "switch (t) {\n" + cases + "default: break;\n}\n";
             }
         }
-        s += "if (is_return(c, t)) return;\ntail_key(c, t);\nreturn;\n";
+        s += "if (is_return(c, t)) return;\n";
+        s += tail(S("tail_key(c, t);\n"));
         return s;
     }
 

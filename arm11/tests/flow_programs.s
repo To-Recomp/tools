@@ -88,6 +88,21 @@ lr_shared:
     cmp r0, #0
     mov pc, lr
 
+@ shared code that tail-dispatches with the LR set before the branch to it: r0 = (r1 == 0 ? r0 + 1 : r2(r0)) + 100
+.globl lr_shared_tail
+lr_shared_tail:
+    push {lr}
+    cmp r1, #0
+    add lr, pc, #12
+    bne .Lshared_tail
+    add r0, r0, #1
+    nop
+    nop
+    add r0, r0, #100
+    pop {pc}
+.Lshared_tail:
+    mov pc, r2
+
 @ the LR idiom: mov lr, pc; then an indirect branch is a call, and execution continues after it
 .globl lr_idiom_reg
 lr_idiom_reg:
