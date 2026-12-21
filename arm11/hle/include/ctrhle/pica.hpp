@@ -58,7 +58,8 @@ struct TextureCopy {
 
 struct Stats {
     uint64_t lists = 0, register_writes = 0, draws = 0, indexed_draws = 0, vertices = 0, triangles = 0, triangles_clipped = 0, fragments = 0;
-    uint64_t shader_invocations = 0, shader_steps = 0, shader_faults = 0;
+    uint64_t shader_invocations = 0, shader_steps = 0, shader_faults = 0;  // vertex and geometry shader runs together
+    uint64_t geometry_draws = 0, geometry_runs = 0;                         // draws with the geometry stage on, geometry shader runs
     uint64_t fills = 0, display_transfers = 0, texture_copies = 0;
     uint64_t texture_reads = 0;
     std::map<std::string, uint64_t> unsupported;  // feature name -> times a draw asked for it

@@ -2,6 +2,7 @@
 #include "pica_texture.hpp"
 
 #include <algorithm>
+#include <cmath>
 
 namespace ctrhle::pica {
 
@@ -62,6 +63,84 @@ int32_t wrap_coord(uint32_t mode, int32_t c, int32_t size) {
         case 4: case 5: return c < 0 ? repeat(c) : std::clamp(c, 0, size - 1);
         default: return repeat(c);
     }
+}
+
+uint32_t texture_chain_bytes(uint32_t fmt, uint32_t w, uint32_t h, uint32_t levels) {
+    uint64_t n = 0;
+    for (uint32_t l = 0; l < levels; l++) n += texture_bytes(fmt, std::max(w >> l, 1u), std::max(h >> l, 1u));
+    return uint32_t(std::min<uint64_t>(n, 0x4000000));
+}
+
+namespace {
+int32_t to_int(float f) {  // floor, saturating; NaN reads as 0
+    if (!(f == f)) return 0;
+    f = std::floor(f);
+    return f >= 2e9f ? 2000000000 : f <= -2e9f ? -2000000000 : int32_t(f);
+}
+
+struct Texel {
+    float c[4];
+};
+
+// the texel of `level` at integer position (x, y), y counting up from the bottom row; wrap modes decide what lies outside
+Texel fetch(const TextureSampler& s, uint32_t level, uint32_t offset, int32_t x, int32_t y) {
+    const int32_t lw = int32_t(std::max(s.w >> level, 1u)), lh = int32_t(std::max(s.h >> level, 1u));
+    if ((s.wrap_s == 1 && (x < 0 || x >= lw)) || (s.wrap_s == 5 && x >= lw) || (s.wrap_t == 1 && (y < 0 || y >= lh)) || (s.wrap_t == 5 && y >= lh))
+        return {{float(s.border.r), float(s.border.g), float(s.border.b), float(s.border.a)}};
+    x = wrap_coord(s.wrap_s, x, lw);
+    y = lh - 1 - wrap_coord(s.wrap_t, y, lh);
+    const Rgba c = decode_texel(s.fmt, s.data + offset, s.size - offset, uint32_t(lw), uint32_t(x), uint32_t(y));
+    return {{float(c.r), float(c.g), float(c.b), float(c.a)}};
+}
+
+Texel filtered(const TextureSampler& s, uint32_t level, bool linear, float u, float v) {
+    uint32_t offset = 0;
+    for (uint32_t l = 0; l < level; l++) offset += texture_bytes(s.fmt, std::max(s.w >> l, 1u), std::max(s.h >> l, 1u));
+    if (offset >= s.size) return {{0, 0, 0, 255}};
+    const float fw = float(std::max(s.w >> level, 1u)), fh = float(std::max(s.h >> level, 1u));
+    if (!linear) return fetch(s, level, offset, to_int(u * fw), to_int(v * fh));
+    // bilinear: the texel centres lie half a texel in from the edges
+    const float sx = u * fw - 0.5f, sy = v * fh - 0.5f;
+    const int32_t x0 = to_int(sx), y0 = to_int(sy);
+    const float fx = sx - float(x0), fy = sy - float(y0);
+    const Texel t00 = fetch(s, level, offset, x0, y0), t10 = fetch(s, level, offset, x0 + 1, y0), t01 = fetch(s, level, offset, x0, y0 + 1),
+                t11 = fetch(s, level, offset, x0 + 1, y0 + 1);
+    Texel r;
+    for (int k = 0; k < 4; k++)
+        r.c[k] = (t00.c[k] * (1 - fx) + t10.c[k] * fx) * (1 - fy) + (t01.c[k] * (1 - fx) + t11.c[k] * fx) * fy;
+    return r;
+}
+}  // namespace
+
+Rgba sample_texture(const TextureSampler& s, float u, float v, const float* grad) {
+    float lod = s.lod_bias;
+    if (grad) {
+        const float rho = std::max(std::hypot(grad[0] * float(s.w), grad[1] * float(s.h)), std::hypot(grad[2] * float(s.w), grad[3] * float(s.h)));
+        lod += rho > 0 ? std::log2(rho) : -64.0f;
+    }
+    const bool magnify = !grad || lod <= 0;
+    const bool linear = magnify ? s.mag_linear : s.min_linear;
+    Texel t;
+    if (s.max_level == 0 || !grad) {
+        t = filtered(s, 0, linear, u, v);
+    } else {
+        const float l = std::clamp(lod, float(s.min_level), float(s.max_level));
+        if (s.mip_linear) {
+            const uint32_t l0 = uint32_t(l), l1 = std::min(l0 + 1, s.max_level);
+            const float f = l - float(l0);
+            const Texel a = filtered(s, l0, linear, u, v);
+            if (f == 0 || l1 == l0) {
+                t = a;
+            } else {
+                const Texel b = filtered(s, l1, linear, u, v);
+                for (int k = 0; k < 4; k++) t.c[k] = a.c[k] * (1 - f) + b.c[k] * f;
+            }
+        } else {
+            t = filtered(s, std::min(uint32_t(l + 0.5f), s.max_level), linear, u, v);
+        }
+    }
+    auto q = [](float x) { return uint8_t(std::clamp(int(std::lround(x)), 0, 255)); };
+    return Rgba{q(t.c[0]), q(t.c[1]), q(t.c[2]), q(t.c[3])};
 }
 
 Rgba decode_texel(uint32_t fmt, const uint8_t* d, uint32_t size, uint32_t w, uint32_t x, uint32_t y) {

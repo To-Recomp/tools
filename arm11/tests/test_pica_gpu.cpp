@@ -334,6 +334,141 @@ void test_gs_unit_sharing() {
     CHECK_EQ(s.g.geometry_shader().program[6], 0u);
 }
 
+// ---- texture filtering ----------------------------------------------------------------------------------------------------------------
+
+// an I8 texture of w x h texels stored in 8x8 Morton tiles; `value(x, y)` with y counting from the top row
+template <class F>
+void put_i8(uint8_t* base, uint32_t w, uint32_t h, F value) {
+    for (uint32_t y = 0; y < h; y++)
+        for (uint32_t x = 0; x < w; x++) base[tiled_offset(x, y, w, 1)] = uint8_t(value(x, y));
+}
+
+TextureSampler i8_sampler(const std::vector<uint8_t>& data, uint32_t w, uint32_t h) {
+    TextureSampler s;
+    s.fmt = 7, s.w = w, s.h = h;
+    s.data = data.data(), s.size = uint32_t(data.size());
+    return s;
+}
+
+void test_texture_filter() {
+    // 8x8, texel (x, top row y) = 10 * x + y; the sampler's v counts up from the bottom row
+    std::vector<uint8_t> t(64);
+    put_i8(t.data(), 8, 8, [](uint32_t x, uint32_t y) { return 10 * x + y; });
+    TextureSampler s = i8_sampler(t, 8, 8);
+    // nearest: the centre of texel (3, top row 2)
+    CHECK_EQ(sample_texture(s, 3.5f / 8, 5.5f / 8, nullptr).r, 32);
+    // bilinear: halfway between texel columns 2 and 3 (and rows 2 and 3 from the top): the mean of 22, 23, 32, 33
+    s.mag_linear = true;
+    CHECK_EQ(sample_texture(s, 3.0f / 8, 5.0f / 8, nullptr).r, 28);
+    CHECK_EQ(sample_texture(s, 3.5f / 8, 5.5f / 8, nullptr).r, 32);  // on a texel centre it is that texel
+    // at the left edge: clamp repeats texel 0, repeat wraps to the last column, border mixes the border colour in
+    CHECK_EQ(sample_texture(s, 0.0f, 7.5f / 8, nullptr).r, 0);
+    s.wrap_s = 2;
+    CHECK_EQ(sample_texture(s, 0.0f, 7.5f / 8, nullptr).r, 35);  // (70 + 0) / 2
+    s.wrap_s = 1;
+    s.border = Rgba{200, 0, 0, 255};
+    CHECK_EQ(sample_texture(s, 0.0f, 7.5f / 8, nullptr).r, 100);  // (200 + 0) / 2
+    // the magnification filter applies at a level of detail <= 0, the minification one above it
+    TextureSampler f = i8_sampler(t, 8, 8);
+    f.min_linear = true;                   // mag nearest, min linear
+    const float one_texel[4] = {1.0f / 8, 0, 0, 1.0f / 8}, two_texels[4] = {2.0f / 8, 0, 0, 2.0f / 8};
+    CHECK_EQ(sample_texture(f, 3.0f / 8, 5.0f / 8, one_texel).r, 32);  // lod 0: nearest
+    CHECK_EQ(sample_texture(f, 3.0f / 8, 5.0f / 8, two_texels).r, 28);  // lod 1, no mip levels: linear on the base level
+}
+
+void test_texture_mipmaps() {
+    // 8x8 of 200, 4x4 of 100, 2x2 of 50, 1x1 of 10 behind each other
+    std::vector<uint8_t> t(64 + 16 + 4 + 1);
+    put_i8(t.data(), 8, 8, [](uint32_t, uint32_t) { return 200; });
+    put_i8(t.data() + 64, 4, 4, [](uint32_t, uint32_t) { return 100; });
+    put_i8(t.data() + 80, 2, 2, [](uint32_t, uint32_t) { return 50; });
+    t[84] = 10;
+    CHECK_EQ(texture_chain_bytes(7, 8, 8, 4), 85u);
+    TextureSampler s = i8_sampler(t, 8, 8);
+    s.max_level = 3;
+    auto at = [&](float texel_gradient) {
+        const float g[4] = {texel_gradient / 8, 0, 0, texel_gradient / 8};
+        return int(sample_texture(s, 0.5f, 0.5f, g).r);
+    };
+    CHECK_EQ(at(1.0f), 200);   // lod 0
+    CHECK_EQ(at(2.0f), 100);   // lod 1
+    CHECK_EQ(at(2.9f), 50);    // lod 1.54: the nearest level is 2
+    CHECK_EQ(at(8.0f), 10);    // lod 3
+    CHECK_EQ(at(64.0f), 10);   // beyond the last level
+    s.max_level = 1;
+    CHECK_EQ(at(8.0f), 100);   // limited to level 1
+    s.max_level = 3, s.min_level = 2;
+    CHECK_EQ(at(1.0f), 50);    // never finer than level 2
+    s.min_level = 0, s.mip_linear = true;
+    CHECK_EQ(at(2.0f), 100);
+    CHECK_EQ(at(2.0f * 1.41421356f), 75);  // lod 1.5: halfway between levels 1 and 2
+    s.lod_bias = 1.0f;
+    CHECK_EQ(at(1.0f), 100);   // the bias moves lod 0 to level 1
+}
+
+// A quad over the 16x16 target textured with an 8x8 I8 ramp (texel value 32 * x): the texture is magnified 2x, so nearest repeats each texel in a pixel
+// pair and linear interpolates between texel centres. Texture coordinates are a third vertex attribute.
+std::unique_ptr<Scene> textured_quad(uint32_t param, float scale = 1.0f) {
+    auto s = std::make_unique<Scene>(std::vector<std::array<float, 8>>{});
+    s->w.clear();
+    const float k = scale;
+    const float quad[6][10] = {{-1, -1, -0.5f, 1, 1, 1, 1, 1, 0, 0}, {1, -1, -0.5f, 1, 1, 1, 1, 1, k, 0}, {1, 1, -0.5f, 1, 1, 1, 1, 1, k, k},
+                               {-1, -1, -0.5f, 1, 1, 1, 1, 1, 0, 0}, {1, 1, -0.5f, 1, 1, 1, 1, 1, k, k}, {-1, 1, -0.5f, 1, 1, 1, 1, 1, 0, k}};
+    std::memcpy(&s->m.vram[0x4000], quad, sizeof quad);
+    put_i8(&s->m.vram[0x5000], 8, 8, [](uint32_t x, uint32_t) { return 32 * x; });
+    auto& w = s->w;
+    cl(w, 0x2CB, {0});
+    cl(w, 0x2CC, {mov(0, 0), mov(1, 1), mov(2, 2), end_op});
+    cl(w, 0x2D5, {0});
+    cl(w, 0x2D6, {desc(0xF, xyzw, false, xyzw)});
+    cl(w, 0x2BA, {0});
+    cl(w, 0x2BB, {0x210});
+    cl(w, 0x2BD, {7});
+    cl(w, 0x4F, {3});
+    cl(w, 0x50, {0 | 1 << 8 | 2 << 16 | 3 << 24, 8 | 9 << 8 | 10 << 16 | 11 << 24, 12 | 13 << 8 | 0x1F << 16 | 0x1F << 24});
+    cl(w, 0x41, {f24(8.0f)});
+    cl(w, 0x43, {f24(8.0f)});
+    cl(w, 0x4D, {f24(1.0f), 0});
+    cl(w, 0x68, {0});
+    cl(w, 0x6D, {1});
+    cl(w, 0x11E, {16u | 15u << 12});
+    cl(w, 0x117, {0});
+    cl(w, 0x11D, {(B >> 3)});
+    cl(w, 0x113, {0xF});
+    cl(w, 0x102, {3});
+    cl(w, 0x107, {0xF00});
+    cl(w, 0x80, {1});                 // texture unit 0 on
+    cl(w, 0x81, {0, 8u | 8u << 16, param, 0, (B + 0x5000) >> 3});
+    cl(w, 0x8E, {7});                 // I8
+    cl(w, 0xC0, {3 | 3 << 16, 0, 0, 0, 0});  // stage 0: texture 0, replace
+    for (uint32_t st : {0xC8u, 0xD0u, 0xD8u, 0xF0u, 0xF8u}) cl(w, st, {0x000F000F, 0, 0, 0, 0});
+    cl(w, 0x200, {ADDR_VERTS >> 3});
+    cl(w, 0x201, {0x7FF});
+    cl(w, 0x202, {0x20000000});
+    cl(w, 0x203, {0, 0x210, 0x30280000});
+    cl(w, 0x25E, {0});
+    s->draw(6);
+    return s;
+}
+
+void test_texture_through_gpu() {
+    const uint32_t wrap = 2u << 8 | 2u << 12;  // repeat both ways
+    auto nearest = textured_quad(wrap);
+    auto linear = textured_quad(wrap | 1u << 1);  // magnification filter linear
+    CHECK_EQ(nearest->px(2, 8).r, 32);
+    CHECK_EQ(nearest->px(3, 8).r, 32);
+    CHECK_EQ(nearest->px(4, 8).r, 64);
+    CHECK_EQ(linear->px(2, 8).r, 24);  // 0.25 texel left of the centre of texel 1: 32 - 8
+    CHECK_EQ(linear->px(3, 8).r, 40);
+    // only the minification filter linear: this draw magnifies (lod -1), so it stays nearest
+    CHECK_EQ(textured_quad(wrap | 1u << 2)->px(2, 8).r, 32);
+    // the texture repeated four times over the target: two texels per pixel, lod 1. Pixel 0 reads texel position 1.0: nearest gives texel 1, linear the
+    // mean of texels 0 and 1
+    CHECK_EQ(textured_quad(wrap, 4.0f)->px(0, 8).r, 32);
+    CHECK_EQ(textured_quad(wrap | 1u << 2, 4.0f)->px(0, 8).r, 16);
+    CHECK_EQ(textured_quad(wrap | 1u << 1, 4.0f)->px(0, 8).r, 32);  // magnification filter only: not used at lod 1
+}
+
 void test_png() {
     const uint8_t img[2 * 2 * 4] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
     const auto p = ctrhle::encode_png(2, 2, img);
@@ -356,6 +491,9 @@ int main() {
     test_gs_fixed_primitive();
     test_gs_variable_primitive();
     test_gs_unit_sharing();
+    test_texture_filter();
+    test_texture_mipmaps();
+    test_texture_through_gpu();
     test_png();
     return check_result();
 }

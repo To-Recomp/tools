@@ -342,6 +342,7 @@ struct Gpu::Impl {
         auto run = [&] {
             run_shader(gs, u);
             count_run(u);
+            g.stats_.geometry_runs++;
             gs.b |= 1u << 15;  // b15 is set true after every invocation: a program clearing it first can tell the first one of a batch
         };
         if (mode == 0) {  // point: the vertex outputs fill the unit's input registers
@@ -473,6 +474,20 @@ struct Gpu::Impl {
         const int64_t bias0 = top_left(b, c) ? 0 : -1, bias1 = top_left(c, a) ? 0 : -1, bias2 = top_left(a, b) ? 0 : -1;
         const float depth_scale = f24_to_f32(g.regs_[R_VP_DEPTH_RANGE]), depth_offset = f24_to_f32(g.regs_[R_VP_DEPTH_NEAR]);
         const bool wbuffer = bits(g.regs_[R_DEPTHMAP], 0, 1) == 0;
+        // the level of detail needs the coordinate gradients; they are worked out only when some enabled unit's result depends on it
+        lod_needed_ = false;
+        for (uint32_t i = 0; i < 3; i++) {
+            if (!(g.regs_[R_TEX_MAIN] >> i & 1)) continue;
+            const uint32_t cfg = i == 0 ? R_TEX0 : i == 1 ? R_TEX1 : R_TEX2;
+            lod_needed_ = lod_needed_ || bits(g.regs_[cfg + 2], 1, 1) != bits(g.regs_[cfg + 2], 2, 1) || bits(g.regs_[cfg + 3], 16, 4) != 0;
+        }
+        // the interpolated attributes at the centre of the pixel whose edge function values are w0..w2
+        auto interpolate = [&](int64_t px, int64_t py, float* at) {
+            const float f0 = float(edge(b, c, px, py) + bias0), f1 = float(edge(c, a, px, py) + bias1), f2 = float(edge(a, b, px, py) + bias2);
+            const float iw = f0 * a.inv_w + f1 * b.inv_w + f2 * c.inv_w;
+            const float rw = iw == 0 ? 0.0f : 1.0f / iw;
+            for (int i = 4; i < S_COUNT; i++) at[i] = (a.a[i] * f0 + b.a[i] * f1 + c.a[i] * f2) * rw;
+        };
         for (int64_t y = y0; y < y1; y++) {
             for (int64_t x = x0; x < x1; x++) {
                 const int64_t px = x * 16 + 8, py = y * 16 + 8;
@@ -489,6 +504,16 @@ struct Gpu::Impl {
                 z = z < 0 ? 0 : z > 1 ? 1 : z;
                 float at[S_COUNT];
                 for (int i = 4; i < S_COUNT; i++) at[i] = (a.a[i] * f0 + b.a[i] * f1 + c.a[i] * f2) * rw;
+                if (lod_needed_) {
+                    float ax[S_COUNT], ay[S_COUNT];
+                    interpolate(px + 16, py, ax);
+                    interpolate(px, py + 16, ay);
+                    for (int k = 0; k < 3; k++) {
+                        const int tc = k == 0 ? S_TC0 : k == 1 ? S_TC1 : S_TC2;
+                        lod_grad_[k][0] = ax[tc] - at[tc], lod_grad_[k][1] = ax[tc + 1] - at[tc + 1];
+                        lod_grad_[k][2] = ay[tc] - at[tc], lod_grad_[k][3] = ay[tc + 1] - at[tc + 1];
+                    }
+                }
                 fragment(uint32_t(x), uint32_t(y), z, at);
             }
         }
@@ -509,25 +534,29 @@ struct Gpu::Impl {
         return v;
     }
 
-    Color4 sample(uint32_t unit, float u, float v) {
+    bool lod_needed_ = false;
+    float lod_grad_[3][4] = {};  // per texture coordinate set: du/dx, dv/dx, du/dy, dv/dy of the current fragment
+
+    // `coord` is the coordinate set (0-2) the unit reads
+    Color4 sample(uint32_t unit, uint32_t coord, float u, float v) {
         const uint32_t cfg = unit == 0 ? R_TEX0 : unit == 1 ? R_TEX1 : R_TEX2;
-        const uint32_t fmt = bits(g.regs_[unit == 0 ? R_TEX0_FMT : unit == 1 ? R_TEX1_FMT : R_TEX2_FMT], 0, 4);
+        TextureSampler s;
+        s.fmt = bits(g.regs_[unit == 0 ? R_TEX0_FMT : unit == 1 ? R_TEX1_FMT : R_TEX2_FMT], 0, 4);
         const uint32_t addr = bits(g.regs_[cfg + 4], 0, 28) * 8;
-        const uint32_t w = bits(g.regs_[cfg + 1], 16, 11), h = bits(g.regs_[cfg + 1], 0, 11);
+        s.w = bits(g.regs_[cfg + 1], 16, 11), s.h = bits(g.regs_[cfg + 1], 0, 11);
         if (!addr) return {0, 0, 0, 255};
-        if (!w || !h || fmt > 13) return {0, 0, 0, 255};
-        const uint32_t params = g.regs_[cfg + 2];
-        const uint32_t wrap_s = bits(params, 12, 3), wrap_t = bits(params, 8, 3), type = bits(params, 28, 3);
+        if (!s.w || !s.h || s.fmt > 13) return {0, 0, 0, 255};
+        const uint32_t params = g.regs_[cfg + 2], lod = g.regs_[cfg + 3], type = bits(params, 28, 3);
+        s.wrap_s = bits(params, 12, 3), s.wrap_t = bits(params, 8, 3);
         if (unit == 0 && type != 0) g.note_unsupported("texture type other than 2D (treated as 2D)");
-        int32_t s = int32_t(u * float(w)), tt = int32_t(v * float(h));
         const uint32_t border = g.regs_[cfg];
-        auto border_color = [&] { return Color4{int(border & 0xFF), int(border >> 8 & 0xFF), int(border >> 16 & 0xFF), int(border >> 24)}; };
-        if ((wrap_s == 1 && (s < 0 || s >= int32_t(w))) || (wrap_s == 5 && s >= int32_t(w))) return border_color();
-        if ((wrap_t == 1 && (tt < 0 || tt >= int32_t(h))) || (wrap_t == 5 && tt >= int32_t(h))) return border_color();
-        s = wrap_coord(wrap_s, s, int32_t(w));
-        tt = int32_t(h) - 1 - wrap_coord(wrap_t, tt, int32_t(h));
-        const auto& data = texture_data(addr, texture_bytes(fmt, w, h));
-        const Rgba c = decode_texel(fmt, data.data(), uint32_t(data.size()), w, uint32_t(s), uint32_t(tt));
+        s.border = Rgba{uint8_t(border), uint8_t(border >> 8), uint8_t(border >> 16), uint8_t(border >> 24)};
+        s.mag_linear = bits(params, 1, 1), s.min_linear = bits(params, 2, 1), s.mip_linear = bits(params, 24, 1);
+        s.max_level = std::min(bits(lod, 16, 4), 15u), s.min_level = std::min(bits(lod, 24, 4), s.max_level);
+        s.lod_bias = float(int32_t(bits(lod, 0, 13) << 19) >> 19) / 256.0f;  // fixed point 1.4.8
+        const auto& data = texture_data(addr, texture_chain_bytes(s.fmt, s.w, s.h, s.max_level + 1));
+        s.data = data.data(), s.size = uint32_t(data.size());
+        const Rgba c = sample_texture(s, u, v, lod_needed_ ? lod_grad_[coord] : nullptr);
         return {c.r, c.g, c.b, c.a};
     }
 
@@ -546,7 +575,7 @@ struct Gpu::Impl {
             if (!(main >> i & 1)) continue;
             const uint32_t coord = (i == 2 && (main >> 13 & 1)) ? 1 : i;
             const float u = coord == 0 ? at[S_TC0] : coord == 1 ? at[S_TC1] : at[S_TC2], v = coord == 0 ? at[S_TC0 + 1] : coord == 1 ? at[S_TC1 + 1] : at[S_TC2 + 1];
-            tex[i] = sample(i, u, v);
+            tex[i] = sample(i, coord, u, v);
         }
         if (main >> 10 & 1) g.note_unsupported("procedural texture unit 3");
         if (g.regs_[R_LIGHTING_ENABLE] & 1) g.note_unsupported("fragment lighting");
@@ -842,6 +871,7 @@ struct Gpu::Impl {
             }
         }
         if (use_gs) {
+            st.geometry_draws++;
             run_geometry(outs, counts, as);
         } else {
             for (const Attrs& a : outs) submit(as, to_vertex(a.data()));
