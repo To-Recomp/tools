@@ -109,6 +109,8 @@ public:
     bool screenshot(const std::string& file);
     // Logs `words` guest words from `addr` (a debugging aid: what a polling thread is waiting for).
     void peek(uint32_t addr, uint32_t words);
+    // The keys the title sees held (3dbrew HID bits).
+    void set_buttons(uint32_t held) { hle_->set_buttons(held); }
 
 private:
     arm11rt::System& sys_;

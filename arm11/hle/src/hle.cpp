@@ -129,6 +129,11 @@ void Hle::vblank() {
     hid_->update();
 }
 
+void Hle::set_buttons(uint32_t held) {
+    std::lock_guard<std::mutex> g(mu_);
+    hid_->set_buttons(held);
+}
+
 bool Hle::screenshot(uint32_t screen, pica::Image& img) {
     std::lock_guard<std::mutex> g(mu_);
     return gsp_->read_screen(screen, img);

@@ -27,6 +27,7 @@ void usage() {
         "  --lenient    log an unimplemented SVC and answer it with an error instead of stopping (discovery: see how far the title gets)\n"
         "  --timeout S  stop the process after S seconds (exit status 124)\n"
         "  --screenshot N FILE  N seconds after the start write both LCD framebuffers as FILE-top.png and FILE-bottom.png (repeatable)\n"
+        "  --press KEY AT DURATION  hold a key (A B X Y L R ZL ZR START SELECT UP DOWN LEFT RIGHT) from AT seconds for DURATION seconds (repeatable)\n"
         "  --peek ADDR N        with every screenshot (and at the end) log N guest words from ADDR (debugging aid; repeatable)\n"
         "  --parallel   run guest threads truly in parallel (default: one at a time on the one application core, switching when a thread blocks or is preempted)\n"
         "  --save-dir D host directory of the title's save-data archive (created on demand; without it the archive does not exist)\n"
@@ -44,6 +45,11 @@ int run(int argc, char** argv, const arm11rt::Program& program) {
     double timeout = 0;
     std::vector<std::pair<double, std::string>> shots;
     std::vector<std::pair<uint32_t, uint32_t>> peeks;
+    struct Press {
+        double at, duration;
+        uint32_t bit;
+    };
+    std::vector<Press> presses;
     for (int i = 1; i < argc; i++) {
         const std::string a = argv[i];
         if (a == "--trace") trace = true;
@@ -54,6 +60,14 @@ int run(int argc, char** argv, const arm11rt::Program& program) {
         else if (a == "--peek" && i + 2 < argc) {
             peeks.emplace_back(uint32_t(std::strtoul(argv[i + 1], nullptr, 0)), uint32_t(std::atoi(argv[i + 2])));
             i += 2;
+        } else if (a == "--press" && i + 3 < argc) {
+            const uint32_t bit = ctrhle::key_bit(argv[i + 1]);
+            if (!bit) {
+                std::fprintf(stderr, "3ds-run: unknown key %s\n", argv[i + 1]);
+                return 2;
+            }
+            presses.push_back(Press{std::atof(argv[i + 2]), std::atof(argv[i + 3]), bit});
+            i += 3;
         } else if (a == "--screenshot" && i + 2 < argc) {
             shots.emplace_back(std::atof(argv[i + 1]), argv[i + 2]);
             i += 2;
@@ -106,6 +120,24 @@ int run(int argc, char** argv, const arm11rt::Program& program) {
         return 2;
     }
     kernel.start_main();
+    if (!presses.empty()) {
+        // key events in time order: the held mask after each one
+        std::thread([&presses] {
+            std::vector<std::pair<double, std::pair<uint32_t, bool>>> ev;
+            for (const Press& p : presses) {
+                ev.push_back({p.at, {p.bit, true}});
+                ev.push_back({p.at + p.duration, {p.bit, false}});
+            }
+            std::stable_sort(ev.begin(), ev.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+            const auto t0 = std::chrono::steady_clock::now();
+            uint32_t held = 0;
+            for (const auto& e : ev) {
+                std::this_thread::sleep_until(t0 + std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double>(e.first)));
+                held = e.second.second ? held | e.second.first : held & ~e.second.first;
+                kernel.set_buttons(held);
+            }
+        }).detach();
+    }
     std::thread shooter;
     if (!shots.empty() || !peeks.empty()) {
         if (shots.empty()) shots.emplace_back(5.0, "");
