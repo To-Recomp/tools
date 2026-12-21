@@ -381,7 +381,33 @@ int main() {
         CHECK_EQ(analyze(p.img, Options{true, false, true}).functions.size(), size_t(1));
     }
 
-    // 16. Stats on an empty image and without executable segment do not crash.
+    // 16. A leaf function passed through a literal pool (callback) has no push of LR: accepted when it decodes cleanly and the
+    // word before ends a path; refused when it runs into undecodable data.
+    {
+        Prog p;
+        const uint32_t leaf = kBase + 0x40, bad = kBase + 0x80;
+        p.code(kBase, {ldr_lit(0, kBase, kBase + 0x20), ldr_lit(1, kBase + 4, kBase + 0x24), kBxLr});
+        p.put32(kBase + 0x20, leaf);
+        p.put32(kBase + 0x24, bad);
+        p.code(leaf - 4, {kBxLr});
+        p.code(leaf, {0xE3A00001 /* mov r0, #1 */, kBxLr});
+        p.code(bad - 4, {kBxLr});
+        p.code(bad, {0xE3A00001, kUndef});
+        // a pool word that is the address of another pool word: decodes as a conditional instruction, never a function
+        const uint32_t pool2 = kBase + 0x60;
+        p.put32(kBase + 0x28, pool2);
+        p.put32(pool2 - 4, 0x0050b7ac);
+        p.put32(pool2, 0x0057fc4c);
+        p.put32(pool2 + 4, kBxLr);
+        p.code(kBase, {ldr_lit(0, kBase, kBase + 0x20), ldr_lit(1, kBase + 4, kBase + 0x24), ldr_lit(2, kBase + 8, kBase + 0x28), kBxLr});
+        Analysis a = analyze(p.img);
+        CHECK(origin_is(a, leaf, Origin::LiteralPool));
+        CHECK(find(a, bad) == nullptr);
+        CHECK(find(a, pool2) == nullptr);
+        CHECK_EQ(a.rejected[unsigned(Origin::LiteralPool)], uint64_t(1));
+    }
+
+    // 17. Stats on an empty image and without executable segment do not crash.
     {
         Image none;
         Analysis a = analyze(none);

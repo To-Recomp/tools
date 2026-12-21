@@ -96,6 +96,7 @@ void check_programs(e2e::Program& p, bool pc_tracking) {
     expect_r0("tail_b", "r0=15", 42);
     expect_r0("tail_via_copy", "r0=4", 8);
     expect_r0("indirect_tail", "r0=6 r1=" + twice, 12);
+    expect_r0("entry_not_lowest", "r0=100", 12);  // 7 + 5, not 0x100 + 5: execution starts at the entry, not at the lowest address
     expect_r0("fall_a", "r0=0", 11);
     expect_r0("fall_b", "r0=0", 10);
     expect_r0("lit_jump", "r0=9", 18);

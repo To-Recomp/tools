@@ -51,7 +51,7 @@ int main(int argc, char** argv) {
     CHECK(has(out, "encrypted") && has(out, "third-party"));
 
     out.clear();
-    CHECK_EQ(e2e::sh(gen + " " + dir + "/ok.cxi " + dir + "/g --namespace mygame --insns-per-file 1", &out), 0);
+    CHECK_EQ(e2e::sh(gen + " " + dir + "/ok.cxi " + dir + "/g --namespace mygame --insns-per-file 1000", &out), 0);
     CHECK(has(out, "functions: 1, instructions: 2"));
     CHECK(has(out, "untranslatable addresses: 0"));
     for (const char* f : {"arm11_decls.hpp", "arm11_gen_0000.cpp", "arm11_program.cpp", "main.cpp", "CMakeLists.txt"}) CHECK(!slurp(dir + "/g/" + f).empty());
@@ -62,6 +62,15 @@ int main(int argc, char** argv) {
     CHECK(has(prog, "true, {0x"));  // the SHA-256 of the .code the code was generated from
     CHECK(has(prog, "\"SYNTH\""));
     CHECK(has(slurp(dir + "/g/arm11_gen_0000.cpp"), "svc(c, 3);"));
+
+    // a second run with fewer units removes the units the first run wrote
+    std::ofstream(dir + "/g/arm11_gen_0007.cpp") << "// stale\n";
+    std::ofstream(dir + "/g/notes.txt") << "kept\n";
+    out.clear();
+    CHECK_EQ(e2e::sh(gen + " " + dir + "/ok.cxi " + dir + "/g --namespace mygame", &out), 0);
+    CHECK(slurp(dir + "/g/arm11_gen_0007.cpp").empty());
+    CHECK(!slurp(dir + "/g/arm11_gen_0000.cpp").empty());
+    CHECK(!slurp(dir + "/g/notes.txt").empty());
 
     // the generated CMake project builds 3ds-run (the arm11 libraries come from -DARM11_ROOT)
     out.clear();

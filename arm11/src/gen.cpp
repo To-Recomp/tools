@@ -98,6 +98,8 @@ public:
             if (it->second.kind == Node::Code) count++;
         }
         std::string out = S("void %s(Cpu& c) {\n    enter(c, %s);\n", fn_name(f.addr, f.thumb).c_str(), hex(f.addr).c_str());
+        // nodes are emitted in address order: when code of the function lies below its entry, start by jumping to the entry
+        if (nodes_.begin()->first != f.addr) out += S("    goto %s;\n", label(f.addr).c_str());
         for (auto& b : bodies) {
             if (used_.count(b.first)) out += S("L%08x:;\n", b.first);
             out += b.second;

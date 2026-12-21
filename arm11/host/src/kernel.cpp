@@ -160,7 +160,8 @@ bool Kernel::signaled(const KObject& o, uint32_t tid, uint64_t snapshot) const {
         case KObject::Event: return o.reset == 2 ? o.pulse_gen != snapshot : o.signaled;
         case KObject::Thread: return o.finished;
         case KObject::Session:
-        case KObject::Arbiter: return false;
+        case KObject::Arbiter:
+        case KObject::ResourceLimit: return false;
     }
     return false;
 }
@@ -224,6 +225,7 @@ void Kernel::svc_control_memory(Cpu& c) {
             if (!a) a = cursor;
             if (!sys_.mem.map(a, len, uint8_t(perm), linear ? 7 : 5)) { c.r[0] = sys_.mem.range_free(a, len) ? kResultOutOfMemory : kResultBadAddress; return; }
             if (a + len > cursor && a >= cursor) cursor = a + len;
+            committed_ += len;
             c.r[0] = kResultSuccess;
             c.r[1] = a;
             return;
@@ -231,6 +233,7 @@ void Kernel::svc_control_memory(Cpu& c) {
         case 1:  // free
             if (!sys_.mem.range_mapped(addr0, len)) { c.r[0] = kResultBadAddress; return; }
             sys_.mem.unmap(addr0, len);
+            committed_ -= std::min<uint64_t>(committed_, len);
             c.r[0] = kResultSuccess;
             return;
         case 6:  // protect
@@ -358,6 +361,43 @@ void Kernel::svc_arbitrate_address(Cpu& c) {
     c.r[0] = result;
 }
 
+// GetResourceLimitLimitValues / GetResourceLimitCurrentValues(values r0 (s64 each), limit handle r1, names r2 (u32 each), count r3).
+// Names (3dbrew): 0 priority, 1 commit, 2 thread, 3 event, 4 mutex, 5 semaphore, 6 timer, 7 shared memory, 8 address arbiter, 9 CPU time.
+// The host's limits are its own choice, not the console's: commit is the 64 MiB application memory the configuration page reports,
+// priority 0x18 is the lowest priority an application thread may take, the object counts are generous. The current values are real:
+// bytes committed through ControlMemory, live threads, and live handles of each kind.
+void Kernel::svc_resource_limit_values(Cpu& c, bool current) {
+    auto o = get(c.r[1]);
+    if (!o || o->type != KObject::ResourceLimit) { c.r[0] = kResultBadHandle; return; }
+    const uint32_t values = c.r[0], names = c.r[2], count = c.r[3];
+    for (uint32_t i = 0; i < count; i++) {
+        uint32_t name;
+        if (!sys_.mem.read(names + 4 * i, &name, 4)) { c.r[0] = kResultBadAddress; return; }
+        uint64_t v = 0;
+        std::lock_guard<std::mutex> g(mu_);
+        auto live = [&](KObject::Type t) {
+            uint64_t n = 0;
+            for (auto& kv : handles_) n += kv.second->type == t;
+            return n;
+        };
+        switch (name) {
+            case 0: v = 0x18; break;
+            case 1: v = current ? committed_ : 0x04000000; break;
+            case 2: v = current ? live_threads_ : 32; break;
+            case 3: v = current ? live(KObject::Event) : 64; break;
+            case 4: v = current ? live(KObject::Mutex) : 64; break;
+            case 5: v = current ? live(KObject::Semaphore) : 64; break;
+            case 6: v = 0; break;
+            case 7: v = 0; break;
+            case 8: v = current ? live(KObject::Arbiter) : 64; break;
+            case 9: v = 0; break;
+            default: c.r[0] = kResultBadEnum; return;
+        }
+        if (!sys_.mem.write(values + 8 * i, &v, 8)) { c.r[0] = kResultBadAddress; return; }
+    }
+    c.r[0] = kResultSuccess;
+}
+
 void Kernel::log_ipc(Cpu& c, const std::string& service, const char* what) {
     uint32_t cmd[16] = {};
     sys_.mem.read(c.tls + 0x80, cmd, sizeof cmd);
@@ -401,9 +441,26 @@ void Kernel::svc_send_sync_request(Cpu& c) {
         c.r[0] = kResultSuccess;
         return;
     }
+    if (o->name == "srv:" && header == 0x00020000) {  // EnableNotification: a semaphore that srv would signal for notifications (never signalled here)
+        auto sem = std::make_shared<KObject>(KObject::Semaphore);
+        sem->count = 0, sem->max = 1;
+        const uint32_t rep[4] = {0x00020042, kResultSuccess, 0x00000000 /* translate: copy handle */, add(sem)};
+        sys_.mem.write(c.tls + 0x80, rep, sizeof rep);
+        c.r[0] = kResultSuccess;
+        return;
+    }
     if (o->name == "srv:" && header == 0x00050100) {  // GetServiceHandle: name in words 1-2, length in word 3
         char name[9] = {};
         std::memcpy(name, &cmd[1], 8);
+        if (lenient_) {  // discovery: pretend the service exists; every command sent to it is reported and answered with an error
+            log(sys_, "srv: GetServiceHandle \"%s\" answered with a session that refuses every command (--lenient)", name);
+            auto s = std::make_shared<KObject>(KObject::Session);
+            s->name = name;
+            const uint32_t rep[4] = {0x00050042, kResultSuccess, 0x00000000, add(s)};
+            sys_.mem.write(c.tls + 0x80, rep, sizeof rep);
+            c.r[0] = kResultSuccess;
+            return;
+        }
         log_ipc(c, std::string("srv: GetServiceHandle \"") + name + "\"", "svcSendSyncRequest");
     } else {
         log_ipc(c, o->name, "svcSendSyncRequest");
@@ -507,6 +564,18 @@ void Kernel::install() {
     };
     h[0x24] = [this](Cpu& c, uint32_t) { svc_wait1(c); };
     h[0x25] = [this](Cpu& c, uint32_t) { svc_wait_n(c); };
+    h[0x27] = [this](Cpu& c, uint32_t) {  // DuplicateHandle(original in r1) -> r1: another handle to the same object
+        std::shared_ptr<KObject> o;
+        if (c.r[1] == kHandleCurrentThread) {
+            std::lock_guard<std::mutex> g(mu_);
+            o = thread_objs_[c.thread_id];
+        } else {
+            o = get(c.r[1]);
+        }
+        if (!o) { c.r[0] = kResultBadHandle; return; }
+        c.r[1] = add(o);
+        c.r[0] = kResultSuccess;
+    };
     h[0x28] = [this](Cpu& c, uint32_t) {  // GetSystemTick: host time scaled to the ARM11 clock
         const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start_).count();
         const uint64_t ticks = uint64_t((unsigned __int128)ns * kSystemTickHz / 1000000000u);
@@ -527,6 +596,13 @@ void Kernel::install() {
         c.r[1] = o->thread_id;
         c.r[0] = kResultSuccess;
     };
+    h[0x38] = [this](Cpu& c, uint32_t) {  // GetResourceLimit(process handle in r1) -> r1: only the current process
+        if (c.r[1] != kHandleCurrentProcess) { c.r[0] = kResultBadHandle; return; }
+        c.r[1] = add(std::make_shared<KObject>(KObject::ResourceLimit));
+        c.r[0] = kResultSuccess;
+    };
+    h[0x39] = [this](Cpu& c, uint32_t) { svc_resource_limit_values(c, false); };
+    h[0x3A] = [this](Cpu& c, uint32_t) { svc_resource_limit_values(c, true); };
     h[0x3C] = [this](Cpu& c, uint32_t) {  // Break(reason)
         const uint32_t reason = c.r[0];
         log(sys_, "svcBreak reason %u (%s)", reason, reason == 0 ? "panic" : reason == 1 ? "assert" : reason == 2 ? "user" : reason == 3 ? "load RO" : reason == 4 ? "unload RO" : "unknown");

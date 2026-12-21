@@ -26,7 +26,7 @@ constexpr uint32_t kResultBadAddress = 0xE0E01BF5;
 constexpr uint32_t kHandleCurrentThread = 0xFFFF8000, kHandleCurrentProcess = 0xFFFF8001;
 
 struct KObject {
-    enum Type { Mutex, Semaphore, Event, Thread, Session, Arbiter } type;
+    enum Type { Mutex, Semaphore, Event, Thread, Session, Arbiter, ResourceLimit } type;
     std::string name;
     // mutex
     uint32_t owner = 0, lock_count = 0;
@@ -73,6 +73,7 @@ private:
     bool exit_requested_ = false;
     int exit_code_ = 0;
     uint32_t heap_cursor_ = arm11rt::kHeapBase, linear_cursor_ = arm11rt::kLinearBase;
+    uint64_t committed_ = 0;  // bytes committed through ControlMemory, for the resource limit report
     std::chrono::steady_clock::time_point start_;
     std::vector<std::thread> threads_;
     std::map<uint32_t, std::shared_ptr<KObject>> thread_objs_;  // by thread id
@@ -98,6 +99,7 @@ private:
     void svc_connect_to_port(arm11rt::Cpu& c);
     void svc_send_sync_request(arm11rt::Cpu& c);
     void svc_arbitrate_address(arm11rt::Cpu& c);
+    void svc_resource_limit_values(arm11rt::Cpu& c, bool current);
     void log_ipc(arm11rt::Cpu& c, const std::string& service, const char* what);
 };
 

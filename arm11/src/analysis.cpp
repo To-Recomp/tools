@@ -148,7 +148,7 @@ public:
             changed = false;
             for (auto& r : A_.rejected) r = 0;
             A_.rejects.clear();
-            if (opt_.pool_pointers) changed |= try_candidates(pool_cands_, Origin::LiteralPool, true);
+            if (opt_.pool_pointers) changed |= try_candidates(pool_cands_, Origin::LiteralPool, false);
             if (opt_.data_pointers) changed |= try_data_candidates();
             if (opt_.data_pointers) changed |= init_tables();
             if (opt_.prologue_scan) changed |= prologue_scan();
@@ -522,6 +522,9 @@ private:
         if (!in_text(a, thumb ? 2 : 4) || (!thumb && (a & 3))) return false;
         Insn first;
         if (!fetch(a, thumb, first) || !first.valid() || ((need_prologue || thumb) ? !looks_like_prologue(first) : !boundary_ok(a, thumb))) return false;
+        // A pointer into the literal pool of another function would decode as code: those words are addresses or small constants (top
+        // nibble 0, condition EQ), so a function reached from a literal pool or a data pointer must start with an unconditional instruction.
+        if ((origin == Origin::LiteralPool || origin == Origin::DataPointer) && first.cond != kCondAl) return false;
         const uint8_t s = st(a);
         if (s == (thumb ? State::ThumbHead : State::ArmHead)) {
             Txn t;

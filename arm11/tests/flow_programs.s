@@ -203,6 +203,15 @@ tail_via_copy:
 indirect_tail:
     bx r1
 
+@ the code of a function can lie below its entry: the entry branches back up
+low_part:
+    add r0, r0, #5
+    bx lr
+.globl entry_not_lowest
+entry_not_lowest:
+    mov r0, #7
+    b low_part
+
 @ falls into the next function
 .globl fall_a
 fall_a:

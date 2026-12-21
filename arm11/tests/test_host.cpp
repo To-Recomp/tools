@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // 3ds-run end to end: a program assembled from host_programs/<name>.s is wrapped in a synthetic NCCH, arm11-gen turns it into C++,
 // the host compiler builds it with the 3ds-run host library, and the resulting 3ds-run is started on the image.
-// Usage: test_host <basic|threads|arbiter|services|unimplemented_svc|spin|bad_call>
+// Usage: test_host <basic|threads|arbiter|service_discovery|services|unimplemented_svc|spin|bad_call>
 #include <cstring>
 #include <fstream>
 
@@ -10,6 +10,7 @@
 #include "host_programs/arbiter.inc"
 #include "host_programs/bad_call.inc"
 #include "host_programs/basic.inc"
+#include "host_programs/service_discovery.inc"
 #include "host_programs/services.inc"
 #include "host_programs/spin.inc"
 #include "host_programs/threads.inc"
@@ -44,6 +45,7 @@ int main(int argc, char** argv) {
     std::vector<uint8_t> text;
     if (name == "basic") text = bytes_of(kHostBasicWords, sizeof kHostBasicWords / 4);
     else if (name == "threads") text = bytes_of(kHostThreadsWords, sizeof kHostThreadsWords / 4);
+    else if (name == "service_discovery") text = bytes_of(kHostServiceDiscoveryWords, sizeof kHostServiceDiscoveryWords / 4);
     else if (name == "services") text = bytes_of(kHostServicesWords, sizeof kHostServicesWords / 4);
     else if (name == "unimplemented_svc") text = bytes_of(kHostUnimplementedSvcWords, sizeof kHostUnimplementedSvcWords / 4);
     else if (name == "spin") text = bytes_of(kHostSpinWords, sizeof kHostSpinWords / 4);
@@ -104,6 +106,14 @@ int main(int argc, char** argv) {
             CHECK(has(out, "service not implemented: srv: GetServiceHandle \"fs:USER\" (svcSendSyncRequest) command header 00050100"));
             CHECK(has(out, "553a7366 00524553"));
             CHECK(has(out, "service not implemented: ac:u (svcConnectToPort)"));
+        } else if (name == "service_discovery") {
+            rc = run("--timeout 20", out);
+            CHECK_EQ(rc, 0);  // refused
+            CHECK(has(out, "service not implemented: srv: GetServiceHandle \"APT:U\""));
+            rc = run("--timeout 20 --lenient", out);
+            CHECK_EQ(rc, 3);  // session obtained, its command refused
+            CHECK(has(out, "srv: GetServiceHandle \"APT:U\" answered with a session that refuses every command"));
+            CHECK(has(out, "service not implemented: APT:U (svcSendSyncRequest) command header 00430040"));
         } else if (name == "unimplemented_svc") {
             rc = run("--timeout 20", out);
             CHECK_EQ(rc, 70);

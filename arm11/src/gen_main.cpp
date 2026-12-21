@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // arm11-gen: turns the functions found in a decrypted 3DS executable into C++ (see docs/adr/0002-generated-code-model.md).
+#include <dirent.h>
 #include <sys/stat.h>
 
 #include <cinttypes>
@@ -8,6 +9,7 @@
 #include <cstring>
 #include <fstream>
 #include <string>
+#include <vector>
 
 #include "arm11/analysis.hpp"
 #include "arm11/container.hpp"
@@ -30,6 +32,19 @@ bool make_dir(const std::string& path) {
     struct stat st;
     if (stat(path.c_str(), &st) == 0) return S_ISDIR(st.st_mode);
     return mkdir(path.c_str(), 0777) == 0;
+}
+
+// A smaller output than a previous run must not leave its extra translation units behind (the CMake file globs them).
+void remove_stale_units(const std::string& dir) {
+    DIR* d = opendir(dir.c_str());
+    if (!d) return;
+    std::vector<std::string> stale;
+    while (const dirent* e = readdir(d)) {
+        const std::string n = e->d_name;
+        if (n.size() > 14 && n.compare(0, 10, "arm11_gen_") == 0 && n.compare(n.size() - 4, 4, ".cpp") == 0) stale.push_back(n);
+    }
+    closedir(d);
+    for (const std::string& n : stale) std::remove((dir + "/" + n).c_str());
 }
 
 }  // namespace
@@ -64,6 +79,7 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "arm11-gen: cannot create %s\n", out.c_str());
             return 1;
         }
+        remove_stale_units(out);
         for (const GenFile& f : r.files) {
             std::ofstream o(out + "/" + f.name, std::ios::binary | std::ios::trunc);
             o << f.text;
