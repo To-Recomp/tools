@@ -77,6 +77,7 @@ struct Analysis {
     std::map<uint32_t, Function> functions;  // by address
     std::vector<JumpTable> tables;
     std::set<uint32_t> lr_calls;             // branches (B, BX, MOV PC, LDR PC ...) preceded by MOV LR,PC / ADD LR,PC,#n: calls whose return address is the next instruction
+    std::map<uint32_t, uint32_t> lr_conts;   // branches after which LR holds an address inside the function that is not the next instruction (`add lr,pc,#4; beq A; bne B`, `add lr,pc,#n; ..; add pc,Rn,Rm`): branch -> that address. Code shared by the targets returns there through LR
     std::vector<uint32_t> unresolved;        // indirect branches whose targets are unknown (site addresses), switch-like
     std::vector<uint32_t> indirect_tail;     // unknown-target indirect branches right after the frame was torn down: tail calls through a pointer
     std::vector<Stop> stops;                 // every path end that is not a normal terminator

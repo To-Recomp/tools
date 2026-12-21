@@ -66,6 +66,17 @@ void check_programs(e2e::Program& p, bool pc_tracking) {
     }
 
     // the call idiom: continues after the branch, for ARM and Thumb targets and for a direct branch
+    expect_r0("lr_pair", "r0=5 r1=0", 106);
+    expect_r0("lr_pair", "r0=5 r1=1", 107);
+    expect_r0("lr_far", "r0=5 r1=" + twice, 110);
+    expect_r0("lr_fall", "r0=5", 112);
+    expect_r0("lr_two_steps", "r0=5 r1=" + twice, 110);
+    expect_r0("lr_shared", "r0=5 r1=0", 106);
+    expect_r0("lr_shared", "r0=5 r1=1", 115);
+    expect_r0("lr_shared_tail", "r0=5 r1=0 r2=" + twice, 106);
+    expect_r0("lr_shared_tail", "r0=5 r1=1 r2=" + twice, 110);
+    expect_r0("lr_pop_cont", "r0=5 r1=0 r2=" + hexs(g_addr["pop_frame"]), 106);
+    expect_r0("lr_pop_cont", "r0=5 r1=1 r2=" + hexs(g_addr["pop_frame"]), 112);
     expect_r0("lr_idiom_reg", "r0=5 r1=" + twice, 110);
     expect_r0("lr_idiom_mem", "r0=5 r1=200000 m:200004=" + twice, 110);
     expect_r0("lr_idiom_bx", "r0=5 r1=" + add3, 108);
@@ -162,6 +173,7 @@ int main() {
         CHECK_EQ(prog.gen.stats.stubs, uint64_t(1));  // the word after the call in call_noreturn
         CHECK(prog.gen.stats.switches >= 4);          // the three table shapes and the long one
         CHECK(prog.gen.stats.lr_calls >= 4);
+        CHECK_EQ(prog.gen.stats.regions, uint64_t(1));  // lr_pair, lr_far, lr_shared, lr_shared_tail, lr_pop_cont are laid out within the gap
         if (variant == 1) CHECK(prog.gen.files.size() > 5);
         check_programs(prog, variant == 1);
     }

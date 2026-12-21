@@ -196,7 +196,7 @@ Threads: guest threads run one at a time on the one application core (the baton 
 
 Code generation and runtime:
 
-- A function returns to its C++ caller. Code that returns by other means (`setjmp`/`longjmp`, coroutines on LR, a stack unwound by hand) is not supported; an indirect branch to an address that is not a recompiled function entry is a fault naming the address. There is no interpreter fallback, so every function the analysis missed (see `--unresolved`, `--gaps`) shows up as such a fault at run time.
+- A function returns to its C++ caller. Code that returns by other means (`setjmp`/`longjmp`, coroutines on LR, a stack unwound by hand) is not supported; an indirect branch to an address that is not a recompiled function entry is a fault naming the address. Functions that use LR as data (shared code that returns through an LR set inside the function, a callee that pops its return address) are emitted as regions with architectural control flow (ADR 0004). There is no interpreter fallback, so every function the analysis missed (see `--unresolved`, `--gaps`) shows up as such a fault at run time.
 - VFP: rounding to nearest (conversions honour FPSCR RMODE), flush-to-zero and default-NaN mode are not emulated, short-vector mode (FPSCR LEN/STRIDE) is refused, the cumulative exception flags come from the host FPU (underflow is detected after rounding on x86, before on ARM), `vmrs` of FPSID/FPINST is refused.
 - LDREX/STREX: host compare-and-swap on the loaded value; ABA goes unnoticed. Exclusive and SWP accesses must be aligned.
 - Privileged instructions (`cps`, `srs`, `rfe`, `msr`/`mrs` of SPSR, S-bit PC writes, CP15 forms other than the thread registers and barriers) are faults, not emulated. `LDRT`/`STRT` and `LDM ^` behave as the plain forms; there is one mode.
@@ -215,4 +215,4 @@ Code generation and runtime:
 - GPU: the PICA200 command processor (ProcessCommandList buffers, shaders), memory fill, display transfer and texture copy, a host graphics API, the LCD framebuffers.
 - Audio: decoding, resampling and mixing behind the DSP model.
 - The services the title asks next (run `3ds-run` and read `hle: first request` / `service unavailable` lines).
-- Missed functions: there is still no interpreter fallback (ADR 0003); a dispatcher fault names the address.
+- Missed functions: there is still no interpreter fallback (ADR 0003, 0004); a dispatcher fault names the address.

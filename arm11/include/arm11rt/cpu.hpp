@@ -141,6 +141,7 @@ struct Cpu {
     uint8_t ex_size = 0;    // 0: monitor open
     int32_t budget = kPollBudget;
     uint32_t depth = 0;
+    uint32_t rv = 0;  // the address the last guest return went to (a function that tail-transferred to another reads it: the callee may have returned into the caller's own code)
     uint32_t pc = 0;  // address of the last instruction recorded when generated with --track-pc, else 0
     uint32_t thread_id = 0;
     System* sys = nullptr;

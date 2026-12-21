@@ -70,9 +70,9 @@ void fault(Cpu& c, const char* fmt, ...) {
         std::snprintf(pc, sizeof pc, " (last instruction recorded: 0x%08x)", c.pc);
         m += pc;
     }
-    m += "; r0-r3 = ";
-    for (int i = 0; i < 4; i++) {
-        std::snprintf(pc, sizeof pc, "%08x%s", c.r[i], i < 3 ? " " : "");
+    m += "; r0-r12 = ";
+    for (int i = 0; i < 13; i++) {
+        std::snprintf(pc, sizeof pc, "%08x%s", c.r[i], i < 12 ? " " : "");
         m += pc;
     }
     std::snprintf(pc, sizeof pc, ", sp = %08x, lr = %08x", c.r[13], c.r[14]);

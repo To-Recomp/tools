@@ -45,6 +45,7 @@ struct Txn {
     std::vector<uint32_t> pool_values;
     std::vector<JumpTable> tables;
     std::vector<uint32_t> lr_calls;
+    std::vector<std::pair<uint32_t, uint32_t>> lr_conts;
     std::vector<uint32_t> unresolved;
     std::vector<uint32_t> unresolved_tail;
     std::vector<Stop> stops;
@@ -62,21 +63,29 @@ bool sets_flags(const Insn& i) {
     }
 }
 
-// `mov lr,pc` / `add lr,pc,#n` right before a branch make it a call: LR is the address after the branch.
-bool sets_return_address(const std::vector<Insn>& ring) {
-    const Insn& br = ring.back();
-    for (size_t k = ring.size() - 1; k-- > 0;) {
+// The address `mov lr,pc` / `add lr,pc,#n` put in LR before a branch (0: none). Usually the address after the branch (a call); otherwise
+// code elsewhere in the function that shared code returns to through LR (`add lr,pc,#4; beq A; bne B`, `add lr,pc,#0x1c; ldr ..; add pc,..`).
+// `from`: index just past the last instruction to look at (the branch itself is ring[from - 1]); `set_addr` receives the address of the write.
+uint32_t return_address_set(const std::vector<Insn>& ring, size_t from, uint32_t* set_addr = nullptr) {
+    uint32_t extra = 0;  // `add lr,lr,#n` after the write that made LR a code address
+    for (size_t k = from - 1; k-- > 0;) {
         const Insn& i = ring[k];
+        if (i.flow == Flow::Call || i.flow == Flow::IndirectCall) return 0;  // a call overwrote LR
         if (i.rd != kLr) continue;
         switch (i.op) {
             case Op::Cmp: case Op::Cmn: case Op::Tst: case Op::Teq: case Op::Str: case Op::Strb: case Op::Strh: case Op::Stm: continue;
             default: break;
         }
-        if (i.op == Op::Mov && i.op2 == Opnd::Reg && i.rm == kPc && i.shift == Shift::Lsl && i.shamt == 0) return i.addr + 8 == br.addr + br.size;
-        if (i.op == Op::Add && i.has_lit) return i.lit == br.addr + br.size;
-        return false;
+        if ((i.op == Op::Add || i.op == Op::Sub) && i.rn == kLr && i.op2 == Opnd::Imm && !i.s && !i.conditional()) {
+            extra += i.op == Op::Add ? i.imm : 0u - i.imm;
+            continue;
+        }
+        if (set_addr) *set_addr = i.addr;
+        if (i.op == Op::Mov && i.op2 == Opnd::Reg && i.rm == kPc && i.shift == Shift::Lsl && i.shamt == 0) return i.addr + 8 + extra;
+        if (i.op == Op::Add && i.has_lit) return i.lit + extra;
+        return 0;
     }
-    return false;
+    return 0;
 }
 
 // `mov rX,lr` earlier on the path and `bx rX` / `mov pc,rX` now: a return through a copy of LR.
@@ -188,6 +197,7 @@ private:
         for (const Function& f : t.funcs) A_.functions.emplace(f.addr, f);
         A_.tables.insert(A_.tables.end(), t.tables.begin(), t.tables.end());
         A_.lr_calls.insert(t.lr_calls.begin(), t.lr_calls.end());
+        A_.lr_conts.insert(t.lr_conts.begin(), t.lr_conts.end());
         A_.unresolved.insert(A_.unresolved.end(), t.unresolved.begin(), t.unresolved.end());
         A_.indirect_tail.insert(A_.indirect_tail.end(), t.unresolved_tail.begin(), t.unresolved_tail.end());
         A_.stops.insert(A_.stops.end(), t.stops.begin(), t.stops.end());
@@ -201,6 +211,12 @@ private:
         A_.calls_outside += t.calls_outside;
         for (uint32_t v : t.pool_values)
             if (pool_seen_.insert(v).second) pool_cands_.push_back(v);
+    }
+
+    // A continuation LR is set to must be code the walk can follow.
+    bool continuation_ok(uint32_t cont) {
+        Insn i;
+        return in_text(cont, 4) && !(cont & 3) && st(cont) != State::Data && fetch(cont, false, i) && i.valid();
     }
 
     bool fetch(uint32_t a, bool thumb, Insn& out) const {
@@ -414,7 +430,17 @@ private:
                     break;
                 }
                 const uint8_t s = st(a);
-                if (s == (th ? State::ThumbHead : State::ArmHead)) break;
+                if (s == (th ? State::ThumbHead : State::ArmHead)) {
+                    // The path runs into code that is already known (another function's entry) with LR set to an address of its own: the
+                    // code that follows returns there, so the setting instruction owns that continuation.
+                    uint32_t set_at = 0;
+                    const uint32_t cont = th || ring.empty() ? 0 : return_address_set(ring, ring.size() + 1, &set_at);
+                    if (cont != 0 && cont != a && set_at != 0 && continuation_ok(cont)) {
+                        t.lr_conts.emplace_back(set_at, cont);
+                        work.push_back(Item{cont, th, set_at, false});
+                    }
+                    break;
+                }
                 if (s == State::Data) {
                     if (!stop(t, a, from, th, StopKind::DataReached, after_call)) return false;
                     break;
@@ -455,12 +481,17 @@ private:
                 }
 
                 Flow flow = in.flow;
-                const bool lr_call = (flow == Flow::Branch || flow == Flow::IndirectBranch) && !in.thumb && sets_return_address(ring);
+                uint32_t cont = 0;
+                if ((flow == Flow::Branch || flow == Flow::IndirectBranch || flow == Flow::Return) && !in.thumb) cont = return_address_set(ring, ring.size());
+                const bool lr_call = cont != 0 && cont == a + in.size && flow != Flow::Return;
                 if (lr_call) {
                     // the continuation is the instruction after the branch: queue it now, since the branch ends the straight line
                     flow = flow == Flow::Branch ? Flow::Call : Flow::IndirectCall;
                     work.push_back(Item{a + in.size, th, a, true});
                     t.lr_calls.push_back(a);
+                } else if (cont != 0 && continuation_ok(cont)) {
+                    t.lr_conts.emplace_back(a, cont);
+                    work.push_back(Item{cont, th, a, false});
                 }
                 if (t.leaf && (flow == Flow::Call || flow == Flow::IndirectCall)) {
                     fail(t, Stop{a, a, th, StopKind::LeafCall, false});

@@ -42,6 +42,115 @@ fact:
     mul r0, r0, r4
 1:  pop {r4, pc}
 
+@ the LR idiom with a conditional pair: add lr, pc, #4; beq A; bne B. r0 += 100 + (r1 == 0 ? 1 : 2); A changes the flags before it returns
+.globl lr_pair
+lr_pair:
+    push {lr}
+    cmp r1, #0
+    add lr, pc, #4
+    beq 1f
+    bne 2f
+    add r0, r0, #100
+    pop {pc}
+1:  add r0, r0, #1
+    cmp r0, #200
+    mov pc, lr
+2:  add r0, r0, #2
+    mov pc, lr
+
+@ LR set far from the branch: add lr, pc, #8 before a dispatch; the target returns to .Lfar_cont. r0 = twice(r0) + 100
+.globl lr_far
+lr_far:
+    push {lr}
+    add lr, pc, #8
+    mov pc, r1
+    mov r0, #0
+    mov r0, #0
+.Lfar_cont:
+    add r0, r0, #100
+    pop {pc}
+
+@ shared code inside the function that returns through LR: r0 += 100 + (r1 == 0 ? 1 : 10); the shared block changes the flags
+.globl lr_shared
+lr_shared:
+    push {lr}
+    cmp r1, #0
+    add lr, pc, #12
+    bne .Lshared
+    add r0, r0, #1
+    nop
+    nop
+.Lshared_cont:
+    add r0, r0, #100
+    pop {pc}
+.Lshared:
+    add r0, r0, #10
+    cmp r0, #0
+    mov pc, lr
+
+@ shared code that tail-dispatches with the LR set before the branch to it: r0 = (r1 == 0 ? r0 + 1 : r2(r0)) + 100
+.globl lr_shared_tail
+lr_shared_tail:
+    push {lr}
+    cmp r1, #0
+    add lr, pc, #12
+    bne .Lshared_tail
+    add r0, r0, #1
+    nop
+    nop
+    add r0, r0, #100
+    pop {pc}
+.Lshared_tail:
+    mov pc, r2
+
+@ shared code that tail-jumps to a function popping the frame it pushed: r0 = (r1 == 0 ? r0 + 1 : r0 + 7) + 100
+.globl lr_pop_cont
+lr_pop_cont:
+    push {lr}
+    cmp r1, #0
+    add lr, pc, #12
+    bne .Lpop_shared
+    add r0, r0, #1
+    nop
+    nop
+    add r0, r0, #100
+    pop {pc}
+.Lpop_shared:
+    push {lr}
+    mov pc, r2
+
+.globl pop_frame
+pop_frame:
+    add r0, r0, #7
+    pop {pc}
+
+@ LR computed in two steps (add lr, pc, #n; add lr, lr, #m) to the code after a dispatch to a function that returns there: r0 = twice(r0) + 100
+.globl lr_two_steps
+lr_two_steps:
+    push {lr}
+    add lr, pc, #4
+    add lr, lr, #16
+    mov pc, r1
+    nop
+    nop
+    nop
+    nop
+    add r0, r0, #100
+    pop {pc}
+
+@ the code that sets LR runs into the entry of the next function, which returns to code after it: r0 = r0 + 7 + 100
+.globl lr_fall
+lr_fall:
+    push {lr}
+    add lr, pc, #8
+.globl lr_fall_g
+lr_fall_g:
+    add r0, r0, #7
+    mov pc, lr
+    nop
+    add r0, r0, #100
+    pop {pc}
+
 @ the LR idiom: mov lr, pc; then an indirect branch is a call, and execution continues after it
 .globl lr_idiom_reg
 lr_idiom_reg:
