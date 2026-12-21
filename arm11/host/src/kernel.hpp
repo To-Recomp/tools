@@ -45,6 +45,7 @@ struct KObject {
     struct Waiter {
         uint32_t addr;
         bool woken;
+        uint32_t thread = 0;
     };
     std::vector<std::shared_ptr<Waiter>> waiters;
     // session: a connection to an HLE service (null for sessions this host does not serve)
@@ -59,9 +60,35 @@ struct KObject {
     explicit KObject(Type t) : type(t) {}
 };
 
+// Hands the one application core from guest thread to guest thread: first come, first served. 3dbrew "Application core": a title's threads share
+// one core and run one at a time (a thread runs until it blocks or is preempted), which is what the code was written against; running them truly
+// in parallel loses wakeups in protocols that check a flag in user mode and then wait in the kernel.
+class Baton {
+public:
+    void lock() {
+        std::unique_lock<std::mutex> lk(m_);
+        const uint64_t t = next_++;
+        cv_.wait(lk, [&] { return serving_ == t; });
+    }
+    void unlock() {
+        std::lock_guard<std::mutex> lk(m_);
+        serving_++;
+        cv_.notify_all();
+    }
+    bool contended() {
+        std::lock_guard<std::mutex> lk(m_);
+        return next_ - serving_ > 1;
+    }
+private:
+    std::mutex m_;
+    std::condition_variable cv_;
+    uint64_t next_ = 0, serving_ = 0;
+};
+
 struct Options {
     bool lenient = false;      // an unimplemented SVC is logged and answered with an error instead of stopping the process
     std::string save_dir;      // host directory of the save-data archive; empty: no save data
+    bool parallel = false;     // run guest threads truly in parallel instead of one at a time on the application core (see Baton)
     bool frame_thread = true;  // the 60 Hz display interrupt thread of gsp::Gpu
 };
 
@@ -77,6 +104,11 @@ public:
     int wait(double timeout_s);
     // Logs the services and commands the title requested, in the order of their first request, with the number of requests.
     void log_service_summary();
+    // Writes both LCD framebuffers as PNG files `<stem>-top.png` and `<stem>-bottom.png` (stem: `file` without a trailing .png) and logs what they hold
+    // (size, share of non-black pixels). False when the title has not handed over a framebuffer yet.
+    bool screenshot(const std::string& file);
+    // Logs `words` guest words from `addr` (a debugging aid: what a polling thread is waiting for).
+    void peek(uint32_t addr, uint32_t words);
 
 private:
     arm11rt::System& sys_;
@@ -99,6 +131,21 @@ private:
     uint64_t committed_ = 0;  // bytes committed through ControlMemory, for the resource limit report
     std::chrono::steady_clock::time_point start_;
     std::vector<std::thread> threads_;
+    Baton baton_;
+    bool serialize_ = true;
+    // what each guest thread is doing, for the dump at a timeout (3ds-run --timeout): the last SVC and whether the thread is still inside it
+    struct ThreadInfo {
+        std::atomic<uint32_t> svc{0xFFFF};
+        std::atomic<bool> in_svc{false};
+        std::atomic<uint32_t> args[3] = {};
+        std::atomic<uint64_t> svcs{0};
+        std::atomic<arm11rt::Cpu*> cpu{nullptr};
+        std::string waiting;  // under mu_: the objects a WaitSynchronization is blocked on
+    };
+    static constexpr uint32_t kMaxThreads = 128;
+    ThreadInfo tinfo_[kMaxThreads];
+    void dump_threads();
+    void dump_arbiters();
     std::map<uint32_t, std::shared_ptr<KObject>> thread_objs_;  // by thread id
 
     void install();

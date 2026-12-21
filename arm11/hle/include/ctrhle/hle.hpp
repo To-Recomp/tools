@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "arm11/container.hpp"
+#include "ctrhle/pica.hpp"
 
 namespace ctrhle {
 
@@ -196,6 +197,10 @@ public:
     void vblank();
     // One DSP audio frame (4.889 ms): the sources advance, the audio pipe interrupt is raised. Driven by the same thread (tests call it themselves).
     void audio_frame();
+    // The LCD as the title last handed it over (screen 0 top 400x240, 1 bottom 320x240); false before the first framebuffer.
+    bool screenshot(uint32_t screen, pica::Image& img);
+    // One line of GPU statistics, with the features a draw asked for that the model does not implement.
+    std::string gpu_summary();
 
     Env& env() { return env_; }
     const Config& config() const { return cfg_; }

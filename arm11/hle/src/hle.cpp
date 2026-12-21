@@ -129,6 +129,16 @@ void Hle::vblank() {
     hid_->update();
 }
 
+bool Hle::screenshot(uint32_t screen, pica::Image& img) {
+    std::lock_guard<std::mutex> g(mu_);
+    return gsp_->read_screen(screen, img);
+}
+
+std::string Hle::gpu_summary() {
+    std::lock_guard<std::mutex> g(mu_);
+    return gsp_->gpu_summary();
+}
+
 void Hle::audio_frame() {
     std::lock_guard<std::mutex> g(mu_);
     dsp_->audio_frame();

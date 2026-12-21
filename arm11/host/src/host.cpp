@@ -6,7 +6,12 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <algorithm>
+#include <chrono>
 #include <string>
+#include <thread>
+#include <utility>
+#include <vector>
 
 #include "arm11/container.hpp"
 #include "kernel.hpp"
@@ -16,11 +21,14 @@ namespace {
 
 void usage() {
     std::fputs(
-        "usage: 3ds-run <image> [--partition N] [--trace] [--lenient] [--timeout SECONDS] [--save-dir DIR]\n"
+        "usage: 3ds-run <image> [--partition N] [--trace] [--lenient] [--timeout SECONDS] [--save-dir DIR] [--screenshot N FILE]\n"
         "  <image>      decrypted NCSD (.3ds, .cci) or NCCH (.cxi): the executable the code was generated from\n"
         "  --trace      log every SVC and every function entered (stderr)\n"
         "  --lenient    log an unimplemented SVC and answer it with an error instead of stopping (discovery: see how far the title gets)\n"
         "  --timeout S  stop the process after S seconds (exit status 124)\n"
+        "  --screenshot N FILE  N seconds after the start write both LCD framebuffers as FILE-top.png and FILE-bottom.png (repeatable)\n"
+        "  --peek ADDR N        with every screenshot (and at the end) log N guest words from ADDR (debugging aid; repeatable)\n"
+        "  --parallel   run guest threads truly in parallel (default: one at a time on the one application core, switching when a thread blocks or is preempted)\n"
         "  --save-dir D host directory of the title's save-data archive (created on demand; without it the archive does not exist)\n"
         "exit status: svcExitProcess code; 124 timeout; 70 guest fault; 71 err:f ThrowFatalError; 2 usage or load error\n",
         stderr);
@@ -31,16 +39,25 @@ void usage() {
 int run(int argc, char** argv, const arm11rt::Program& program) {
     std::string image;
     int partition = -1;
-    bool trace = false, lenient = false;
+    bool trace = false, lenient = false, parallel = false;
     std::string save_dir;
     double timeout = 0;
+    std::vector<std::pair<double, std::string>> shots;
+    std::vector<std::pair<uint32_t, uint32_t>> peeks;
     for (int i = 1; i < argc; i++) {
         const std::string a = argv[i];
         if (a == "--trace") trace = true;
         else if (a == "--lenient") lenient = true;
+        else if (a == "--parallel") parallel = true;
         else if (a == "--save-dir" && i + 1 < argc) save_dir = argv[++i];
         else if (a == "--partition" && i + 1 < argc) partition = std::atoi(argv[++i]);
-        else if (a == "--timeout" && i + 1 < argc) timeout = std::atof(argv[++i]);
+        else if (a == "--peek" && i + 2 < argc) {
+            peeks.emplace_back(uint32_t(std::strtoul(argv[i + 1], nullptr, 0)), uint32_t(std::atoi(argv[i + 2])));
+            i += 2;
+        } else if (a == "--screenshot" && i + 2 < argc) {
+            shots.emplace_back(std::atof(argv[i + 1]), argv[i + 2]);
+            i += 2;
+        } else if (a == "--timeout" && i + 1 < argc) timeout = std::atof(argv[++i]);
         else if (!a.empty() && a[0] != '-' && image.empty()) image = a;
         else {
             usage();
@@ -80,6 +97,7 @@ int run(int argc, char** argv, const arm11rt::Program& program) {
     sys.load_program(program);
     Options opt;
     opt.lenient = lenient;
+    opt.parallel = parallel;
     opt.save_dir = save_dir;
     static Kernel kernel(sys, exe, program, source, opt);
     std::string err;
@@ -88,6 +106,20 @@ int run(int argc, char** argv, const arm11rt::Program& program) {
         return 2;
     }
     kernel.start_main();
+    std::thread shooter;
+    if (!shots.empty() || !peeks.empty()) {
+        if (shots.empty()) shots.emplace_back(5.0, "");
+        std::sort(shots.begin(), shots.end());
+        shooter = std::thread([&shots, &peeks] {
+            const auto t0 = std::chrono::steady_clock::now();
+            for (const auto& s : shots) {
+                std::this_thread::sleep_until(t0 + std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double>(s.first)));
+                if (!s.second.empty()) kernel.screenshot(s.second);
+                for (const auto& p : peeks) kernel.peek(p.first, p.second);
+            }
+        });
+        shooter.detach();
+    }
     const int code = kernel.wait(timeout);
     kernel.log_service_summary();
     std::fflush(stdout);
