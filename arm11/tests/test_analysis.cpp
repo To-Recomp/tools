@@ -330,7 +330,84 @@ int main() {
         CHECK(find(b2, fn) == nullptr);
     }
 
-    // 14. Stats on an empty image and without executable segment do not crash.
+    // 14. ExitProcess / ExitThread (svc 3, 9) never return: the data after them does not sink a speculative function, and
+    // the LR idiom sites are exported for the code generator.
+    {
+        Prog p;
+        const uint32_t fn = kBase + 0x40;
+        p.code(kBase, {kBxLr});
+        p.code(fn, {kPushLr, 0xEF000009 /* svc 9 */, 0x0FFFE000 /* pool data */});
+        p.put32(p.ro_base(), fn);
+        Analysis a = analyze(p.img, Options{false, true, false});
+        CHECK(origin_is(a, fn, Origin::DataPointer));
+        CHECK(a.stops.empty());
+        // svc 0x42 does return: the same shape is refused
+        Prog q;
+        q.code(kBase, {kBxLr});
+        q.code(fn, {kPushLr, 0xEF000042 /* svc 0x42 */, kUndef});
+        q.put32(q.ro_base(), fn);
+        CHECK(find(analyze(q.img, Options{false, true, false}), fn) == nullptr);
+        // mov lr,pc; mov pc,r1 is a call site
+        Prog r;
+        r.code(kBase, {kPushLr, 0xE1A0E00F /* mov lr, pc */, 0xE1A0F001 /* mov pc, r1 */, kPopPc});
+        Analysis c = analyze(r.img);
+        CHECK_EQ(c.lr_calls.size(), size_t(1));
+        CHECK(c.lr_calls.count(kBase + 8));
+    }
+
+    // 15. A static constructor list: a loop calling [Rb] + Rb for each word between two PC-relative bounds. The constructors are
+    // reachable only through the table.
+    {
+        Prog p;
+        const uint32_t f1 = kBase + 0x100, f2 = kBase + 0x140, table = kBase + 0x40;
+        p.code(kBase, {0xE92D4070 /* push {r4-r6, lr} */, ldr_lit(4, kBase + 4, kBase + 0x38), 0xE08F4004 /* add r4, pc, r4 */,
+                       ldr_lit(5, kBase + 0xC, kBase + 0x3C), 0xE08F5005 /* add r5, pc, r5 */, b(kBase + 0x14, kBase + 0x2C),
+                       0xE5940000 /* ldr r0, [r4] */, 0xE28FE004 /* add lr, pc, #4 */, 0xE0800004 /* add r0, r0, r4 */,
+                       0xE1A0F000 /* mov pc, r0 */, 0xE2844004 /* add r4, r4, #4 */, 0xE1540005 /* cmp r4, r5 */,
+                       b(kBase + 0x30, kBase + 0x18, 0x1), 0xE8BD8070 /* pop {r4-r6, pc} */});
+        p.put32(kBase + 0x38, table - (kBase + 8 + 8));       // add r4,pc,r4 is at +8: pc = +16
+        p.put32(kBase + 0x3C, table + 8 - (kBase + 0x10 + 8));  // two entries
+        p.put32(table, f1 - table);
+        p.put32(table + 4, f2 - (table + 4));
+        p.code(f1, {0xE3A00001 /* mov r0, #1 */, kBxLr});
+        p.code(f2, {0xE3A00002 /* mov r0, #2 */, kBxLr});
+        Analysis a = analyze(p.img);
+        CHECK(origin_is(a, f1, Origin::InitTable));
+        CHECK(origin_is(a, f2, Origin::InitTable));
+        CHECK_EQ(a.functions.size(), size_t(3));
+        CHECK(a.state_at(table) == Analysis::Data && a.state_at(table + 4) == Analysis::Data);
+        CHECK(a.lr_calls.count(kBase + 0x24));
+        // with data pointers switched off nothing is guessed
+        CHECK_EQ(analyze(p.img, Options{true, false, true}).functions.size(), size_t(1));
+    }
+
+    // 16. A leaf function passed through a literal pool (callback) has no push of LR: accepted when it decodes cleanly and the
+    // word before ends a path; refused when it runs into undecodable data.
+    {
+        Prog p;
+        const uint32_t leaf = kBase + 0x40, bad = kBase + 0x80;
+        p.code(kBase, {ldr_lit(0, kBase, kBase + 0x20), ldr_lit(1, kBase + 4, kBase + 0x24), kBxLr});
+        p.put32(kBase + 0x20, leaf);
+        p.put32(kBase + 0x24, bad);
+        p.code(leaf - 4, {kBxLr});
+        p.code(leaf, {0xE3A00001 /* mov r0, #1 */, kBxLr});
+        p.code(bad - 4, {kBxLr});
+        p.code(bad, {0xE3A00001, kUndef});
+        // a pool word that is the address of another pool word: decodes as a conditional instruction, never a function
+        const uint32_t pool2 = kBase + 0x60;
+        p.put32(kBase + 0x28, pool2);
+        p.put32(pool2 - 4, 0x0050b7ac);
+        p.put32(pool2, 0x0057fc4c);
+        p.put32(pool2 + 4, kBxLr);
+        p.code(kBase, {ldr_lit(0, kBase, kBase + 0x20), ldr_lit(1, kBase + 4, kBase + 0x24), ldr_lit(2, kBase + 8, kBase + 0x28), kBxLr});
+        Analysis a = analyze(p.img);
+        CHECK(origin_is(a, leaf, Origin::LiteralPool));
+        CHECK(find(a, bad) == nullptr);
+        CHECK(find(a, pool2) == nullptr);
+        CHECK_EQ(a.rejected[unsigned(Origin::LiteralPool)], uint64_t(1));
+    }
+
+    // 17. Stats on an empty image and without executable segment do not crash.
     {
         Image none;
         Analysis a = analyze(none);
