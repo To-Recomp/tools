@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "arm11/container.hpp"
+#include "ctrhle/hle.hpp"
 #include "arm11rt/ops.hpp"
 
 namespace arm11host {
@@ -26,7 +27,7 @@ constexpr uint32_t kResultBadAddress = 0xE0E01BF5;
 constexpr uint32_t kHandleCurrentThread = 0xFFFF8000, kHandleCurrentProcess = 0xFFFF8001;
 
 struct KObject {
-    enum Type { Mutex, Semaphore, Event, Thread, Session, Arbiter, ResourceLimit } type;
+    enum Type { Mutex, Semaphore, Event, Thread, Session, Arbiter, ResourceLimit, SharedMemory } type;
     std::string name;
     // mutex
     uint32_t owner = 0, lock_count = 0;
@@ -42,27 +43,45 @@ struct KObject {
         bool woken;
     };
     std::vector<std::shared_ptr<Waiter>> waiters;
+    // session: a connection to an HLE service (null for sessions this host does not serve)
+    std::shared_ptr<ctrhle::Session> hle;
+    // shared memory block handed out by a service: page aligned host memory the guest maps with svcMapMemoryBlock
+    uint8_t* block = nullptr;
+    uint32_t block_size = 0;
+    ~KObject();
     // thread
     uint32_t thread_id = 0;
     bool finished = false;
     explicit KObject(Type t) : type(t) {}
 };
 
-class Kernel {
+struct Options {
+    bool lenient = false;      // an unimplemented SVC is logged and answered with an error instead of stopping the process
+    std::string save_dir;      // host directory of the save-data archive; empty: no save data
+    bool frame_thread = true;  // the 60 Hz display interrupt thread of gsp::Gpu
+};
+
+class Kernel : private ctrhle::Env {
 public:
-    Kernel(arm11rt::System& sys, const arm11::Executable& exe, const arm11rt::Program& program, bool lenient = false);
+    Kernel(arm11rt::System& sys, const arm11::Executable& exe, const arm11rt::Program& program, std::shared_ptr<const arm11::Source> source, Options opt);
+    ~Kernel();
     // Maps the process: image segments, stack, TLS of the main thread, configuration pages. Returns false with a message on failure.
     bool setup_process(std::string& err);
     // Starts the main thread at the entry point.
     void start_main();
     // Blocks until the process ends (all threads finished, svcExitProcess, a fault) or `timeout_s` elapsed (0: forever). Returns the exit status.
     int wait(double timeout_s);
+    // Logs the services and commands the title requested, in the order of their first request, with the number of requests.
+    void log_service_summary();
 
 private:
     arm11rt::System& sys_;
     const arm11::Executable& exe_;
     const arm11rt::Program& prog_;
-    bool lenient_;  // an unimplemented SVC is logged and answered with an error instead of stopping the process
+    bool lenient_;
+    std::shared_ptr<const arm11::Source> source_;
+    std::unique_ptr<ctrhle::Hle> hle_;
+    std::atomic<int> hle_exit_{-1};  // exit status asked for by a service (err:f, APT CloseApplication), -1: none
 
     std::mutex mu_;
     std::condition_variable cv_;
@@ -100,7 +119,25 @@ private:
     void svc_send_sync_request(arm11rt::Cpu& c);
     void svc_arbitrate_address(arm11rt::Cpu& c);
     void svc_resource_limit_values(arm11rt::Cpu& c, bool current);
-    void log_ipc(arm11rt::Cpu& c, const std::string& service, const char* what);
+    void svc_map_memory_block(arm11rt::Cpu& c);
+    uint64_t system_ticks() const;
+
+    // ctrhle::Env
+    bool read(uint32_t addr, void* dst, uint32_t n) override;
+    bool write(uint32_t addr, const void* src, uint32_t n) override;
+    uint32_t create_event(bool sticky, const std::string& label) override;
+    uint32_t create_mutex(const std::string& label) override;
+    uint32_t create_semaphore(int32_t initial, int32_t max, const std::string& label) override;
+    uint32_t create_shared_memory(uint32_t size, const std::string& label) override;
+    uint32_t create_session(std::shared_ptr<ctrhle::Session> s) override;
+    uint8_t* shared_memory(uint32_t handle, uint32_t* size) override;
+    void signal_event(uint32_t handle) override;
+    void clear_event(uint32_t handle) override;
+    void release_semaphore(uint32_t handle, int32_t count) override;
+    uint32_t process_id() override { return 0x1F; }
+    uint64_t ticks() override { return system_ticks(); }
+    void exit_process(int code) override { hle_exit_ = code; }
+    void log(const std::string& line) override;
 };
 
 }  // namespace arm11host

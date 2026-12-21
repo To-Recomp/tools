@@ -8,12 +8,12 @@
 namespace arm11 {
 
 const char* origin_name(Origin o) {
-    static const char* n[] = {"entry", "call", "literal-pool", "data-pointer", "prologue-scan", "init-table"};
+    static const char* n[] = {"entry", "call", "literal-pool", "data-pointer", "prologue-scan", "init-table", "leaf-scan"};
     return n[unsigned(o)];
 }
 
 const char* stop_name(StopKind k) {
-    static const char* n[] = {"undecodable", "data-reached", "overlap", "outside-code"};
+    static const char* n[] = {"undecodable", "data-reached", "overlap", "outside-code", "call-in-leaf"};
     return n[unsigned(k)];
 }
 
@@ -37,6 +37,7 @@ struct Item {
 struct Txn {
     bool strict = false;
     bool failed = false;
+    bool leaf = false;  // leaf scan: the walk refuses calls
     Stop why;  // first reason a strict walk failed
     std::vector<std::pair<uint32_t, uint8_t>> marks;  // halfword index, previous value
     std::vector<Function> funcs;
@@ -152,6 +153,7 @@ public:
             if (opt_.data_pointers) changed |= try_data_candidates();
             if (opt_.data_pointers) changed |= init_tables();
             if (opt_.prologue_scan) changed |= prologue_scan();
+            if (opt_.prologue_scan) changed |= leaf_scan();
         }
     }
 
@@ -458,6 +460,10 @@ private:
                     work.push_back(Item{a + in.size, th, a, true});
                     t.lr_calls.push_back(a);
                 }
+                if (t.leaf && (flow == Flow::Call || flow == Flow::IndirectCall)) {
+                    fail(t, Stop{a, a, th, StopKind::LeafCall, false});
+                    return false;
+                }
                 switch (flow) {
                     case Flow::Branch:
                     case Flow::Call:
@@ -524,7 +530,7 @@ private:
         if (!fetch(a, thumb, first) || !first.valid() || ((need_prologue || thumb) ? !looks_like_prologue(first) : !boundary_ok(a, thumb))) return false;
         // A pointer into the literal pool of another function would decode as code: those words are addresses or small constants (top
         // nibble 0, condition EQ), so a function reached from a literal pool or a data pointer must start with an unconditional instruction.
-        if ((origin == Origin::LiteralPool || origin == Origin::DataPointer) && first.cond != kCondAl) return false;
+        if ((origin == Origin::LiteralPool || origin == Origin::DataPointer || origin == Origin::LeafScan) && first.cond != kCondAl) return false;
         const uint8_t s = st(a);
         if (s == (thumb ? State::ThumbHead : State::ArmHead)) {
             Txn t;
@@ -535,6 +541,7 @@ private:
         if (s != State::Unseen) return false;
         Txn t;
         t.strict = true;
+        t.leaf = origin == Origin::LeafScan;
         walk(t, {Item{a, thumb, a, false}});
         if (t.failed) {
             rollback(t);
@@ -635,6 +642,21 @@ private:
             changed = true;
         }
         for (size_t k = 0; k < init_cands_.size(); k++) changed |= try_function(init_cands_[k], Origin::InitTable, false);
+        return changed;
+    }
+
+    // Leaf functions that nothing calls directly (virtual methods, callbacks stored as offsets) have no prologue to scan for. They start
+    // where a function or a pool ends: an unreached, word-aligned address whose previous word is data or the last instruction of a path,
+    // with an unconditional first instruction, and the whole closure decodes (strict walk, rolled back otherwise).
+    bool leaf_scan() {
+        bool changed = false;
+        for (uint32_t a = base_ + 4; a + 4 <= base_ + size_; a += 4) {
+            const size_t h = (a - base_) / 2;
+            if (A_.state[h] != State::Unseen || A_.state[h + 1] != State::Unseen) continue;
+            const uint8_t prev = A_.state[h - 2];
+            if (prev != State::Data && prev != State::ArmHead) continue;  // (ArmHead: boundary_ok checks that it ends a path)
+            changed |= try_function(a, Origin::LeafScan, false);
+        }
         return changed;
     }
 

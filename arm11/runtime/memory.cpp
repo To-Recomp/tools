@@ -16,6 +16,7 @@ void* reserve(size_t bytes) {
 }
 
 constexpr uint8_t kMapped = 0x80;
+constexpr uint8_t kExternal = 0x20;  // the page is host memory owned by someone else (a shared memory block)
 
 bool span_ok(uint32_t addr, uint32_t size) { return uint64_t(addr) + size <= (uint64_t(1) << 32); }
 
@@ -39,7 +40,7 @@ Memory::~Memory() {
 }
 
 void Memory::set_perm_locked(uint32_t page, uint8_t perm) {
-    perm_[page] = uint8_t((perm & 7) | kMapped);
+    perm_[page] = uint8_t((perm & 7) | kMapped | (perm_[page] & kExternal));
     rd_[page] = (perm & PermR) ? host_[page] : nullptr;
     wr_[page] = (perm & PermW) ? host_[page] : nullptr;
 }
@@ -63,6 +64,23 @@ bool Memory::map(uint32_t addr, uint32_t size, uint8_t perm, uint32_t state) {
     return true;
 }
 
+bool Memory::map_external(uint32_t addr, uint8_t* host, uint32_t size, uint8_t perm, uint32_t state) {
+    if (!size || !host || (addr & (kPageSize - 1)) || !span_ok(addr, size)) return false;
+    size = (size + kPageSize - 1) & ~(kPageSize - 1);
+    if (!span_ok(addr, size)) return false;
+    std::lock_guard<std::mutex> g(mu_);
+    const uint32_t first = addr >> kPageShift, n = size >> kPageShift;
+    for (uint32_t i = 0; i < n; i++)
+        if (perm_[first + i] & kMapped) return false;
+    for (uint32_t i = 0; i < n; i++) {
+        host_[first + i] = host + size_t(i) * kPageSize;
+        state_[first + i] = state;
+        perm_[first + i] = kExternal;
+        set_perm_locked(first + i, perm);
+    }
+    return true;
+}
+
 bool Memory::unmap(uint32_t addr, uint32_t size) {
     if ((addr & (kPageSize - 1)) || !span_ok(addr, size)) return false;
     size = (size + kPageSize - 1) & ~(kPageSize - 1);
@@ -71,7 +89,7 @@ bool Memory::unmap(uint32_t addr, uint32_t size) {
     for (uint32_t i = 0; i < n; i++) {
         const uint32_t p = first + i;
         if (!(perm_[p] & kMapped)) continue;
-        madvise(host_[p], kPageSize, MADV_DONTNEED);  // zero-filled again if the host block is ever reused; the OS reclaims it now
+        if (!(perm_[p] & kExternal)) madvise(host_[p], kPageSize, MADV_DONTNEED);  // zero-filled again if the host block is ever reused; the OS reclaims it now
         rd_[p] = wr_[p] = host_[p] = nullptr;
         perm_[p] = 0;
         state_[p] = 0;

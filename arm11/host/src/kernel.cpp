@@ -18,8 +18,8 @@ namespace {
 
 constexpr uint64_t kSystemTickHz = 268111856;  // ARM11 clock of the 3DS
 
-void log(rt::System& sys, const char* fmt, ...) __attribute__((format(printf, 2, 3)));
-void log(rt::System& sys, const char* fmt, ...) {
+void hostlog(rt::System& sys, const char* fmt, ...) __attribute__((format(printf, 2, 3)));
+void hostlog(rt::System& sys, const char* fmt, ...) {
     char buf[1024];
     va_list ap;
     va_start(ap, fmt);
@@ -34,10 +34,24 @@ uint64_t pair64(uint32_t lo, uint32_t hi) { return uint64_t(hi) << 32 | lo; }
 
 }  // namespace
 
-Kernel::Kernel(rt::System& sys, const arm11::Executable& exe, const rt::Program& program, bool lenient)
-    : sys_(sys), exe_(exe), prog_(program), lenient_(lenient), start_(std::chrono::steady_clock::now()) {
+KObject::~KObject() { std::free(block); }
+
+Kernel::Kernel(rt::System& sys, const arm11::Executable& exe, const rt::Program& program, std::shared_ptr<const arm11::Source> source, Options opt)
+    : sys_(sys), exe_(exe), prog_(program), lenient_(opt.lenient), source_(std::move(source)), start_(std::chrono::steady_clock::now()) {
+    ctrhle::Config cfg;
+    cfg.title.program_id = exe.exheader.program_id;
+    cfg.title.product_code = exe.ncch.product_code;
+    cfg.title.source = source_;
+    cfg.title.ncch = exe.ncch;
+    cfg.title.exefs = exe.exefs;
+    cfg.title.save_dir = opt.save_dir;
+    cfg.vblank_thread = opt.frame_thread;
+    cfg.trace = sys.trace;
+    hle_ = std::make_unique<ctrhle::Hle>(static_cast<ctrhle::Env&>(*this), std::move(cfg));
     install();
 }
+
+Kernel::~Kernel() = default;
 
 // ---- process setup ------------------------------------------------------------------------------------------------------
 
@@ -61,6 +75,16 @@ bool Kernel::setup_process(std::string& err) {
     }
     const uint32_t appmemalloc = 0x04000000;
     sys_.mem.write(rt::kConfigPage + 0x40, &appmemalloc, 4);
+    // DSP memory (3dbrew "Memory layout"): zero, written by the dsp::DSP service only
+    if (!sys_.mem.map(0x1FF00000, 0x80000, rt::PermR | rt::PermW, 6)) {
+        err = "cannot map the DSP memory";
+        return false;
+    }
+    // VRAM, mapped into the application for gsp::Gpu (3dbrew "Memory layout")
+    if (!sys_.mem.map(0x1F000000, 0x600000, rt::PermR | rt::PermW, 6)) {
+        err = "cannot map VRAM";
+        return false;
+    }
     sys_.mem.protect(rt::kConfigPage, 0x1000, rt::PermR);  // read-only for the guest; the shared page stays writable (zeroed)
     return true;
 }
@@ -89,7 +113,7 @@ void Kernel::start_main() {
 void Kernel::thread_main(std::shared_ptr<Cpu> cpu, uint32_t entry_key, std::shared_ptr<KObject> self) {
     try {
         rt::run_function(*cpu, entry_key);
-        if (cpu->thread_id == 0) log(sys_, "the entry function of the main thread returned");
+        if (cpu->thread_id == 0) hostlog(sys_, "the entry function of the main thread returned");
     } catch (const rt::ThreadExit&) {
     } catch (const rt::ProcessExit& e) {
         request_exit(e.code);
@@ -101,7 +125,7 @@ void Kernel::thread_main(std::shared_ptr<Cpu> cpu, uint32_t entry_key, std::shar
         }
         request_exit(70);
     } catch (const std::exception& e) {
-        log(sys_, "internal error on guest thread %u: %s", cpu->thread_id, e.what());
+        hostlog(sys_, "internal error on guest thread %u: %s", cpu->thread_id, e.what());
         request_exit(70);
     }
     std::lock_guard<std::mutex> g(mu_);
@@ -125,7 +149,7 @@ int Kernel::wait(double timeout_s) {
     auto done = [&] { return exit_requested_ || live_threads_ == 0; };
     if (timeout_s > 0) {
         if (!cv_.wait_for(lk, std::chrono::duration<double>(timeout_s), done)) {
-            log(sys_, "timeout after %g s", timeout_s);
+            hostlog(sys_, "timeout after %g s", timeout_s);
             exit_requested_ = true;
             exit_code_ = 124;
             sys_.stop = true;
@@ -135,6 +159,15 @@ int Kernel::wait(double timeout_s) {
         cv_.wait(lk, done);
     }
     return exit_code_;
+}
+
+void Kernel::log_service_summary() {
+    std::string last;
+    for (const auto& r : hle_->requests()) {
+        if (r.service != last) hostlog(sys_, "hle: summary service %s", r.service.c_str());
+        last = r.service;
+        hostlog(sys_, "hle: summary   0x%04x %s x%llu", r.id, r.name.empty() ? "(not implemented)" : r.name.c_str(), static_cast<unsigned long long>(r.count));
+    }
 }
 
 // ---- handles and waiting ------------------------------------------------------------------------------------------------
@@ -161,7 +194,8 @@ bool Kernel::signaled(const KObject& o, uint32_t tid, uint64_t snapshot) const {
         case KObject::Thread: return o.finished;
         case KObject::Session:
         case KObject::Arbiter:
-        case KObject::ResourceLimit: return false;
+        case KObject::ResourceLimit:
+        case KObject::SharedMemory: return false;
     }
     return false;
 }
@@ -240,7 +274,7 @@ void Kernel::svc_control_memory(Cpu& c) {
             c.r[0] = sys_.mem.protect(addr0, len, uint8_t(perm)) ? kResultSuccess : kResultBadAddress;
             return;
         default:
-            log(sys_, "svcControlMemory operation 0x%x (map/unmap of aliases) is not implemented", op);
+            hostlog(sys_, "svcControlMemory operation 0x%x (map/unmap of aliases) is not implemented", op);
             c.r[0] = kResultBadEnum;
             return;
     }
@@ -398,77 +432,108 @@ void Kernel::svc_resource_limit_values(Cpu& c, bool current) {
     c.r[0] = kResultSuccess;
 }
 
-void Kernel::log_ipc(Cpu& c, const std::string& service, const char* what) {
-    uint32_t cmd[16] = {};
-    sys_.mem.read(c.tls + 0x80, cmd, sizeof cmd);
-    const uint32_t normal = (cmd[0] >> 6) & 0x3F, translate = cmd[0] & 0x3F;
-    std::string words;
-    char buf[16];
-    for (uint32_t i = 1; i <= std::min<uint32_t>(normal + translate, 15); i++) {
-        std::snprintf(buf, sizeof buf, " %08x", cmd[i]);
-        words += buf;
-    }
-    log(sys_, "service not implemented: %s (%s) command header %08x (command 0x%04x, %u normal + %u translate words):%s", service.c_str(), what, cmd[0],
-        cmd[0] >> 16, normal, translate, words.c_str());
-}
-
 void Kernel::svc_connect_to_port(Cpu& c) {
     std::string name;
     if (!sys_.mem.read_cstr(c.r[1], name, 12)) { c.r[0] = kResultBadAddress; return; }
-    if (name != "srv:") {  // only the service manager port is reachable; everything else is reported and refused
-        log(sys_, "service not implemented: %s (svcConnectToPort)", name.c_str());
+    auto port = hle_->connect_port(name);
+    if (!port) {  // not a port this host serves (services are reached through srv:)
+        hostlog(sys_, "service not implemented: %s (svcConnectToPort)", name.c_str());
         c.r[0] = kResultNotFound;
         c.r[1] = 0;
         return;
     }
-    auto o = std::make_shared<KObject>(KObject::Session);
-    o->name = name;
-    c.r[1] = add(o);
+    c.r[1] = create_session(std::move(port));
     c.r[0] = kResultSuccess;
 }
 
 void Kernel::svc_send_sync_request(Cpu& c) {
     auto o = get(c.r[0]);
-    if (!o || o->type != KObject::Session) { c.r[0] = kResultBadHandle; return; }
-    uint32_t cmd[16] = {};
-    sys_.mem.read(c.tls + 0x80, cmd, sizeof cmd);
-    const uint32_t header = cmd[0];
-    uint32_t reply[2];
-    if (o->name == "srv:" && header == 0x00010002) {  // RegisterClient: acknowledged so that the title goes on to ask for services by name
-        reply[0] = 0x00010040;
-        reply[1] = kResultSuccess;
-        sys_.mem.write(c.tls + 0x80, reply, 8);
-        c.r[0] = kResultSuccess;
-        return;
-    }
-    if (o->name == "srv:" && header == 0x00020000) {  // EnableNotification: a semaphore that srv would signal for notifications (never signalled here)
-        auto sem = std::make_shared<KObject>(KObject::Semaphore);
-        sem->count = 0, sem->max = 1;
-        const uint32_t rep[4] = {0x00020042, kResultSuccess, 0x00000000 /* translate: copy handle */, add(sem)};
-        sys_.mem.write(c.tls + 0x80, rep, sizeof rep);
-        c.r[0] = kResultSuccess;
-        return;
-    }
-    if (o->name == "srv:" && header == 0x00050100) {  // GetServiceHandle: name in words 1-2, length in word 3
-        char name[9] = {};
-        std::memcpy(name, &cmd[1], 8);
-        if (lenient_) {  // discovery: pretend the service exists; every command sent to it is reported and answered with an error
-            log(sys_, "srv: GetServiceHandle \"%s\" answered with a session that refuses every command (--lenient)", name);
-            auto s = std::make_shared<KObject>(KObject::Session);
-            s->name = name;
-            const uint32_t rep[4] = {0x00050042, kResultSuccess, 0x00000000, add(s)};
-            sys_.mem.write(c.tls + 0x80, rep, sizeof rep);
-            c.r[0] = kResultSuccess;
-            return;
-        }
-        log_ipc(c, std::string("srv: GetServiceHandle \"") + name + "\"", "svcSendSyncRequest");
-    } else {
-        log_ipc(c, o->name, "svcSendSyncRequest");
-    }
-    reply[0] = (header & 0xFFFF0000u) | 0x40;
-    reply[1] = kResultNotFound;
-    sys_.mem.write(c.tls + 0x80, reply, 8);
-    c.r[0] = kResultSuccess;  // the request was delivered; the (error) result is in the reply
+    if (!o || o->type != KObject::Session || !o->hle) { c.r[0] = kResultBadHandle; return; }
+    hle_->handle_request(*o->hle, c.tls);
+    const int code = hle_exit_.load();
+    if (code >= 0) throw rt::ProcessExit{code};
+    c.r[0] = kResultSuccess;  // the request was delivered; the service's result is in the reply
+}
+
+// MapMemoryBlock(handle r0, address r1, my permissions r2, other permissions r3)
+void Kernel::svc_map_memory_block(Cpu& c) {
+    auto o = get(c.r[0]);
+    if (!o || o->type != KObject::SharedMemory) { c.r[0] = kResultBadHandle; return; }
+    const uint32_t addr = c.r[1];
+    if (addr & (rt::kPageSize - 1)) { c.r[0] = kResultMisaligned; return; }
+    c.r[0] = sys_.mem.map_external(addr, o->block, o->block_size, uint8_t(c.r[2] & 7), 6) ? kResultSuccess : kResultBadAddress;
+}
+
+// ---- ctrhle::Env --------------------------------------------------------------------------------------------------------------
+
+bool Kernel::read(uint32_t addr, void* dst, uint32_t n) { return sys_.mem.read(addr, dst, n); }
+bool Kernel::write(uint32_t addr, const void* src, uint32_t n) { return sys_.mem.write(addr, src, n); }
+
+uint32_t Kernel::create_event(bool sticky, const std::string& label) {
+    auto o = std::make_shared<KObject>(KObject::Event);
+    o->reset = sticky ? 1 : 0;
+    o->name = label;
+    return add(o);
+}
+uint32_t Kernel::create_mutex(const std::string& label) {
+    auto o = std::make_shared<KObject>(KObject::Mutex);
+    o->name = label;
+    return add(o);
+}
+uint32_t Kernel::create_semaphore(int32_t initial, int32_t max, const std::string& label) {
+    auto o = std::make_shared<KObject>(KObject::Semaphore);
+    o->count = initial, o->max = max;
+    o->name = label;
+    return add(o);
+}
+uint32_t Kernel::create_shared_memory(uint32_t size, const std::string& label) {
+    auto o = std::make_shared<KObject>(KObject::SharedMemory);
+    o->block_size = (size + rt::kPageSize - 1) & ~(rt::kPageSize - 1);
+    void* p = nullptr;
+    if (posix_memalign(&p, rt::kPageSize, o->block_size) != 0) return 0;
+    std::memset(p, 0, o->block_size);
+    o->block = static_cast<uint8_t*>(p);
+    o->name = label;
+    return add(o);
+}
+uint32_t Kernel::create_session(std::shared_ptr<ctrhle::Session> s) {
+    auto o = std::make_shared<KObject>(KObject::Session);
+    o->name = s->name;
+    o->hle = std::move(s);
+    return add(o);
+}
+uint8_t* Kernel::shared_memory(uint32_t handle, uint32_t* size) {
+    auto o = get(handle);
+    if (!o || o->type != KObject::SharedMemory) return nullptr;
+    if (size) *size = o->block_size;
+    return o->block;
+}
+void Kernel::signal_event(uint32_t handle) {
+    auto o = get(handle);
+    if (!o || o->type != KObject::Event) return;
+    std::lock_guard<std::mutex> g(mu_);
+    if (o->reset == 2) o->pulse_gen++;
+    else o->signaled = true;
+    cv_.notify_all();
+}
+void Kernel::clear_event(uint32_t handle) {
+    auto o = get(handle);
+    if (!o || o->type != KObject::Event) return;
+    std::lock_guard<std::mutex> g(mu_);
+    o->signaled = false;
+}
+void Kernel::release_semaphore(uint32_t handle, int32_t count) {
+    auto o = get(handle);
+    if (!o || o->type != KObject::Semaphore) return;
+    std::lock_guard<std::mutex> g(mu_);
+    o->count = std::min<int32_t>(o->count + count, o->max);
+    cv_.notify_all();
+}
+void Kernel::log(const std::string& line) { ::arm11host::hostlog(sys_, "%s", line.c_str()); }
+
+uint64_t Kernel::system_ticks() const {
+    const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start_).count();
+    return uint64_t((unsigned __int128)ns * kSystemTickHz / 1000000000u);
 }
 
 void Kernel::install() {
@@ -476,7 +541,7 @@ void Kernel::install() {
     for (unsigned i = 0; i < 256; i++)
         h[i] = [this, i](Cpu& c, uint32_t) {
             if (lenient_) {  // --lenient: report it, answer with an error and let the title decide
-                log(sys_, "svc 0x%02x (%s) is not implemented (answered with an error): r0=%08x r1=%08x r2=%08x r3=%08x r4=%08x", i, svc_name(i), c.r[0], c.r[1], c.r[2], c.r[3], c.r[4]);
+                hostlog(sys_, "svc 0x%02x (%s) is not implemented (answered with an error): r0=%08x r1=%08x r2=%08x r3=%08x r4=%08x", i, svc_name(i), c.r[0], c.r[1], c.r[2], c.r[3], c.r[4]);
                 c.r[0] = kResultBadEnum;
                 return;
             }
@@ -553,6 +618,12 @@ void Kernel::install() {
         o->signaled = false;
         c.r[0] = kResultSuccess;
     };
+    h[0x1F] = [this](Cpu& c, uint32_t) { svc_map_memory_block(c); };
+    h[0x20] = [this](Cpu& c, uint32_t) {  // UnmapMemoryBlock(handle r0, address r1)
+        auto o = get(c.r[0]);
+        if (!o || o->type != KObject::SharedMemory) { c.r[0] = kResultBadHandle; return; }
+        c.r[0] = sys_.mem.unmap(c.r[1], o->block_size) ? kResultSuccess : kResultBadAddress;
+    };
     h[0x21] = [this](Cpu& c, uint32_t) {  // CreateAddressArbiter
         c.r[1] = add(std::make_shared<KObject>(KObject::Arbiter));
         c.r[0] = kResultSuccess;
@@ -577,8 +648,7 @@ void Kernel::install() {
         c.r[0] = kResultSuccess;
     };
     h[0x28] = [this](Cpu& c, uint32_t) {  // GetSystemTick: host time scaled to the ARM11 clock
-        const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start_).count();
-        const uint64_t ticks = uint64_t((unsigned __int128)ns * kSystemTickHz / 1000000000u);
+        const uint64_t ticks = system_ticks();
         c.r[0] = uint32_t(ticks);
         c.r[1] = uint32_t(ticks >> 32);
     };
@@ -605,7 +675,7 @@ void Kernel::install() {
     h[0x3A] = [this](Cpu& c, uint32_t) { svc_resource_limit_values(c, true); };
     h[0x3C] = [this](Cpu& c, uint32_t) {  // Break(reason)
         const uint32_t reason = c.r[0];
-        log(sys_, "svcBreak reason %u (%s)", reason, reason == 0 ? "panic" : reason == 1 ? "assert" : reason == 2 ? "user" : reason == 3 ? "load RO" : reason == 4 ? "unload RO" : "unknown");
+        hostlog(sys_, "svcBreak reason %u (%s)", reason, reason == 0 ? "panic" : reason == 1 ? "assert" : reason == 2 ? "user" : reason == 3 ? "load RO" : reason == 4 ? "unload RO" : "unknown");
         throw rt::ProcessExit{1};
     };
     h[0x3D] = [this](Cpu& c, uint32_t) {  // OutputDebugString(ptr, len): the guest's own text goes to stdout

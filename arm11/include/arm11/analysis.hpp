@@ -20,6 +20,7 @@ enum class Origin : uint8_t {
     DataPointer,  // word in ro/data pointing at a prologue (vtables, callback tables)
     PrologueScan, // unreached code starting with a push of LR
     InitTable,    // entry of a table of position-relative code offsets called in a loop (static constructors)
+    LeafScan,     // unreached code right after the end of a function or a pool, unconditional first instruction, decodes cleanly (leaf functions called through pointers)
     Count
 };
 const char* origin_name(Origin o);
@@ -46,6 +47,7 @@ enum class StopKind : uint8_t {
     DataReached,    // control flow reached a known literal pool / table word
     Overlap,        // control flow reached the middle of an instruction, or the other instruction set
     OutsideCode,    // branch or fall-through left the executable segment or is misaligned
+    LeafCall,       // a call inside a leaf-scan candidate (only refusals record this: a call may not return and glue two functions together)
 };
 const char* stop_name(StopKind k);
 
@@ -66,7 +68,7 @@ struct Rejected {  // a speculative function that was refused, with the first pr
 struct Options {
     bool pool_pointers = true;   // literal-pool and ADR candidates
     bool data_pointers = true;   // pointers in ro/data
-    bool prologue_scan = true;   // unreached prologues in the executable segment
+    bool prologue_scan = true;   // unreached prologues and clean leaf functions in the executable segment
 };
 
 struct Analysis {
