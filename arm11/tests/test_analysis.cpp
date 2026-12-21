@@ -310,6 +310,31 @@ int main() {
         CHECK(find(n, kBase + 0x100) == nullptr);
     }
 
+    // 12b. Leaf scan: unreferenced code right after the end of a path, unconditional first instruction, clean closure.
+    {
+        Prog p;
+        const uint32_t mov1 = 0xE3A00001, moveq1 = 0x03A00001;
+        p.code(kBase, {bl(kBase, kBase + 0x7c), bl(kBase + 4, kBase + 0xfc), bl(kBase + 8, kBase + 0x2fc), kBxLr});
+        p.code(kBase + 0x10, {mov1, kBxLr});                // found: follows the entry's return
+        p.code(kBase + 0x7c, {kBxLr});
+        p.code(kBase + 0x80, {moveq1, kBxLr});             // conditional first instruction: a pool word or data, refused
+        p.code(kBase + 0xfc, {kBxLr});
+        p.code(kBase + 0x100, {mov1, kUndef});             // does not decode cleanly: refused and counted
+        p.code(kBase + 0x1fc, {mov1});
+        p.code(kBase + 0x200, {mov1, kBxLr});              // follows an instruction that does not end a path: not a boundary
+        p.code(kBase + 0x2fc, {kBxLr});
+        p.code(kBase + 0x300, {mov1, bl(kBase + 0x304, kBase + 0x7c), kBxLr});  // a call: the walk may glue the next function on (call that does not return)
+        Analysis a = analyze(p.img);
+        CHECK(origin_is(a, kBase + 0x10, Origin::LeafScan));
+        CHECK(find(a, kBase + 0x80) == nullptr);
+        CHECK(find(a, kBase + 0x100) == nullptr);
+        CHECK(find(a, kBase + 0x200) == nullptr);
+        CHECK(find(a, kBase + 0x300) == nullptr);
+        CHECK_EQ(a.rejected[unsigned(Origin::LeafScan)], uint64_t(2));
+        Analysis n = analyze(p.img, Options{true, true, false});
+        CHECK(find(n, kBase + 0x10) == nullptr);
+    }
+
     // 13. A direct call followed by data is a call that does not return: recorded, but it does not sink a speculative function.
     {
         Prog p;

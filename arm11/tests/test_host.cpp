@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // 3ds-run end to end: a program assembled from host_programs/<name>.s is wrapped in a synthetic NCCH, arm11-gen turns it into C++,
 // the host compiler builds it with the 3ds-run host library, and the resulting 3ds-run is started on the image.
-// Usage: test_host <basic|threads|arbiter|service_discovery|services|unimplemented_svc|spin|bad_call>
+// Usage: test_host <basic|threads|arbiter|hle_srv|hle_gsp|hle_errf|unimplemented_svc|spin|bad_call>
 #include <cstring>
 #include <fstream>
 
@@ -10,8 +10,9 @@
 #include "host_programs/arbiter.inc"
 #include "host_programs/bad_call.inc"
 #include "host_programs/basic.inc"
-#include "host_programs/service_discovery.inc"
-#include "host_programs/services.inc"
+#include "host_programs/hle_errf.inc"
+#include "host_programs/hle_gsp.inc"
+#include "host_programs/hle_srv.inc"
 #include "host_programs/spin.inc"
 #include "host_programs/threads.inc"
 #include "host_programs/unimplemented_svc.inc"
@@ -45,8 +46,9 @@ int main(int argc, char** argv) {
     std::vector<uint8_t> text;
     if (name == "basic") text = bytes_of(kHostBasicWords, sizeof kHostBasicWords / 4);
     else if (name == "threads") text = bytes_of(kHostThreadsWords, sizeof kHostThreadsWords / 4);
-    else if (name == "service_discovery") text = bytes_of(kHostServiceDiscoveryWords, sizeof kHostServiceDiscoveryWords / 4);
-    else if (name == "services") text = bytes_of(kHostServicesWords, sizeof kHostServicesWords / 4);
+    else if (name == "hle_srv") text = bytes_of(kHostHleSrvWords, sizeof kHostHleSrvWords / 4);
+    else if (name == "hle_gsp") text = bytes_of(kHostHleGspWords, sizeof kHostHleGspWords / 4);
+    else if (name == "hle_errf") text = bytes_of(kHostHleErrfWords, sizeof kHostHleErrfWords / 4);
     else if (name == "unimplemented_svc") text = bytes_of(kHostUnimplementedSvcWords, sizeof kHostUnimplementedSvcWords / 4);
     else if (name == "spin") text = bytes_of(kHostSpinWords, sizeof kHostSpinWords / 4);
     else if (name == "arbiter") text = bytes_of(kHostArbiterWords, sizeof kHostArbiterWords / 4);
@@ -99,21 +101,27 @@ int main(int argc, char** argv) {
             rc = run("--timeout 60", out);
             if (rc != 0) std::fprintf(stderr, "%s\n", out.c_str());
             CHECK_EQ(rc, 0);
-        } else if (name == "services") {
+        } else if (name == "hle_srv") {
             rc = run("--timeout 20", out);
             if (rc != 0) std::fprintf(stderr, "%s\n", out.c_str());
             CHECK_EQ(rc, 0);
-            CHECK(has(out, "service not implemented: srv: GetServiceHandle \"fs:USER\" (svcSendSyncRequest) command header 00050100"));
-            CHECK(has(out, "553a7366 00524553"));
+            CHECK(has(out, "hle: first request srv: 0x0001 RegisterClient"));
+            CHECK(has(out, "hle: first request srv: 0x0005 GetServiceHandle"));
+            CHECK(has(out, "hle: first request fs:USER 0x0801 Initialize") == false);  // never sent: the program asks GetMediaType only
+            CHECK(has(out, "hle: first request fs:USER 0x0868 GetMediaType"));
+            CHECK(has(out, "hle: service unavailable: soc:U"));
             CHECK(has(out, "service not implemented: ac:u (svcConnectToPort)"));
-        } else if (name == "service_discovery") {
+        } else if (name == "hle_gsp") {
             rc = run("--timeout 20", out);
-            CHECK_EQ(rc, 0);  // refused
-            CHECK(has(out, "service not implemented: srv: GetServiceHandle \"APT:U\""));
-            rc = run("--timeout 20 --lenient", out);
-            CHECK_EQ(rc, 3);  // session obtained, its command refused
-            CHECK(has(out, "srv: GetServiceHandle \"APT:U\" answered with a session that refuses every command"));
-            CHECK(has(out, "service not implemented: APT:U (svcSendSyncRequest) command header 00430040"));
+            if (rc != 0) std::fprintf(stderr, "%s\n", out.c_str());
+            CHECK_EQ(rc, 0);
+            CHECK(has(out, "hle: gx DisplayTransfer src 0x14000000 dst 0x1f000000 in dim 0x01e00190 out dim 0x01e00190 flags 0x00001000"));
+            CHECK(has(out, "hle: first request gsp::Gpu 0x0013 RegisterInterruptRelayQueue"));
+        } else if (name == "hle_errf") {
+            rc = run("--timeout 20", out);
+            CHECK_EQ(rc, 71);
+            CHECK(has(out, "hle: err:f ThrowFatalError: type 4 (Result failure) result 0xc8804464"));
+            CHECK(has(out, "hle: err:f message: boom"));
         } else if (name == "unimplemented_svc") {
             rc = run("--timeout 20", out);
             CHECK_EQ(rc, 70);

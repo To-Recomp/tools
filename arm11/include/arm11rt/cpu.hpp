@@ -73,6 +73,9 @@ public:
 
     // Maps zero-filled host memory. Fails (false) when a page of the range is already mapped.
     bool map(uint32_t addr, uint32_t size, uint8_t perm, uint32_t state);
+    // Maps host memory the caller owns (a shared memory block) at addr; unmapping leaves its content alone. `size` is rounded up to pages:
+    // the block must hold that many bytes.
+    bool map_external(uint32_t addr, uint8_t* host, uint32_t size, uint8_t perm, uint32_t state);
     bool unmap(uint32_t addr, uint32_t size);  // pages not mapped are ignored
     bool protect(uint32_t addr, uint32_t size, uint8_t perm);
     bool is_mapped(uint32_t addr) const;

@@ -1,0 +1,248 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// ctrhle: high-level emulation of the 3DS system services a title talks to over IPC (srv:, APT:U, err:f, fs:USER, hid:USER, gsp::Gpu, cfg:u,
+// ptm:u, ac:u, dsp::DSP, ...). Project-agnostic: command ids and parameters follow the public 3dbrew.org documentation of each service;
+// nothing here knows a game. The library never touches guest memory or kernel objects itself: it goes through `Env`, so the services are
+// driven in tests by synthetic IPC command buffers and in 3ds-run by the host kernel.
+#pragma once
+#include <atomic>
+#include <condition_variable>
+#include <cstdint>
+#include <functional>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <set>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "arm11/container.hpp"
+
+namespace ctrhle {
+
+// ---- results ------------------------------------------------------------------------------------------------------------------
+
+// 3dbrew "Error codes": description in bits 0-9, module 10-17, summary 21-26, level 27-31.
+constexpr uint32_t mk_result(uint32_t level, uint32_t summary, uint32_t module, uint32_t desc) { return level << 27 | summary << 21 | module << 10 | desc; }
+
+namespace res {
+constexpr uint32_t Success = 0;
+// srv (module 25): 3dbrew "Error codes", description 5, 6, 7
+constexpr uint32_t SrvInvalidNameLength = mk_result(27, 8, 25, 5);  // 0xD9006405
+constexpr uint32_t SrvAccessDenied = mk_result(27, 7, 25, 6);       // 0xD8E06406: also what a service the title may not use answers
+constexpr uint32_t SrvNameMismatch = mk_result(27, 8, 25, 7);       // 0xD9006407
+constexpr uint32_t SrvNotRegistered = mk_result(26, 2, 25, 1);      // 0xD0406401: nothing registered under that name (yet)
+constexpr uint32_t InvalidCommandHeader = mk_result(27, 8, 6, 47);  // 0xD900182F, description 47 "Invalid command header (OS)"
+constexpr uint32_t InvalidHandle = 0xD8E007F7;                      // kernel
+constexpr uint32_t BadAddress = 0xE0E01BF5;
+constexpr uint32_t OutOfRange = mk_result(28, 7, 1, 1021);          // Common 1021 "Out of range" (kernel module)
+// applet (module 51)
+constexpr uint32_t AptNoParameter = mk_result(25, 4, 51, 1018);     // 0xC880CFFA: no parameter pending
+constexpr uint32_t AptNotInitialized = mk_result(25, 5, 51, 1016);  // Common 1016 "Not initialized", summary "Invalid state"
+constexpr uint32_t AptAlreadyInitialized = mk_result(25, 5, 51, 1017);
+constexpr uint32_t AptNotSupported = mk_result(25, 6, 51, 1012);    // Common 1012 "Not implemented", summary "Not supported"
+// fs (module 17)
+constexpr uint32_t FsArchiveNotMounted = mk_result(25, 4, 17, 101);  // 0xC8804465, range 100-179 "Not found"
+constexpr uint32_t FsArchiveNotFound = mk_result(25, 4, 17, 100);    // 0xC8804464
+constexpr uint32_t FsMediaNotFound = mk_result(25, 4, 17, 130);      // range 130-179 "Media not found": no SD card
+constexpr uint32_t FsNotFound = mk_result(25, 4, 17, 120);           // 0xC8804478 "Title/object not found"
+constexpr uint32_t FsAlreadyExists = mk_result(25, 3, 17, 180);      // range 180-199 "Exists already"
+constexpr uint32_t FsInvalidPath = mk_result(25, 7, 17, 702);
+constexpr uint32_t FsInvalidOpenFlags = mk_result(25, 7, 17, 230);   // 230 "Invalid open-flags / permissions"
+constexpr uint32_t FsNotSupported = mk_result(25, 6, 17, 760);       // range 760-779 "Not supported"
+constexpr uint32_t FsAccessDenied = mk_result(25, 7, 17, 630);       // range 630-660 "Access denied"
+constexpr uint32_t FsNotInitialized = mk_result(25, 5, 17, 730);     // range 730-749 "Not initialized"
+}  // namespace res
+
+// ---- IPC ----------------------------------------------------------------------------------------------------------------------
+
+constexpr uint32_t kCmdBufferOffset = 0x80;     // from the thread local storage
+constexpr uint32_t kStaticBufferOffset = 0x180; // static buffer descriptors of the caller (receive side), from the TLS
+constexpr uint32_t kMsgWords = 64;
+
+constexpr uint32_t make_header(uint32_t id, uint32_t normal, uint32_t translate) { return id << 16 | (normal & 0x3F) << 6 | (translate & 0x3F); }
+// Translate descriptors (3dbrew "IPC")
+constexpr uint32_t desc_pid() { return 0x20; }                                      // "Current process ID" descriptor
+constexpr uint32_t desc_copy_handles(uint32_t n) { return (n - 1) << 26; }          // copy handle(s)
+constexpr uint32_t desc_move_handles(uint32_t n) { return (n - 1) << 26 | 0x10; }
+constexpr uint32_t desc_static_buffer(uint32_t size, uint32_t id) { return size << 14 | id << 10 | 2; }
+constexpr uint32_t desc_buffer_write(uint32_t size) { return size << 4 | 0xC; }     // mapped buffer the callee writes into
+constexpr uint32_t desc_buffer_read(uint32_t size) { return size << 4 | 0x8; }
+
+struct Msg {
+    uint32_t w[kMsgWords] = {};
+    uint32_t id() const { return w[0] >> 16; }
+    uint32_t normal() const { return w[0] >> 6 & 0x3F; }
+    uint32_t translate() const { return w[0] & 0x3F; }
+};
+
+class Service;
+class Hle;
+class Srv;
+class Gsp;
+class Hid;
+class Apt;
+class Dsp;
+
+// An open connection: what a session handle in the guest's table refers to.
+struct Session {
+    std::string name;  // port or service name, or a label for a file/directory object
+    std::shared_ptr<Service> service;
+};
+
+// What the HLE needs from the process it serves. Handles are values of the guest's handle table.
+class Env {
+public:
+    virtual ~Env() = default;
+    // guest memory, host side (permissions ignored); false when a page is not mapped
+    virtual bool read(uint32_t addr, void* dst, uint32_t n) = 0;
+    virtual bool write(uint32_t addr, const void* src, uint32_t n) = 0;
+    // kernel objects handed to the guest
+    virtual uint32_t create_event(bool sticky, const std::string& label) = 0;
+    virtual uint32_t create_mutex(const std::string& label) = 0;
+    virtual uint32_t create_semaphore(int32_t initial, int32_t max, const std::string& label) = 0;
+    virtual uint32_t create_shared_memory(uint32_t size, const std::string& label) = 0;  // the guest maps it with svcMapMemoryBlock
+    virtual uint32_t create_session(std::shared_ptr<Session> s) = 0;
+    virtual uint8_t* shared_memory(uint32_t handle, uint32_t* size) = 0;                 // host bytes of a block created above
+    // guest or HLE created objects
+    virtual void signal_event(uint32_t handle) = 0;
+    virtual void clear_event(uint32_t handle) = 0;
+    virtual void release_semaphore(uint32_t handle, int32_t count) = 0;
+    virtual uint32_t process_id() = 0;
+    virtual uint64_t ticks() = 0;  // ARM11 system ticks, 268 111 856 Hz
+    // the title is to stop (err:f): the host unwinds the calling thread once the reply is written
+    virtual void exit_process(int code) = 0;
+    virtual void log(const std::string& line) = 0;
+};
+
+struct Call {
+    Hle& hle;
+    Env& env;
+    uint32_t tls;
+    const Msg& in;
+    Msg& out;
+    uint32_t id() const { return in.id(); }
+    // Writes the reply header and the result word. `normal` counts the result word.
+    void reply(uint32_t normal, uint32_t translate, uint32_t result = res::Success) const {
+        out.w[0] = make_header(in.id(), normal, translate);
+        out.w[1] = result;
+    }
+    // Result-only reply
+    void done(uint32_t result = res::Success) const { reply(1, 0, result); }
+    uint64_t u64(uint32_t i) const { return uint64_t(in.w[i + 1]) << 32 | in.w[i]; }
+    // The static buffer descriptor pair of the caller (receive side) number `n`: {descriptor, address} at TLS+0x180
+    bool static_buffer(uint32_t n, uint32_t& addr, uint32_t& size) const;
+};
+
+class Service {
+public:
+    virtual ~Service() = default;
+    virtual const char* name() const = 0;
+    virtual void handle(Call& c) = 0;
+};
+
+// A service whose commands are registered by id.
+class TableService : public Service {
+public:
+    void handle(Call& c) override;
+
+protected:
+    struct Entry {
+        std::string name;
+        std::function<void(Call&)> fn;
+    };
+    void cmd(uint32_t id, const char* name, std::function<void(Call&)> fn) { table_[id] = Entry{name, std::move(fn)}; }
+    std::map<uint32_t, Entry> table_;
+    Hle* hle_ = nullptr;
+};
+
+// ---- the title ----------------------------------------------------------------------------------------------------------------
+
+struct Title {
+    uint64_t program_id = 0;
+    std::string product_code;                           // "CTR-P-AABE"
+    std::shared_ptr<const arm11::Source> source;        // the plain NCSD or NCCH
+    arm11::NcchInfo ncch;                               // of the executable NCCH inside `source`
+    std::vector<arm11::ExeFsFile> exefs;
+    std::string save_dir;                               // host directory of the save-data archive (created on demand); empty: no save data
+    std::vector<std::string> allowed_services;          // empty: all that exist; otherwise the ExHeader service access list
+};
+
+struct Config {
+    Title title;
+    bool trace = false;         // log every request and reply (words of the command buffer)
+    bool vblank_thread = true;  // a 60 Hz host thread raises the display interrupts (tests call Hle::vblank() themselves)
+};
+
+struct RequestRecord {
+    std::string service;
+    uint32_t id;
+    std::string name;  // empty when the command is not implemented
+    uint64_t count = 0;
+};
+
+class Hle {
+public:
+    Hle(Env& env, Config cfg);
+    ~Hle();
+    Hle(const Hle&) = delete;
+    Hle& operator=(const Hle&) = delete;
+
+    // The port a title connects to with svcConnectToPort ("srv:", "err:f"); null when there is none of that name.
+    std::shared_ptr<Session> connect_port(const std::string& name);
+    // Services the request in the command buffer at tls+0x80 of the calling thread and writes the reply there.
+    void handle_request(Session& s, uint32_t tls);
+    // Raises the display interrupts of one 60 Hz frame (PDC0, PDC1) and the HID update.
+    void vblank();
+
+    Env& env() { return env_; }
+    const Config& config() const { return cfg_; }
+    // The services and commands requested so far, in the order of their first request.
+    std::vector<RequestRecord> requests() const;
+    void note_request(const std::string& service, uint32_t id, const std::string& name);
+    void log(const std::string& s) { env_.log(s); }
+    void logf(const char* fmt, ...) __attribute__((format(printf, 2, 3)));
+
+    // the service registry (srv:GetServiceHandle)
+    std::shared_ptr<Service> find_service(const std::string& name);
+    bool service_known(const std::string& name) const;
+    // srv notifications
+    void publish_notification(uint32_t id);       // takes the service lock
+    void publish_notification_locked(uint32_t id);
+
+    // services that others reach into
+    Gsp& gsp() { return *gsp_; }
+    Hid& hid() { return *hid_; }
+    Apt& apt() { return *apt_; }
+    Dsp& dsp() { return *dsp_; }
+    void register_srv(const std::shared_ptr<Srv>& s);  // a srv: session that can be sent notifications
+    std::mutex& mutex() { return mu_; }
+
+private:
+    Env& env_;
+    Config cfg_;
+    std::mutex mu_;  // all service state: guest threads and the frame thread
+    std::map<std::string, std::shared_ptr<Service>> services_;
+    std::vector<RequestRecord> requests_;
+    std::map<std::pair<std::string, uint32_t>, size_t> request_index_;
+    std::vector<std::weak_ptr<Srv>> srv_sessions_;
+    std::shared_ptr<Gsp> gsp_;
+    std::shared_ptr<Hid> hid_;
+    std::shared_ptr<Apt> apt_;
+    std::shared_ptr<Dsp> dsp_;
+    std::thread frame_thread_;
+    std::mutex stop_mu_;
+    std::condition_variable stop_cv_;
+    bool stop_ = false;
+};
+
+// Service factories (one per file), used by Hle's constructor.
+std::shared_ptr<Service> make_errf(Hle&);
+std::shared_ptr<Service> make_cfg(Hle&);
+std::shared_ptr<Service> make_ptm(Hle&);
+std::shared_ptr<Service> make_ac(Hle&);
+std::shared_ptr<Service> make_ndm(Hle&);
+std::shared_ptr<Service> make_y2r(Hle&);
+std::shared_ptr<Service> make_fs(Hle&);
+
+}  // namespace ctrhle

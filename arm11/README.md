@@ -72,7 +72,8 @@ Recursive descent from the entry point, one *transaction* per speculative functi
 2. **Jump tables** (ARMv6 has no `TBB`): `ldrls pc,[pc,Rx,lsl #2]` (words, Thumb by the low bit), `addls pc,pc,Rx,lsl #2` (branch table), and a base register loaded from a literal or `adr` with `ldr Rt,[Rb,Rx,lsl #2]` before `bx/mov pc,Rt`. The count comes from the `cmp Rx,#N` and its HI/LS/CS/CC condition; unbounded tables are scanned while entries look like code pointers. Anything else is reported, never guessed.
 3. **Speculative functions** (strict walk, rolled back on failure): literal-pool words and words in ro/data that point into the executable segment; for ARM, literal-pool and data pointers need only a plausible boundary (the word before is data, unseen or ends a path; a literal-pool pointer must also point at an unconditional instruction, which keeps pool words that are addresses of other pool words out), Thumb pointers need a `push {..,lr}` prologue; then unreached `stmdb sp!,{..,lr}` / Thumb `push {r4-r7,lr}` / `mov ip,sp` starts. Jump-table words are case labels, not function pointers. A direct call followed by data is a call that does not return (or consumes inline data): it ends the path without failing the guess.
 4. **Static constructor lists** (`--no-data` switches them off): a loop that calls `[Rb] + Rb` for every word between two PC-relative bounds (`ldr Rt,[Rb]; add lr,pc,#4; add Rt,Rt,Rb; mov pc,Rt; add Rb,Rb,#4; cmp Rb,Rc; bne`, the bounds set up as `add Rb,pc,Rx` with `Rx` a literal) gives every word's target as a function (origin `init-table`) and marks the words as data. Without it the constructors are reachable only through the table, and the generated code stops at the first one.
-5. The passes repeat until nothing changes.
+5. **Leaf scan**: leaf functions that nothing references directly (methods called through relative-offset tables or constructor/destructor pointers built at run time) have no prologue. An unreached word-aligned address that follows data or an instruction ending a path, with an unconditional first instruction, is tried as a function with a strict walk that refuses any call (a call that does not return would glue the next function on). Origin `leaf-scan`.
+6. The passes repeat until nothing changes.
 
 Indirect branches whose target register comes from a load (`ldr Rx,[Rn,..]`, virtual calls, threaded dispatch) or follows a frame tear-down are counted apart from the unresolved ones.
 
@@ -141,7 +142,7 @@ That log is the to-do list for service HLE: run the title, read which services i
 - **Head / interior**: the first halfword of a decoded instruction (ARM or Thumb) versus a halfword inside it. A path that lands on an interior or on a head of the other instruction set is an *overlap*.
 - **Pool word**: data in the executable segment, found through `ldr Rd,[pc,#n]` or a table. A path that reaches one is *data reached*.
 - **Stop**: the end of a path that is not a return, unconditional branch or trap: undecodable word, data reached, overlap, or leaving the segment. `after_call` marks a stop reached by falling through a direct call.
-- **Origin**: why a function is known: entry, call, literal pool, data pointer, prologue scan, init table.
+- **Origin**: why a function is known: entry, call, literal pool, data pointer, prologue scan, init table, leaf scan.
 - **Speculative function**: a candidate from a pointer or a prologue; accepted only if its whole closure decodes without a stop (calls that do not return excepted).
 - **Rejected**: a refused candidate with its first problem.
 - **LR call idiom**: `mov lr,pc` or `add lr,pc,#n` right before a branch that sets LR to the next instruction. `Analysis::lr_calls` lists the branch sites.

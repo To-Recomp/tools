@@ -16,12 +16,13 @@ namespace {
 
 void usage() {
     std::fputs(
-        "usage: 3ds-run <image> [--partition N] [--trace] [--lenient] [--timeout SECONDS]\n"
+        "usage: 3ds-run <image> [--partition N] [--trace] [--lenient] [--timeout SECONDS] [--save-dir DIR]\n"
         "  <image>      decrypted NCSD (.3ds, .cci) or NCCH (.cxi): the executable the code was generated from\n"
         "  --trace      log every SVC and every function entered (stderr)\n"
         "  --lenient    log an unimplemented SVC and answer it with an error instead of stopping (discovery: see how far the title gets)\n"
         "  --timeout S  stop the process after S seconds (exit status 124)\n"
-        "exit status: svcExitProcess code; 124 timeout; 70 guest fault; 2 usage or load error\n",
+        "  --save-dir D host directory of the title's save-data archive (created on demand; without it the archive does not exist)\n"
+        "exit status: svcExitProcess code; 124 timeout; 70 guest fault; 71 err:f ThrowFatalError; 2 usage or load error\n",
         stderr);
 }
 
@@ -31,11 +32,13 @@ int run(int argc, char** argv, const arm11rt::Program& program) {
     std::string image;
     int partition = -1;
     bool trace = false, lenient = false;
+    std::string save_dir;
     double timeout = 0;
     for (int i = 1; i < argc; i++) {
         const std::string a = argv[i];
         if (a == "--trace") trace = true;
         else if (a == "--lenient") lenient = true;
+        else if (a == "--save-dir" && i + 1 < argc) save_dir = argv[++i];
         else if (a == "--partition" && i + 1 < argc) partition = std::atoi(argv[++i]);
         else if (a == "--timeout" && i + 1 < argc) timeout = std::atof(argv[++i]);
         else if (!a.empty() && a[0] != '-' && image.empty()) image = a;
@@ -50,9 +53,10 @@ int run(int argc, char** argv, const arm11rt::Program& program) {
     }
 
     arm11::Executable exe;
+    std::shared_ptr<const arm11::Source> source;
     try {
-        arm11::FileSource src(image);
-        exe = arm11::load_executable(src, partition);
+        source = std::make_shared<arm11::FileSource>(image);
+        exe = arm11::load_executable(*source, partition);
     } catch (const arm11::Error& e) {
         std::fprintf(stderr, "3ds-run: %s\n", e.what());
         return 2;
@@ -74,7 +78,10 @@ int run(int argc, char** argv, const arm11rt::Program& program) {
     static arm11rt::System sys;  // never destroyed: the process ends with _Exit
     sys.trace = trace;
     sys.load_program(program);
-    static Kernel kernel(sys, exe, program, lenient);
+    Options opt;
+    opt.lenient = lenient;
+    opt.save_dir = save_dir;
+    static Kernel kernel(sys, exe, program, source, opt);
     std::string err;
     if (!kernel.setup_process(err)) {
         std::fprintf(stderr, "3ds-run: %s\n", err.c_str());
@@ -82,6 +89,7 @@ int run(int argc, char** argv, const arm11rt::Program& program) {
     }
     kernel.start_main();
     const int code = kernel.wait(timeout);
+    kernel.log_service_summary();
     std::fflush(stdout);
     std::fflush(stderr);
     _exit(code);  // other guest threads may be blocked in host waits: do not join them

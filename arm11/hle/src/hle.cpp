@@ -1,0 +1,164 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#include <cstdarg>
+#include <cstdio>
+#include <cstring>
+
+#include "internal.hpp"
+
+namespace ctrhle {
+
+bool Call::static_buffer(uint32_t n, uint32_t& addr, uint32_t& size) const {
+    uint32_t d[2];
+    if (!env.read(tls + kStaticBufferOffset + 8 * n, d, 8)) return false;
+    if ((d[0] & 0xF) != 2) return false;  // not a static buffer descriptor
+    size = d[0] >> 14;
+    addr = d[1];
+    return true;
+}
+
+void TableService::handle(Call& c) {
+    auto it = table_.find(c.id());
+    if (it == table_.end()) {
+        hle_->note_request(name(), c.id(), "");
+        std::string words;
+        char b[16];
+        for (uint32_t i = 1; i <= c.in.normal() + c.in.translate() && i < 16; i++) {
+            std::snprintf(b, sizeof b, " %08x", c.in.w[i]);
+            words += b;
+        }
+        hle_->logf("hle: %s command 0x%04x not implemented (header %08x):%s", name(), c.id(), c.in.w[0], words.c_str());
+        c.out.w[0] = make_header(c.id(), 1, 0);
+        c.out.w[1] = res::InvalidCommandHeader;
+        return;
+    }
+    hle_->note_request(name(), c.id(), it->second.name);
+    it->second.fn(c);
+}
+
+void Hle::logf(const char* fmt, ...) {
+    char buf[1024];
+    va_list ap;
+    va_start(ap, fmt);
+    std::vsnprintf(buf, sizeof buf, fmt, ap);
+    va_end(ap);
+    env_.log(buf);
+}
+
+void Hle::note_request(const std::string& service, uint32_t id, const std::string& name) {
+    auto key = std::make_pair(service, id);
+    auto it = request_index_.find(key);
+    if (it == request_index_.end()) {
+        request_index_[key] = requests_.size();
+        requests_.push_back(RequestRecord{service, id, name, 1});
+        logf("hle: first request %s 0x%04x %s", service.c_str(), id, name.empty() ? "(not implemented)" : name.c_str());
+    } else {
+        requests_[it->second].count++;
+    }
+}
+
+std::vector<RequestRecord> Hle::requests() const { return requests_; }
+
+void Hle::register_srv(const std::shared_ptr<Srv>& s) { srv_sessions_.push_back(s); }
+
+void Hle::publish_notification_locked(uint32_t id) {
+    for (auto& w : srv_sessions_)
+        if (auto s = w.lock()) s->notify(id);
+}
+
+void Hle::publish_notification(uint32_t id) {
+    std::lock_guard<std::mutex> g(mu_);
+    publish_notification_locked(id);
+}
+
+bool Hle::service_known(const std::string& name) const { return services_.count(name) != 0; }
+
+std::shared_ptr<Service> Hle::find_service(const std::string& name) {
+    auto it = services_.find(name);
+    return it == services_.end() ? nullptr : it->second;
+}
+
+Hle::Hle(Env& env, Config cfg) : env_(env), cfg_(std::move(cfg)) {
+    auto apt = std::make_shared<Apt>(*this);
+    apt_ = apt;
+    gsp_ = std::make_shared<Gsp>(*this);
+    hid_ = std::make_shared<Hid>(*this);
+    services_["APT:U"] = services_["APT:S"] = services_["APT:A"] = apt;
+    services_["gsp::Gpu"] = gsp_;
+    services_["hid:USER"] = hid_;
+    services_["fs:USER"] = make_fs(*this);
+    services_["err:f"] = make_errf(*this);
+    services_["cfg:u"] = make_cfg(*this);
+    services_["ptm:u"] = make_ptm(*this);
+    services_["ac:u"] = make_ac(*this);
+    dsp_ = std::make_shared<Dsp>(*this);
+    services_["dsp::DSP"] = dsp_;
+    services_["ndm:u"] = make_ndm(*this);
+    services_["y2r:u"] = make_y2r(*this);
+    if (cfg_.vblank_thread) {
+        frame_thread_ = std::thread([this] {
+            std::unique_lock<std::mutex> lk(stop_mu_);
+            auto next = std::chrono::steady_clock::now();
+            while (!stop_) {
+                next += std::chrono::nanoseconds(16666667);
+                if (stop_cv_.wait_until(lk, next, [this] { return stop_; })) break;
+                lk.unlock();
+                vblank();
+                lk.lock();
+            }
+        });
+    }
+}
+
+Hle::~Hle() {
+    {
+        std::lock_guard<std::mutex> g(stop_mu_);
+        stop_ = true;
+    }
+    stop_cv_.notify_all();
+    if (frame_thread_.joinable()) frame_thread_.join();
+}
+
+void Hle::vblank() {
+    std::lock_guard<std::mutex> g(mu_);
+    gsp_->vblank();
+    hid_->update();
+    dsp_->audio_frame();
+}
+
+std::shared_ptr<Session> Hle::connect_port(const std::string& name) {
+    if (name == "srv:") {
+        auto srv = std::make_shared<Srv>(*this);
+        {
+            std::lock_guard<std::mutex> g(mu_);
+            register_srv(srv);
+        }
+        return std::make_shared<Session>(Session{name, srv});
+    }
+    if (name == "err:f") return std::make_shared<Session>(Session{name, find_service("err:f")});
+    return nullptr;
+}
+
+void Hle::handle_request(Session& s, uint32_t tls) {
+    Msg in, out;
+    if (!env_.read(tls + kCmdBufferOffset, in.w, sizeof in.w)) {
+        // the thread's command buffer is not mapped: nothing can be answered
+        logf("hle: command buffer of the calling thread is not readable (tls 0x%08x)", tls);
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> g(mu_);
+        Call c{*this, env_, tls, in, out};
+        s.service->handle(c);
+    }
+    const uint32_t words = 1 + out.normal() + out.translate();
+    if (cfg_.trace) {
+        std::string rq, rp;
+        char b[16];
+        for (uint32_t i = 0; i < 1 + in.normal() + in.translate() && i < kMsgWords; i++) std::snprintf(b, sizeof b, " %08x", in.w[i]), rq += b;
+        for (uint32_t i = 0; i < words && i < kMsgWords; i++) std::snprintf(b, sizeof b, " %08x", out.w[i]), rp += b;
+        logf("ipc %s request%s -> reply%s", s.name.c_str(), rq.c_str(), rp.c_str());
+    }
+    env_.write(tls + kCmdBufferOffset, out.w, 4 * std::min<uint32_t>(words, kMsgWords));
+}
+
+}  // namespace ctrhle
