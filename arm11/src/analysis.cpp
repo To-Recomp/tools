@@ -8,7 +8,7 @@
 namespace arm11 {
 
 const char* origin_name(Origin o) {
-    static const char* n[] = {"entry", "call", "literal-pool", "data-pointer", "prologue-scan", "init-table", "leaf-scan"};
+    static const char* n[] = {"entry", "call", "literal-pool", "data-pointer", "prologue-scan", "init-table", "leaf-scan", "gap-pointer"};
     return n[unsigned(o)];
 }
 
@@ -154,6 +154,7 @@ public:
             if (opt_.data_pointers) changed |= init_tables();
             if (opt_.prologue_scan) changed |= prologue_scan();
             if (opt_.prologue_scan) changed |= leaf_scan();
+            if (opt_.data_pointers) changed |= gap_pointer_scan();
         }
     }
 
@@ -530,7 +531,7 @@ private:
         if (!fetch(a, thumb, first) || !first.valid() || ((need_prologue || thumb) ? !looks_like_prologue(first) : !boundary_ok(a, thumb))) return false;
         // A pointer into the literal pool of another function would decode as code: those words are addresses or small constants (top
         // nibble 0, condition EQ), so a function reached from a literal pool or a data pointer must start with an unconditional instruction.
-        if ((origin == Origin::LiteralPool || origin == Origin::DataPointer || origin == Origin::LeafScan) && first.cond != kCondAl) return false;
+        if ((origin == Origin::LiteralPool || origin == Origin::DataPointer || origin == Origin::LeafScan || origin == Origin::GapPointer) && first.cond != kCondAl) return false;
         const uint8_t s = st(a);
         if (s == (thumb ? State::ThumbHead : State::ArmHead)) {
             Txn t;
@@ -656,6 +657,21 @@ private:
             const uint8_t prev = A_.state[h - 2];
             if (prev != State::Data && prev != State::ArmHead) continue;  // (ArmHead: boundary_ok checks that it ends a path)
             changed |= try_function(a, Origin::LeafScan, false);
+        }
+        return changed;
+    }
+
+    // Cells in the executable segment that no instruction reached and that hold the address of a function: global function pointers kept in
+    // the middle of code (a vtable-less callback slot read as `ldr Rt,[Rt]` after `ldr Rt,[pc,#n]`, the pointer to the cell being the pool word).
+    // The target must still start with an unconditional instruction and decode cleanly (strict walk, rolled back otherwise).
+    bool gap_pointer_scan() {
+        bool changed = false;
+        const std::vector<uint8_t>& b = text_->bytes;
+        for (uint32_t o = 0; o + 4 <= size_; o += 4) {
+            if (A_.state[o / 2] != State::Unseen || A_.state[o / 2 + 1] != State::Unseen) continue;
+            const uint32_t v = b[o] | b[o + 1] << 8 | b[o + 2] << 16 | uint32_t(b[o + 3]) << 24;
+            if (v < base_ || v >= base_ + size_ || (v & 3)) continue;
+            changed |= try_function(v, Origin::GapPointer, false);
         }
         return changed;
     }

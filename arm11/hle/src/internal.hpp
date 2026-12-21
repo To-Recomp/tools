@@ -6,6 +6,7 @@
 #include <cstring>
 #include <deque>
 
+#include "ctrhle/dsp_model.hpp"
 #include "ctrhle/hle.hpp"
 
 namespace ctrhle {
@@ -101,17 +102,20 @@ private:
 class Dsp : public TableService {
 public:
     // DSP memory as the process sees it (3dbrew "DSP Services"): 0x1FF00000, data memory from +0x40000, two bytes per DSP word.
-    static constexpr uint32_t kDspVaddr = 0x1FF40000, kStructCount = 15, kStructBase = 0x8000, kStructStride = 0x400;  // in DSP words
+    static constexpr uint32_t kDspVaddr = 0x1FF40000;
     explicit Dsp(Hle& h);
+    ~Dsp() override;
     const char* name() const override { return "dsp::DSP"; }
-    void audio_frame();  // one DSP audio frame elapsed
+    void audio_frame();  // one DSP audio frame elapsed (the service lock is held by the caller)
+    const DspModel& model() const;
 
 private:
+    struct Mem;
+    std::unique_ptr<Mem> mem_;
+    std::unique_ptr<DspModel> model_;
+    uint32_t events_[3][4] = {};  // interrupt type, pipe
     uint32_t sem_event_ = 0;
-    uint32_t pipe_event_[4] = {};
-    std::vector<uint8_t> pipe_data_[4];
-    bool audio_on_ = false;
-    uint16_t frame_counter_ = 0;
+    uint16_t sem_ = 0, sem_mask_ = 0;
 };
 
 // hid:USER -------------------------------------------------------------------------------------------------------------------

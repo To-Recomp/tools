@@ -21,6 +21,7 @@ enum class Origin : uint8_t {
     PrologueScan, // unreached code starting with a push of LR
     InitTable,    // entry of a table of position-relative code offsets called in a loop (static constructors)
     LeafScan,     // unreached code right after the end of a function or a pool, unconditional first instruction, decodes cleanly (leaf functions called through pointers)
+    GapPointer,   // unreached word inside the executable segment (a cell read through a pointer to it) holding the address of unreached code
     Count
 };
 const char* origin_name(Origin o);

@@ -27,7 +27,7 @@ constexpr uint32_t kResultBadAddress = 0xE0E01BF5;
 constexpr uint32_t kHandleCurrentThread = 0xFFFF8000, kHandleCurrentProcess = 0xFFFF8001;
 
 struct KObject {
-    enum Type { Mutex, Semaphore, Event, Thread, Session, Arbiter, ResourceLimit, SharedMemory } type;
+    enum Type { Mutex, Semaphore, Event, Thread, Session, Arbiter, ResourceLimit, SharedMemory, Timer } type;
     std::string name;
     // mutex
     uint32_t owner = 0, lock_count = 0;
@@ -37,6 +37,10 @@ struct KObject {
     int reset = 0;
     bool signaled = false;
     uint64_t pulse_gen = 0;
+    // timer (reset type in `reset`, signal in `signaled`): armed by SetTimer, evaluated when somebody looks (waits poll every millisecond)
+    bool timer_active = false;
+    std::chrono::steady_clock::time_point timer_next;
+    int64_t timer_interval_ns = 0;
     // address arbiter: threads waiting, in arrival order
     struct Waiter {
         uint32_t addr;
@@ -107,6 +111,7 @@ private:
     // waiting
     uint32_t wait_objects(arm11rt::Cpu& c, const std::vector<std::shared_ptr<KObject>>& objs, bool all, int64_t timeout_ns, int32_t& index);
     bool signaled(const KObject& o, uint32_t tid, uint64_t snapshot) const;
+    static void update_timer(KObject& o);
     void acquire(KObject& o, uint32_t tid);
 
     // svcs

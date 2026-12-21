@@ -146,7 +146,7 @@ void test_results() {
     CHECK_EQ(res::SrvNotRegistered, 0xD0406401u);
     CHECK_EQ(res::InvalidCommandHeader, 0xD900182Fu);
     CHECK_EQ(res::AptNoParameter, 0xC880CFFAu);
-    CHECK_EQ(res::FsArchiveNotFound, 0xC8804464u);
+    CHECK_EQ(res::FsNotFormatted, 0xC8A04554u);
     CHECK_EQ(res::FsArchiveNotMounted, 0xC8804465u);
     CHECK_EQ(res::FsNotFound, 0xC8804478u);
     CHECK_EQ(make_header(0x0005, 1, 2), 0x00050042u);
@@ -643,7 +643,7 @@ void test_fs_save() {
     FsRig f;
     f.call(*f.fs, {0x08610042, 0x0B, 0x20, 0});  // InitializeWithSdkVersion
     // the archive is not there before FormatSaveData: "not found", not a made-up success
-    CHECK_EQ(f.call(*f.fs, {0x080C00C2, 4, 1, 0, desc_static_buffer(0, 0), 0})[1], res::FsArchiveNotFound);
+    CHECK_EQ(f.call(*f.fs, {0x080C00C2, 4, 1, 0, desc_static_buffer(0, 0), 0})[1], res::FsNotFormatted);
     CHECK_EQ(f.call(*f.fs, {0x084C0242, 4, 1, 0, 0x200, 10, 10, 11, 11, 1, desc_static_buffer(0, 0), 0})[1], 0u);
     auto oa = f.call(*f.fs, {0x080C00C2, 4, 1, 0, desc_static_buffer(0, 0), 0});
     CHECK_EQ(oa[1], 0u);
@@ -784,9 +784,46 @@ void test_ptm_ac_ndm() {
     auto ndm = r.service(*s, "ndm:u");
     CHECK_EQ(r.call(*ndm, {0x00060040, 0})[1], 0u);
     CHECK_EQ(r.call(*ndm, {0x00070040, 0})[1], 0u);
-    // y2r:u exists, but implements nothing yet: a command is reported, not faked
+}
+
+void test_y2r() {
+    Rig r;
+    auto s = r.srv();
     auto y2r = r.service(*s, "y2r:u");
-    CHECK_EQ(r.call(*y2r, {0x00010040, 0})[1], res::InvalidCommandHeader);
+    CHECK_EQ(r.call(*y2r, {0x002B0000})[1], 0u);            // DriverInitialize
+    CHECK_EQ(r.call(*y2r, {0x002A0000})[0], 0x002A0080u);   // PingProcess
+    CHECK_EQ(r.call(*y2r, {0x00010040, 9})[1], 0xE0E053EDu);   // input format out of range
+    CHECK_EQ(r.call(*y2r, {0x001A0040, 12})[1], 0xE0E053FDu);  // line width not a multiple of 8
+    CHECK_EQ(r.call(*y2r, {0x001A0040, 0})[1], 0xE0E053FDu);
+    CHECK_EQ(r.call(*y2r, {0x00010040, 0})[1], 0u);
+    CHECK_EQ(r.call(*y2r, {0x00020000})[2], 0u);
+    CHECK_EQ(r.call(*y2r, {0x00030040, 1})[1], 0u);         // output RGB24
+    CHECK_EQ(r.call(*y2r, {0x001A0040, 8})[1], 0u);
+    CHECK_EQ(r.call(*y2r, {0x001C0040, 8})[1], 0u);
+    CHECK_EQ(r.call(*y2r, {0x001B0000})[2], 8u);
+    CHECK_EQ(r.call(*y2r, {0x00200040, 0})[1], 0u);         // Rec 601
+    auto co = r.call(*y2r, {0x001F0000});
+    CHECK_EQ(co[2], 0x01660100u);                           // coefficient 0 = 0x100 in the low half, 1 = 0x166 in the high half
+    auto ev = r.call(*y2r, {0x000F0000});
+    CHECK(r.env.objs[ev[3]].kind == FakeEnv::Obj::Event);
+    // Y = 0..63 ramp, U = V = 128 (R = Y exactly), received as 8-byte units
+    for (uint32_t i = 0; i < 64; i++) r.env.mem[kScratch + i] = uint8_t(i);
+    for (uint32_t i = 0; i < 32; i++) r.env.mem[kScratch + 0x100 + i] = 128, r.env.mem[kScratch + 0x200 + i] = 128;
+    CHECK_EQ(r.call(*y2r, {0x00100102, kScratch, 64, 64, 0, desc_copy_handles(1), 0xFFFF8001})[1], 0u);
+    CHECK_EQ(r.call(*y2r, {0x00110102, kScratch + 0x100, 32, 32, 0, desc_copy_handles(1), 0xFFFF8001})[1], 0u);
+    CHECK_EQ(r.call(*y2r, {0x00120102, kScratch + 0x200, 32, 32, 0, desc_copy_handles(1), 0xFFFF8001})[1], 0u);
+    CHECK_EQ(r.call(*y2r, {0x00180102, kScratch + 0x1000, 192, 24, 8, desc_copy_handles(1), 0xFFFF8001})[1], 0u);  // 24-byte units, 8-byte gaps
+    CHECK_EQ(r.call(*y2r, {0x00260000})[1], 0u);            // StartConversion
+    CHECK(r.env.signaled(ev[3]));
+    CHECK_EQ(r.call(*y2r, {0x00280000})[2], 0u);            // not busy
+    CHECK_EQ(r.env.mem[kScratch + 0x1000 + 2], 0);          // pixel 0 R
+    CHECK_EQ(r.env.mem[kScratch + 0x1000 + 3 * 7 + 2], 7);  // pixel 7: the first unit holds 8 pixels
+    CHECK_EQ(r.env.mem[kScratch + 0x1000 + 32 + 2], 8);     // pixel 8 starts after the gap
+    // SetConversionParams in one command: formats, 16x8, Rec 709
+    CHECK_EQ(r.call(*y2r, {0x002901C0, 0x00000100, 8u | 8u << 16, 1u | 0x10u << 16, 0, 0, 0, 0})[1], 0u);
+    CHECK_EQ(r.call(*y2r, {0x00040000})[2], 1u);            // output format RGB24 from the parameter block
+    CHECK_EQ(r.call(*y2r, {0x00230000})[2], 0x10u);         // alpha
+    CHECK_EQ(r.call(*y2r, {0x002901C0, 0x00000100, 12u | 8u << 16, 0, 0, 0, 0, 0})[1], 0xE0E053FDu);
 }
 
 void test_dsp() {
@@ -799,7 +836,7 @@ void test_dsp() {
     CHECK_EQ(sem[0], 0x00160042u);
     CHECK(r.env.objs[sem[3]].kind == FakeEnv::Obj::Event);
     CHECK_EQ(r.call(*dsp, {0x001100C2, 0x1000, 0xFF, 0xFF, desc_buffer_read(0x1000), kScratch})[2], 1u);  // reported as loaded (stub)
-    CHECK(r.env.logged("no DSP code is run"));
+    CHECK(r.env.logged("the DSP program is not run"));
     CHECK_EQ(r.call(*dsp, {0x000F0080, 2, 0})[2], 0u);  // pipe readable size: nothing yet
     // the audio pipe: Initialize is answered with 15 structure addresses and the registered pipe event is signalled
     CHECK_EQ(r.call(*dsp, {0x00150082, 2, 2, 0, ev})[1], 0u);
@@ -820,8 +857,8 @@ void test_dsp() {
     CHECK_EQ(rp[2], 30u);
     uint16_t resp[16];
     r.env.read(kScratch + 0x200, resp, 32);
-    CHECK_EQ(resp[0], 0x8000);  // the second read overwrote the buffer: the addresses
-    CHECK_EQ(resp[14], 0x8000 + 14 * 0x400);
+    CHECK_EQ(resp[0], 0xBFFF);  // the second read overwrote the buffer: the addresses, the frame counter first
+    CHECK_EQ(resp[14], 0xAC5C);
     CHECK_EQ(r.call(*dsp, {0x000F0080, 2, 0})[2], 0u);  // consumed
     CHECK_EQ(r.call(*dsp, {0x000C0040, 0x8000})[2], 0x1FF40000u + 0x10000u);  // DSP word address to process address
     CHECK_EQ(r.call(*dsp, {0x000F0080, 9, 0})[1], res::OutOfRange);
@@ -856,6 +893,7 @@ int main() {
     test_cfg();
     test_ptm_ac_ndm();
     test_dsp();
+    test_y2r();
     test_unknown_service_command();
     return check_result();
 }

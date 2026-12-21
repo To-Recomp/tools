@@ -192,6 +192,7 @@ bool Kernel::signaled(const KObject& o, uint32_t tid, uint64_t snapshot) const {
         case KObject::Semaphore: return o.count > 0;
         case KObject::Event: return o.reset == 2 ? o.pulse_gen != snapshot : o.signaled;
         case KObject::Thread: return o.finished;
+        case KObject::Timer: return o.signaled;
         case KObject::Session:
         case KObject::Arbiter:
         case KObject::ResourceLimit:
@@ -200,11 +201,25 @@ bool Kernel::signaled(const KObject& o, uint32_t tid, uint64_t snapshot) const {
     return false;
 }
 
+void Kernel::update_timer(KObject& o) {
+    if (o.type != KObject::Timer || !o.timer_active) return;
+    const auto now = std::chrono::steady_clock::now();
+    if (now < o.timer_next) return;
+    o.signaled = true;
+    if (o.timer_interval_ns > 0) {
+        const int64_t late = std::chrono::duration_cast<std::chrono::nanoseconds>(now - o.timer_next).count();
+        o.timer_next += std::chrono::nanoseconds((late / o.timer_interval_ns + 1) * o.timer_interval_ns);
+    } else {
+        o.timer_active = false;
+    }
+}
+
 void Kernel::acquire(KObject& o, uint32_t tid) {
     switch (o.type) {
         case KObject::Mutex: o.owner = tid, o.lock_count++; break;
         case KObject::Semaphore: o.count--; break;
-        case KObject::Event: if (o.reset == 0) o.signaled = false; break;
+        case KObject::Event:
+        case KObject::Timer: if (o.reset == 0) o.signaled = false; break;
         default: break;
     }
 }
@@ -215,8 +230,11 @@ uint32_t Kernel::wait_objects(Cpu& c, const std::vector<std::shared_ptr<KObject>
     for (auto& o : objs) snap.push_back(o->pulse_gen);
     const bool forever = timeout_ns < 0;
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::nanoseconds(forever ? 0 : timeout_ns);
+    bool has_timer = false;
+    for (auto& o : objs) has_timer = has_timer || o->type == KObject::Timer;
     for (;;) {
         if (sys_.stop) throw rt::ProcessExit{124};
+        for (auto& o : objs) update_timer(*o);
         if (all) {
             bool ok = true;
             for (size_t i = 0; i < objs.size(); i++) ok = ok && signaled(*objs[i], c.thread_id, snap[i]);
@@ -235,7 +253,7 @@ uint32_t Kernel::wait_objects(Cpu& c, const std::vector<std::shared_ptr<KObject>
         }
         const auto now = std::chrono::steady_clock::now();
         if (!forever && now >= deadline) return kResultTimeout;
-        auto until = now + std::chrono::milliseconds(20);  // wake regularly to notice a stop request
+        auto until = now + std::chrono::milliseconds(has_timer ? 1 : 20);  // wake regularly to notice a stop request (and an expired timer)
         if (!forever && deadline < until) until = deadline;
         cv_.wait_until(lk, until);
     }
@@ -654,6 +672,43 @@ void Kernel::install() {
     };
     h[0x2D] = [this](Cpu& c, uint32_t) { svc_connect_to_port(c); };
     h[0x32] = [this](Cpu& c, uint32_t) { svc_send_sync_request(c); };
+    h[0x1A] = [this](Cpu& c, uint32_t) {  // CreateTimer(reset type in r1) -> r1
+        if (c.r[1] > 2) { c.r[0] = kResultBadEnum; return; }
+        auto o = std::make_shared<KObject>(KObject::Timer);
+        o->reset = int(c.r[1]);
+        c.r[1] = add(o);
+        c.r[0] = kResultSuccess;
+    };
+    h[0x1B] = [this](Cpu& c, uint32_t) {  // SetTimer(handle r0, initial r3:r2 ns, interval r4:r1 ns)
+        auto o = get(c.r[0]);
+        if (!o || o->type != KObject::Timer) { c.r[0] = kResultBadHandle; return; }
+        const int64_t initial = int64_t(pair64(c.r[2], c.r[3])), interval = int64_t(pair64(c.r[1], c.r[4]));
+        if (initial < 0 || interval < 0) { c.r[0] = kResultBadEnum; return; }
+        std::lock_guard<std::mutex> g(mu_);
+        o->timer_active = true;
+        o->timer_next = std::chrono::steady_clock::now() + std::chrono::nanoseconds(initial);
+        o->timer_interval_ns = interval;
+        c.r[0] = kResultSuccess;
+    };
+    h[0x1C] = [this](Cpu& c, uint32_t) {  // CancelTimer
+        auto o = get(c.r[0]);
+        if (!o || o->type != KObject::Timer) { c.r[0] = kResultBadHandle; return; }
+        std::lock_guard<std::mutex> g(mu_);
+        o->timer_active = false;
+        c.r[0] = kResultSuccess;
+    };
+    h[0x1D] = [this](Cpu& c, uint32_t) {  // ClearTimer
+        auto o = get(c.r[0]);
+        if (!o || o->type != KObject::Timer) { c.r[0] = kResultBadHandle; return; }
+        std::lock_guard<std::mutex> g(mu_);
+        o->signaled = false;
+        c.r[0] = kResultSuccess;
+    };
+    h[0x35] = [this](Cpu& c, uint32_t) {  // GetProcessId(handle in r1) -> r1: the one process of this host
+        if (c.r[1] != kHandleCurrentProcess) { c.r[0] = kResultBadHandle; return; }
+        c.r[1] = process_id();
+        c.r[0] = kResultSuccess;
+    };
     h[0x37] = [this](Cpu& c, uint32_t) {  // GetThreadId(handle in r1) -> r1
         std::shared_ptr<KObject> o;
         if (c.r[1] == kHandleCurrentThread) {

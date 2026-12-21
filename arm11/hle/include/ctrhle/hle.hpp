@@ -43,7 +43,7 @@ constexpr uint32_t AptAlreadyInitialized = mk_result(25, 5, 51, 1017);
 constexpr uint32_t AptNotSupported = mk_result(25, 6, 51, 1012);    // Common 1012 "Not implemented", summary "Not supported"
 // fs (module 17)
 constexpr uint32_t FsArchiveNotMounted = mk_result(25, 4, 17, 101);  // 0xC8804465, range 100-179 "Not found"
-constexpr uint32_t FsArchiveNotFound = mk_result(25, 4, 17, 100);    // 0xC8804464
+constexpr uint32_t FsNotFormatted = mk_result(25, 5, 17, 340);       // 0xC8A04554 "not formatted": the title formats the archive and opens it again
 constexpr uint32_t FsMediaNotFound = mk_result(25, 4, 17, 130);      // range 130-179 "Media not found": no SD card
 constexpr uint32_t FsNotFound = mk_result(25, 4, 17, 120);           // 0xC8804478 "Title/object not found"
 constexpr uint32_t FsAlreadyExists = mk_result(25, 3, 17, 180);      // range 180-199 "Exists already"
@@ -194,6 +194,8 @@ public:
     void handle_request(Session& s, uint32_t tls);
     // Raises the display interrupts of one 60 Hz frame (PDC0, PDC1) and the HID update.
     void vblank();
+    // One DSP audio frame (4.889 ms): the sources advance, the audio pipe interrupt is raised. Driven by the same thread (tests call it themselves).
+    void audio_frame();
 
     Env& env() { return env_; }
     const Config& config() const { return cfg_; }
