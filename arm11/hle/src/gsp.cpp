@@ -66,13 +66,14 @@ bool Gsp::read_screen(uint32_t screen, pica::Image& img) {
 
 std::string Gsp::gpu_summary() const {
     const pica::Stats& s = gpu_->stats();
-    char b[700];
+    char b[800];
     std::snprintf(b, sizeof b,
                   "gpu: %llu command lists, %llu register writes, %llu draws (%llu indexed), %llu vertices, %llu triangles (%llu clipped), %llu fragments, %llu shader runs "
-                  "(%llu steps, %llu faults), %llu fills, %llu display transfers, %llu texture copies",
+                  "(%llu steps, %llu faults), %llu geometry draws, %llu geometry shader runs, %llu fills, %llu display transfers, %llu texture copies",
                   (unsigned long long)s.lists, (unsigned long long)s.register_writes, (unsigned long long)s.draws, (unsigned long long)s.indexed_draws,
                   (unsigned long long)s.vertices, (unsigned long long)s.triangles, (unsigned long long)s.triangles_clipped, (unsigned long long)s.fragments,
-                  (unsigned long long)s.shader_invocations, (unsigned long long)s.shader_steps, (unsigned long long)s.shader_faults, (unsigned long long)s.fills,
+                  (unsigned long long)s.shader_invocations, (unsigned long long)s.shader_steps, (unsigned long long)s.shader_faults,
+                  (unsigned long long)s.geometry_draws, (unsigned long long)s.geometry_runs, (unsigned long long)s.fills,
                   (unsigned long long)s.display_transfers, (unsigned long long)s.texture_copies);
     std::string r = b;
     for (const auto& u : s.unsupported) r += "; not implemented: " + u.first + " x" + std::to_string(u.second);

@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstring>
 #include <limits>
+#include <utility>
 
 namespace ctrhle::pica {
 
@@ -19,6 +20,24 @@ float f24_to_f32(uint32_t raw) {
     float f;
     std::memcpy(&f, &bits, 4);
     return f;
+}
+
+float round_f24(float x) {
+    uint32_t b;
+    std::memcpy(&b, &x, 4);
+    const uint32_t exp = b >> 23 & 0xFF;
+    if (exp == 0xFF) return x;
+    if (exp < 127 - 62) {  // below the smallest normal 24-bit float
+        b = 0;  // there is no negative zero
+    } else {
+        const uint32_t sign = b & 0x80000000u;
+        uint32_t mag = (b & 0x7FFFFFFFu);
+        mag += 0x3F + (mag >> 7 & 1);  // 7 low mantissa bits go; the carry may bump the exponent
+        mag &= ~0x7Fu;
+        b = mag >= (127u + 64) << 23 ? sign | 0x7F800000u : sign | mag;
+    }
+    std::memcpy(&x, &b, 4);
+    return x;
 }
 
 float f16_to_f32(uint32_t raw) {
@@ -77,7 +96,7 @@ struct Interp {
     void write(uint32_t dst, uint32_t mask, const Vec4& v) {
         Vec4& d = dst < 0x10 ? u.o[dst] : u.r[dst & 0xF];
         for (int i = 0; i < 4; i++)
-            if (mask & (8 >> i)) d[i] = v[i];
+            if (mask & (8 >> i)) d[i] = round_f24(v[i]);
     }
     bool cond(uint32_t op, bool refx, bool refy) const {
         const bool x = u.cmp[0] == refx, y = u.cmp[1] == refy;
@@ -201,6 +220,20 @@ struct Interp {
         u.cmp[1] = compare(w >> 21 & 7, a[1], b[1]);
     }
 
+    // geometry shader output ---------------------------------------------------------------------------------------------------
+    void emit() {
+        GeometryEmitter& e = *u.emitter;
+        if (e.vertex_id >= 3) return;  // the three-vertex buffer has no fourth slot
+        uint32_t n = 0;
+        for (uint32_t r = 0; r < 16; r++)
+            if (e.output_mask >> r & 1) e.buffer[e.vertex_id][n++] = u.o[r];
+        if (e.prim_emit && e.sink) {
+            if (e.winding) e.sink->flip_winding();
+            for (int i = 0; i < 3; i++) e.sink->emit_vertex(e.buffer[i], n);
+        }
+        for (int i = 0; i < 16; i++) std::swap(u.o[i], u.o_other[i]);
+    }
+
     // control flow: structured recursion over [pc, end) -------------------------------------------------------------------------
     Flow block(uint32_t pc, uint32_t end) {
         while (pc < end && pc < kMaxProgram) {
@@ -214,7 +247,19 @@ struct Interp {
             const bool refx = w >> 25 & 1, refy = w >> 24 & 1;
             const uint32_t condop = w >> 22 & 3;
             switch (op) {
-                case OP_NOP: case OP_EMIT: case OP_SETEMIT: pc++; continue;
+                case OP_NOP: pc++; continue;
+                case OP_SETEMIT:
+                    if (GeometryEmitter* e = u.emitter) {
+                        e->winding = w >> 22 & 1;
+                        e->prim_emit = w >> 23 & 1;
+                        e->vertex_id = w >> 24 & 3;
+                    }
+                    pc++;
+                    continue;
+                case OP_EMIT:
+                    if (u.emitter) emit();
+                    pc++;
+                    continue;
                 case OP_END: return Flow::End;
                 case OP_BREAK: return Flow::Break;
                 case OP_BREAKC:

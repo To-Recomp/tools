@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // PICA200 GPU model: pixel codecs, GX fill/transfer/copy, ETC1, a triangle through the whole command-list path, PNG output.
+#include <algorithm>
+#include <array>
 #include <cstring>
+#include <memory>
+#include <vector>
 
 #include "check.hpp"
 #include "ctrhle/pica.hpp"
@@ -8,6 +12,7 @@
 #include "pica_texture.hpp"
 
 using namespace ctrhle::pica;
+using namespace ctrhle::pica::enc;
 
 namespace {
 struct Mem : PhysicalMemory {
@@ -94,6 +99,7 @@ void test_triangle() {
     cl(w, 0x2D6, {0xF | 0x1B << 5 | 0x1B << 14});
     cl(w, 0x2BA, {0});
     cl(w, 0x2BB, {0x10});
+    cl(w, 0x2BD, {3});  // outputs o0 and o1
     cl(w, 0x4F, {2});
     cl(w, 0x50, {0 | 1 << 8 | 2 << 16 | 3 << 24, 8 | 9 << 8 | 10 << 16 | 11 << 24});
     cl(w, 0x41, {f24(8.0f)});
@@ -128,6 +134,352 @@ void test_triangle() {
     CHECK(out.r == 0 && out.a == 0);
 }
 
+// ---- geometry shader ------------------------------------------------------------------------------------------------------------------
+
+uint32_t fbits(float f) {
+    uint32_t b;
+    std::memcpy(&b, &f, 4);
+    return b;
+}
+void clv(std::vector<uint32_t>& w, uint32_t id, const std::vector<uint32_t>& v) {
+    w.push_back(v[0]);
+    w.push_back(id | 0xF0000u | uint32_t(v.size() - 1) << 20 | 1u << 31);
+    for (size_t i = 1; i < v.size(); i++) w.push_back(v[i]);
+    if ((v.size() - 1) & 1) w.push_back(0);
+}
+// a shader unit's program (8 words per group, the unit's offset register auto-increments) and its identity operand descriptor
+void upload(std::vector<uint32_t>& w, uint32_t unit, const std::vector<uint32_t>& prog) {
+    for (size_t i = 0; i < prog.size(); i += 8) {
+        std::vector<uint32_t> chunk;
+        if (i == 0) chunk.push_back(0);
+        for (size_t k = i; k < prog.size() && k < i + 8; k++) chunk.push_back(prog[k]);
+        clv(w, unit + (i == 0 ? 0x1B : 0x1C), chunk);
+    }
+    cl(w, unit + 0x25, {0, desc(0xF, 0x1B, false, 0x1B)});
+}
+void uniform(std::vector<uint32_t>& w, uint32_t unit, uint32_t index, float x, float y, float z, float wv) {
+    cl(w, unit + 0x10, {index | 1u << 31, fbits(wv), fbits(z), fbits(y), fbits(x)});
+}
+constexpr uint32_t xyzw = 0x1B;
+constexpr uint32_t setemit(uint32_t id, bool prim, bool winding = false) { return 0x2Bu << 26 | id << 24 | uint32_t(prim) << 23 | uint32_t(winding) << 22; }
+constexpr uint32_t emit_op = 0x2Au << 26, end_op = 0x22u << 26;
+constexpr uint32_t mov(uint32_t dst, uint32_t src) { return fmt1(OP_MOV, dst, src, 0, 0); }
+constexpr uint32_t ADDR_VERTS = B + 0x4000, ADDR_INDEX = B + 0x6000, ADDR_LIST = B + 0x8000;
+
+struct Scene {
+    Mem m;
+    Gpu g{m, [](const std::string&) {}};
+    std::vector<uint32_t> w;
+
+    // 16x16 target, a vertex shader that passes position (v0 -> o0) and colour (v1 -> o1), vertex data at ADDR_VERTS (position and colour per vertex)
+    explicit Scene(const std::vector<std::array<float, 8>>& verts) {
+        std::memcpy(&m.vram[0x4000], verts.data(), verts.size() * 32);
+        cl(w, 0x2CB, {0});
+        cl(w, 0x2CC, {mov(0, 0), mov(1, 1), end_op});
+        cl(w, 0x2D5, {0});
+        cl(w, 0x2D6, {desc(0xF, xyzw, false, xyzw)});
+        cl(w, 0x2BA, {0});
+        cl(w, 0x2BB, {0x10});
+        cl(w, 0x2BD, {3});
+        cl(w, 0x4F, {2});
+        cl(w, 0x50, {0 | 1 << 8 | 2 << 16 | 3 << 24, 8 | 9 << 8 | 10 << 16 | 11 << 24});
+        cl(w, 0x41, {f24(8.0f)});
+        cl(w, 0x43, {f24(8.0f)});
+        cl(w, 0x4D, {f24(1.0f), 0});
+        cl(w, 0x68, {0});
+        cl(w, 0x6D, {1});
+        cl(w, 0x11E, {16u | 15u << 12});
+        cl(w, 0x117, {0});
+        cl(w, 0x11D, {(B >> 3)});
+        cl(w, 0x113, {0xF});
+        cl(w, 0x102, {3});
+        cl(w, 0x107, {0xF00});
+        cl(w, 0xC0, {0, 0, 0, 0, 0});
+        for (uint32_t s : {0xC8u, 0xD0u, 0xD8u, 0xF0u, 0xF8u}) cl(w, s, {0x000F000F, 0, 0, 0, 0});
+        cl(w, 0x200, {ADDR_VERTS >> 3});
+        cl(w, 0x201, {0xFF});
+        cl(w, 0x202, {0x10000000});
+        cl(w, 0x203, {0, 0x10, 0x20200000});
+        cl(w, 0x25E, {0});
+    }
+    // geometry shader stage: `mode` 0 point, 1 variable primitive, 2 fixed primitive; the unit takes two attributes per vertex (position, colour)
+    void geometry(uint32_t mode, uint32_t misc0, const std::vector<uint32_t>& prog) {
+        cl(w, 0x244, {1});
+        cl(w, 0x229, {2u | (mode == 1 ? 1u << 31 : 0)});
+        cl(w, 0x24A, {1});
+        cl(w, 0x251, {1});
+        cl(w, 0x252, {misc0});
+        cl(w, 0x25E, {3u << 8});
+        cl(w, 0x289, {1u | 8u << 24});
+        cl(w, 0x28A, {0});
+        cl(w, 0x28B, {0x10});
+        cl(w, 0x28D, {3});
+        upload(w, 0x280, prog);
+    }
+    void draw(uint32_t count, bool indexed = false) {
+        if (indexed) cl(w, 0x227, {0x2000u | 1u << 31});
+        cl(w, 0x228, {count});
+        cl(w, indexed ? 0x22F : 0x22E, {1});
+        w.push_back(0);
+        w.push_back(0);
+        CHECK(m.write(ADDR_LIST, w.data(), uint32_t(w.size() * 4)));
+        g.process_command_list(ADDR_LIST, uint32_t(w.size() * 4));
+        w.clear();
+    }
+    Rgba px(uint32_t x, uint32_t y) { return decode_pixel(PixelFormat::RGBA8, &m.vram[tiled_offset(x, 15 - y, 16, 4)]); }
+    int coverage() {
+        int n = 0;
+        for (uint32_t y = 0; y < 16; y++)
+            for (uint32_t x = 0; x < 16; x++) n += px(x, y).a != 0;
+        return n;
+    }
+};
+const std::array<float, 8> red_at(float x, float y) { return {x, y, -0.5f, 1, 1, 0, 0, 1}; }
+
+void test_gs_point_quad() {
+    // one point becomes a quad of two triangles (c0..c3 are the corner offsets); the second triangle re-uses two vertices of the first
+    auto program = [](bool flip) {
+        return std::vector<uint32_t>{setemit(0, false), fmt1(OP_ADD, 0, 0x20, 0, 0), mov(1, 1), emit_op, setemit(1, false), fmt1(OP_ADD, 0, 0x21, 0, 0), mov(1, 1), emit_op,
+                                     setemit(2, true), fmt1(OP_ADD, 0, 0x22, 0, 0), mov(1, 1), emit_op, setemit(0, true, flip), fmt1(OP_ADD, 0, 0x23, 0, 0), mov(1, 1), emit_op,
+                                     end_op};
+    };
+    auto scene = [&](bool flip, uint32_t cull) {
+        auto s = std::make_unique<Scene>(std::vector<std::array<float, 8>>{{0, 0, -0.5f, 1, 1, 0, 0, 1}});
+        s->geometry(0, 0, program(flip));
+        uniform(s->w, 0x280, 0, -1, -1, 0, 0);
+        uniform(s->w, 0x280, 1, 1, -1, 0, 0);
+        uniform(s->w, 0x280, 2, -1, 1, 0, 0);
+        uniform(s->w, 0x280, 3, 1, 1, 0, 0);
+        cl(s->w, 0x40, {cull});
+        s->draw(1);
+        return s;
+    };
+    auto q = scene(false, 0);
+    CHECK_EQ(q->coverage(), 256);
+    CHECK(q->px(1, 1).r == 255 && q->px(14, 14).r == 255 && q->px(1, 14).g == 0);
+    CHECK_EQ(q->g.stats().draws, uint64_t(1));
+    CHECK_EQ(q->g.stats().triangles, uint64_t(2));
+    CHECK_EQ(q->g.stats().shader_invocations, uint64_t(2));  // the vertex shader once, the geometry shader once
+    CHECK((q->g.geometry_shader().b >> 15 & 1) == 1);        // b15 is set after every invocation
+    // The triangles of the quad have opposite orientations; FLAG_WINDING on the second makes them equal. With a face culling mode that keeps one
+    // orientation, the unflipped quad is half drawn in both modes and the flipped one is all or nothing.
+    const int a1 = scene(false, 1)->coverage(), a2 = scene(false, 2)->coverage();
+    const int f1 = scene(true, 1)->coverage(), f2 = scene(true, 2)->coverage();
+    CHECK(a1 > 100 && a1 < 156 && a2 > 100 && a2 < 156);
+    CHECK((f1 == 256 && f2 == 0) || (f1 == 0 && f2 == 256));
+}
+
+void test_gs_fixed_primitive() {
+    // three vertices per invocation arrive in the float uniforms from start index 0, two registers each (position, colour); the program passes
+    // them on: the picture equals the plain triangle draw
+    const std::vector<std::array<float, 8>> tri = {red_at(-1, -1), red_at(0, -1), red_at(-1, 3), red_at(1, -1), red_at(0, -1), red_at(1, 3)};
+    Scene plain(tri);
+    plain.draw(6);
+    Scene gs(tri);
+    gs.geometry(2, 2u | 2u << 8 | 1u << 12 | 0u << 16,
+                {setemit(0, false), mov(0, 0x20), mov(1, 0x21), emit_op, setemit(1, false), mov(0, 0x22), mov(1, 0x23), emit_op, setemit(2, true), mov(0, 0x24), mov(1, 0x25), emit_op,
+                 end_op});
+    gs.draw(6);
+    CHECK(plain.coverage() > 60);
+    CHECK(std::equal(plain.m.vram.begin(), plain.m.vram.begin() + 0x400, gs.m.vram.begin()));  // the colour buffer, not the command lists
+    CHECK_EQ(gs.g.stats().triangles, uint64_t(2));
+    CHECK_EQ(gs.g.stats().shader_invocations, uint64_t(6 + 2));  // 6 vertex shader runs, 2 geometry shader runs
+}
+
+void test_gs_variable_primitive() {
+    // the index buffer interleaves a vertex count with that many vertex indices; the first vertex (main) arrives with two registers, the others with
+    // one. f0 holds the count; the program draws a triangle, and a second one when more than three vertices come.
+    const std::vector<uint32_t> prog = {mov(0x10, 0x20 + 50), 0x2Eu << 26 | 4u << 24 | 4u << 21 | 0x20u << 12 | 0x10u << 7, setemit(0, false), mov(0, 0x21), mov(1, 0x22), emit_op,
+                                        setemit(1, false), mov(0, 0x23), mov(1, 0x22), emit_op, setemit(2, true), mov(0, 0x24), mov(1, 0x22), emit_op,
+                                        fmt2(OP_IFC, 19, 0, 2, 1, 0), setemit(1, true), mov(0, 0x25), mov(1, 0x22), emit_op, end_op};
+    const std::vector<std::array<float, 8>> quad = {red_at(-1, -1), red_at(1, -1), red_at(1, 1), red_at(-1, 1)};
+    auto run = [&](std::initializer_list<uint16_t> indices) {
+        auto s = std::make_unique<Scene>(quad);
+        std::vector<uint16_t> idx(indices);
+        std::memcpy(&s->m.vram[0x6000], idx.data(), idx.size() * 2);
+        s->geometry(1, 1, prog);
+        uniform(s->w, 0x280, 50, 3.5f, 0, 0, 0);
+        s->draw(uint32_t(idx.size()), true);
+        return s;
+    };
+    const int half = run({3, 0, 1, 2})->coverage();
+    CHECK(half > 100 && half < 156);
+    CHECK_EQ(run({4, 0, 1, 2, 3})->coverage(), 256);
+    auto both = run({3, 0, 1, 2, 4, 0, 1, 2, 3});
+    CHECK_EQ(both->coverage(), 256);
+    CHECK_EQ(both->g.stats().shader_invocations, uint64_t(7 + 2));  // seven vertices, two batches
+    CHECK_EQ(both->g.stats().triangles, uint64_t(3));
+}
+
+void test_output_mask_compaction() {
+    // outputs o0 (position) and o3 (colour) are the only enabled ones: they arrive as the first and second entries of the output semantic map
+    Scene s({red_at(-1, -1), red_at(3, -1), red_at(-1, 3)});
+    cl(s.w, 0x2CB, {0});
+    cl(s.w, 0x2CC, {mov(0, 0), mov(3, 1), end_op});
+    cl(s.w, 0x2BD, {1u << 0 | 1u << 3});
+    s.draw(3);
+    CHECK_EQ(s.coverage(), 256);
+    CHECK(s.px(8, 8).r == 255 && s.px(8, 8).g == 0);
+}
+
+void test_gs_unit_sharing() {
+    // without the geometry unit's own configuration (VSH_COM_MODE bit 0) the vertex shader's code and swizzle data land in both units
+    Scene s({red_at(0, 0)});
+    s.w.clear();
+    cl(s.w, 0x244, {0});
+    cl(s.w, 0x2CB, {5});
+    cl(s.w, 0x2CC, {0xABCD});
+    cl(s.w, 0x2D5, {7});
+    cl(s.w, 0x2D6, {0x1234});
+    cl(s.w, 0x244, {1});
+    cl(s.w, 0x2CB, {6});
+    cl(s.w, 0x2CC, {0xBEEF});
+    s.w.push_back(0);
+    s.w.push_back(0);
+    s.m.write(ADDR_LIST, s.w.data(), uint32_t(s.w.size() * 4));
+    s.g.process_command_list(ADDR_LIST, uint32_t(s.w.size() * 4));
+    CHECK_EQ(s.g.vertex_shader().program[5], 0xABCDu);
+    CHECK_EQ(s.g.geometry_shader().program[5], 0xABCDu);
+    CHECK_EQ(s.g.geometry_shader().swizzle[7], 0x1234u);
+    CHECK_EQ(s.g.vertex_shader().program[6], 0xBEEFu);
+    CHECK_EQ(s.g.geometry_shader().program[6], 0u);
+}
+
+// ---- texture filtering ----------------------------------------------------------------------------------------------------------------
+
+// an I8 texture of w x h texels stored in 8x8 Morton tiles; `value(x, y)` with y counting from the top row
+template <class F>
+void put_i8(uint8_t* base, uint32_t w, uint32_t h, F value) {
+    for (uint32_t y = 0; y < h; y++)
+        for (uint32_t x = 0; x < w; x++) base[tiled_offset(x, y, w, 1)] = uint8_t(value(x, y));
+}
+
+TextureSampler i8_sampler(const std::vector<uint8_t>& data, uint32_t w, uint32_t h) {
+    TextureSampler s;
+    s.fmt = 7, s.w = w, s.h = h;
+    s.data = data.data(), s.size = uint32_t(data.size());
+    return s;
+}
+
+void test_texture_filter() {
+    // 8x8, texel (x, top row y) = 10 * x + y; the sampler's v counts up from the bottom row
+    std::vector<uint8_t> t(64);
+    put_i8(t.data(), 8, 8, [](uint32_t x, uint32_t y) { return 10 * x + y; });
+    TextureSampler s = i8_sampler(t, 8, 8);
+    // nearest: the centre of texel (3, top row 2)
+    CHECK_EQ(sample_texture(s, 3.5f / 8, 5.5f / 8, nullptr).r, 32);
+    // bilinear: halfway between texel columns 2 and 3 (and rows 2 and 3 from the top): the mean of 22, 23, 32, 33
+    s.mag_linear = true;
+    CHECK_EQ(sample_texture(s, 3.0f / 8, 5.0f / 8, nullptr).r, 28);
+    CHECK_EQ(sample_texture(s, 3.5f / 8, 5.5f / 8, nullptr).r, 32);  // on a texel centre it is that texel
+    // at the left edge: clamp repeats texel 0, repeat wraps to the last column, border mixes the border colour in
+    CHECK_EQ(sample_texture(s, 0.0f, 7.5f / 8, nullptr).r, 0);
+    s.wrap_s = 2;
+    CHECK_EQ(sample_texture(s, 0.0f, 7.5f / 8, nullptr).r, 35);  // (70 + 0) / 2
+    s.wrap_s = 1;
+    s.border = Rgba{200, 0, 0, 255};
+    CHECK_EQ(sample_texture(s, 0.0f, 7.5f / 8, nullptr).r, 100);  // (200 + 0) / 2
+    // the magnification filter applies at a level of detail <= 0, the minification one above it
+    TextureSampler f = i8_sampler(t, 8, 8);
+    f.min_linear = true;                   // mag nearest, min linear
+    const float one_texel[4] = {1.0f / 8, 0, 0, 1.0f / 8}, two_texels[4] = {2.0f / 8, 0, 0, 2.0f / 8};
+    CHECK_EQ(sample_texture(f, 3.0f / 8, 5.0f / 8, one_texel).r, 32);  // lod 0: nearest
+    CHECK_EQ(sample_texture(f, 3.0f / 8, 5.0f / 8, two_texels).r, 28);  // lod 1, no mip levels: linear on the base level
+}
+
+void test_texture_mipmaps() {
+    // 8x8 of 200, 4x4 of 100, 2x2 of 50, 1x1 of 10 behind each other
+    std::vector<uint8_t> t(64 + 16 + 4 + 1);
+    put_i8(t.data(), 8, 8, [](uint32_t, uint32_t) { return 200; });
+    put_i8(t.data() + 64, 4, 4, [](uint32_t, uint32_t) { return 100; });
+    put_i8(t.data() + 80, 2, 2, [](uint32_t, uint32_t) { return 50; });
+    t[84] = 10;
+    CHECK_EQ(texture_chain_bytes(7, 8, 8, 4), 85u);
+    TextureSampler s = i8_sampler(t, 8, 8);
+    s.max_level = 3;
+    auto at = [&](float texel_gradient) {
+        const float g[4] = {texel_gradient / 8, 0, 0, texel_gradient / 8};
+        return int(sample_texture(s, 0.5f, 0.5f, g).r);
+    };
+    CHECK_EQ(at(1.0f), 200);   // lod 0
+    CHECK_EQ(at(2.0f), 100);   // lod 1
+    CHECK_EQ(at(2.9f), 50);    // lod 1.54: the nearest level is 2
+    CHECK_EQ(at(8.0f), 10);    // lod 3
+    CHECK_EQ(at(64.0f), 10);   // beyond the last level
+    s.max_level = 1;
+    CHECK_EQ(at(8.0f), 100);   // limited to level 1
+    s.max_level = 3, s.min_level = 2;
+    CHECK_EQ(at(1.0f), 50);    // never finer than level 2
+    s.min_level = 0, s.mip_linear = true;
+    CHECK_EQ(at(2.0f), 100);
+    CHECK_EQ(at(2.0f * 1.41421356f), 75);  // lod 1.5: halfway between levels 1 and 2
+    s.lod_bias = 1.0f;
+    CHECK_EQ(at(1.0f), 100);   // the bias moves lod 0 to level 1
+}
+
+// A quad over the 16x16 target textured with an 8x8 I8 ramp (texel value 32 * x): the texture is magnified 2x, so nearest repeats each texel in a pixel
+// pair and linear interpolates between texel centres. Texture coordinates are a third vertex attribute.
+std::unique_ptr<Scene> textured_quad(uint32_t param, float scale = 1.0f) {
+    auto s = std::make_unique<Scene>(std::vector<std::array<float, 8>>{});
+    s->w.clear();
+    const float k = scale;
+    const float quad[6][10] = {{-1, -1, -0.5f, 1, 1, 1, 1, 1, 0, 0}, {1, -1, -0.5f, 1, 1, 1, 1, 1, k, 0}, {1, 1, -0.5f, 1, 1, 1, 1, 1, k, k},
+                               {-1, -1, -0.5f, 1, 1, 1, 1, 1, 0, 0}, {1, 1, -0.5f, 1, 1, 1, 1, 1, k, k}, {-1, 1, -0.5f, 1, 1, 1, 1, 1, 0, k}};
+    std::memcpy(&s->m.vram[0x4000], quad, sizeof quad);
+    put_i8(&s->m.vram[0x5000], 8, 8, [](uint32_t x, uint32_t) { return 32 * x; });
+    auto& w = s->w;
+    cl(w, 0x2CB, {0});
+    cl(w, 0x2CC, {mov(0, 0), mov(1, 1), mov(2, 2), end_op});
+    cl(w, 0x2D5, {0});
+    cl(w, 0x2D6, {desc(0xF, xyzw, false, xyzw)});
+    cl(w, 0x2BA, {0});
+    cl(w, 0x2BB, {0x210});
+    cl(w, 0x2BD, {7});
+    cl(w, 0x4F, {3});
+    cl(w, 0x50, {0 | 1 << 8 | 2 << 16 | 3 << 24, 8 | 9 << 8 | 10 << 16 | 11 << 24, 12 | 13 << 8 | 0x1F << 16 | 0x1F << 24});
+    cl(w, 0x41, {f24(8.0f)});
+    cl(w, 0x43, {f24(8.0f)});
+    cl(w, 0x4D, {f24(1.0f), 0});
+    cl(w, 0x68, {0});
+    cl(w, 0x6D, {1});
+    cl(w, 0x11E, {16u | 15u << 12});
+    cl(w, 0x117, {0});
+    cl(w, 0x11D, {(B >> 3)});
+    cl(w, 0x113, {0xF});
+    cl(w, 0x102, {3});
+    cl(w, 0x107, {0xF00});
+    cl(w, 0x80, {1});                 // texture unit 0 on
+    cl(w, 0x81, {0, 8u | 8u << 16, param, 0, (B + 0x5000) >> 3});
+    cl(w, 0x8E, {7});                 // I8
+    cl(w, 0xC0, {3 | 3 << 16, 0, 0, 0, 0});  // stage 0: texture 0, replace
+    for (uint32_t st : {0xC8u, 0xD0u, 0xD8u, 0xF0u, 0xF8u}) cl(w, st, {0x000F000F, 0, 0, 0, 0});
+    cl(w, 0x200, {ADDR_VERTS >> 3});
+    cl(w, 0x201, {0x7FF});
+    cl(w, 0x202, {0x20000000});
+    cl(w, 0x203, {0, 0x210, 0x30280000});
+    cl(w, 0x25E, {0});
+    s->draw(6);
+    return s;
+}
+
+void test_texture_through_gpu() {
+    const uint32_t wrap = 2u << 8 | 2u << 12;  // repeat both ways
+    auto nearest = textured_quad(wrap);
+    auto linear = textured_quad(wrap | 1u << 1);  // magnification filter linear
+    CHECK_EQ(nearest->px(2, 8).r, 32);
+    CHECK_EQ(nearest->px(3, 8).r, 32);
+    CHECK_EQ(nearest->px(4, 8).r, 64);
+    CHECK_EQ(linear->px(2, 8).r, 24);  // 0.25 texel left of the centre of texel 1: 32 - 8
+    CHECK_EQ(linear->px(3, 8).r, 40);
+    // only the minification filter linear: this draw magnifies (lod -1), so it stays nearest
+    CHECK_EQ(textured_quad(wrap | 1u << 2)->px(2, 8).r, 32);
+    // the texture repeated four times over the target: two texels per pixel, lod 1. Pixel 0 reads texel position 1.0: nearest gives texel 1, linear the
+    // mean of texels 0 and 1
+    CHECK_EQ(textured_quad(wrap, 4.0f)->px(0, 8).r, 32);
+    CHECK_EQ(textured_quad(wrap | 1u << 2, 4.0f)->px(0, 8).r, 16);
+    CHECK_EQ(textured_quad(wrap | 1u << 1, 4.0f)->px(0, 8).r, 32);  // magnification filter only: not used at lod 1
+}
+
 void test_png() {
     const uint8_t img[2 * 2 * 4] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
     const auto p = ctrhle::encode_png(2, 2, img);
@@ -146,6 +498,14 @@ int main() {
     test_blits();
     test_etc1();
     test_triangle();
+    test_gs_point_quad();
+    test_gs_fixed_primitive();
+    test_gs_variable_primitive();
+    test_gs_unit_sharing();
+    test_output_mask_compaction();
+    test_texture_filter();
+    test_texture_mipmaps();
+    test_texture_through_gpu();
     test_png();
     return check_result();
 }

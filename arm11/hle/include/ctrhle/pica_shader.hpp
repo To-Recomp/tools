@@ -3,9 +3,12 @@
 // instructions with up to 128 operand descriptors, 16 input, 16 temporary and 16 output vec4 registers, 96 float constants, 4 integer and 16
 // boolean constants, two address registers and a loop counter). Project-agnostic: it knows the instruction encoding, not where a program comes from.
 //
-// Not emulated: the 24-bit float format (values are host `float`s, the 16-bit mantissa is not rounded), the geometry shader instructions
-// (EMIT, SETEMIT are no-ops here and the geometry shader stage is not run), the 4/8/4-deep call/if/loop stacks' overflow behaviour (control flow
-// is structured recursion with a step limit), subnormal handling beyond flushing results.
+// Geometry shaders: EMIT and SETEMIT (3dbrew "GPU/Shader Instruction Set" format 4) write into a `GeometryEmitter` the unit points at; without
+// one (a vertex shader) they are no-ops.
+//
+// Values are host `float`s rounded to the 24-bit register format (`round_f24`) whenever an instruction writes a register; the intermediate
+// results inside one instruction (the partial sums of a dot product) are not. Not emulated: the 4/8/4-deep call/if/loop stacks' overflow
+// behaviour (control flow is structured recursion with a step limit).
 #pragma once
 #include <array>
 #include <cstdint>
@@ -24,6 +27,9 @@ constexpr int kMaxProgram = 512, kMaxSwizzle = 128, kNumFloatUniforms = 96;
 // Float formats of the GPU registers: 24-bit (1 sign, 7 exponent bias 63, 16 mantissa) and 16-bit (1, 5 bias 15, 10).
 float f24_to_f32(uint32_t raw24);
 float f16_to_f32(uint32_t raw16);
+// A float rounded to what a shader register can hold: 16 mantissa bits (round to nearest, ties to even), exponent range 2^-62 .. 2^63 (smaller
+// magnitudes flush to zero, larger ones become infinity). Infinities and NaNs pass through. The rounding mode is [INFERENCE]: no public source documents it.
+float round_f24(float x);
 
 struct ShaderSetup {
     std::array<uint32_t, kMaxProgram> program{};
@@ -34,9 +40,31 @@ struct ShaderSetup {
     uint32_t main_offset = 0;
 };
 
+// Receives what a geometry shader emits: one call per EMIT with the three-vertex buffer of the primitive being built.
+class PrimitiveSink {
+public:
+    virtual ~PrimitiveSink() = default;
+    // `attrs` are the `count` enabled output registers of one vertex, compacted in register order.
+    virtual void emit_vertex(const Vec4* attrs, uint32_t count) = 0;
+    // The next primitive is assembled with the opposite winding (FLAG_WINDING).
+    virtual void flip_winding() = 0;
+};
+
+struct GeometryEmitter {
+    PrimitiveSink* sink = nullptr;
+    uint32_t output_mask = 0;  // enabled output registers (GSH_OUTMAP_MASK)
+    Vec4 buffer[3][16];        // the primitive's vertices; kept between primitives
+    bool winding = false, prim_emit = false;
+    uint32_t vertex_id = 0;
+};
+
 struct ShaderUnit {
     Vec4 v[16];  // inputs
     Vec4 o[16];  // outputs
+    // Hardware quirk (verified on real hardware per Azahar): the unit has two output banks swapped at every EMIT, so output registers a
+    // program does not write between two emits read back the value they had two emits ago. `o_other` is the bank not in use.
+    Vec4 o_other[16];
+    GeometryEmitter* emitter = nullptr;  // set for the geometry shader unit
     Vec4 r[16];  // temporaries
     int32_t a[2] = {0, 0};
     int32_t al = 0;

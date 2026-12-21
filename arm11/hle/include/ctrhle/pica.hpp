@@ -4,14 +4,15 @@
 //
 // What is implemented: the command list interpreter (register writes with byte masks, consecutive-write groups, nested command buffers), the
 // vertex pipeline (attribute loaders and formats, fixed attributes, index buffers, vertex shader in software with `pica_shader.hpp`, output
-// semantic map), primitive assembly (list, strip, fan), near-plane clipping, viewport transform, a scanline rasterizer with perspective-correct
-// attributes, three texture units (nearest filtering, all 2D formats incl. ETC1/ETC1A4, wrap modes, border colour), the six texture environment
+// semantic map), the geometry shader stage (point, variable-primitive and fixed-primitive input modes, EMIT/SETEMIT, shader primitive topology),
+// primitive assembly (list, strip, fan, shader), near-plane clipping, viewport transform, a scanline rasterizer with perspective-correct
+// attributes, three texture units (nearest and bilinear filtering, mipmaps and level of detail, all 2D formats incl. ETC1/ETC1A4, wrap modes, border colour), the six texture environment
 // stages with the combiner buffer, alpha test, stencil and depth test (D16/D24/D24S8), blending, logic ops and the write masks into the tiled colour
 // and depth buffers, and the GX memory fill, display transfer and texture copy.
 //
-// Not implemented (said by a log line when a command list asks for it): geometry shaders, fragment lighting, procedural textures, fog, gas and
-// shadow rendering, cube and projective texture types (treated as 2D), linear/mipmap filtering, LOD, texture units 1-2 coordinate quirks, clip planes
-// beyond near, the 24-bit float rounding, per-draw timing and hardware error behaviour (a command that would hang the GPU is skipped).
+// Not implemented (said by a log line when a command list asks for it): fragment lighting, procedural textures, fog, gas and
+// shadow rendering, cube and projective texture types (treated as 2D), texture units 1-2 coordinate quirks, clip planes
+// beyond near, per-draw timing and hardware error behaviour (a command that would hang the GPU is skipped).
 #pragma once
 #include <cstdint>
 #include <functional>
@@ -57,7 +58,8 @@ struct TextureCopy {
 
 struct Stats {
     uint64_t lists = 0, register_writes = 0, draws = 0, indexed_draws = 0, vertices = 0, triangles = 0, triangles_clipped = 0, fragments = 0;
-    uint64_t shader_invocations = 0, shader_steps = 0, shader_faults = 0;
+    uint64_t shader_invocations = 0, shader_steps = 0, shader_faults = 0;  // vertex and geometry shader runs together
+    uint64_t geometry_draws = 0, geometry_runs = 0;                         // draws with the geometry stage on, geometry shader runs
     uint64_t fills = 0, display_transfers = 0, texture_copies = 0;
     uint64_t texture_reads = 0;
     std::map<std::string, uint64_t> unsupported;  // feature name -> times a draw asked for it
@@ -91,7 +93,8 @@ public:
     void set_verbose(bool v) { verbose_ = v; }
     uint32_t reg(uint32_t index) const { return index < kNumRegs ? regs_[index] : 0; }
     const Stats& stats() const { return stats_; }
-    const ShaderSetup& vertex_shader() const { return vs_; }
+    const ShaderSetup& vertex_shader() const { return vs_.setup; }
+    const ShaderSetup& geometry_shader() const { return gs_.setup; }
 
     static constexpr uint32_t kNumRegs = 0x300;
 
@@ -101,10 +104,14 @@ private:
     PhysicalMemory& mem_;
     std::function<void(const std::string&)> log_;
     uint32_t regs_[kNumRegs] = {};
-    ShaderSetup vs_;
+    // One shader unit's register file as the command list writes it (vertex shader at 0x2B0, geometry shader at 0x280: same layout).
+    struct ShaderBank {
+        ShaderSetup setup;
+        uint32_t uniform_index = 0, uniform_count = 0, uniform_buf[4] = {};
+        uint32_t program_offset = 0, swizzle_offset = 0;
+    };
+    ShaderBank vs_, gs_;
     Stats stats_;
-    uint32_t uniform_index_ = 0, uniform_count_ = 0, uniform_buf_[4] = {};
-    uint32_t program_offset_ = 0, swizzle_offset_ = 0;
     uint32_t default_attr_index_ = 0, default_count_ = 0, default_buf_[4] = {};
     Vec4 default_attr_[16];
     uint32_t depth_ = 0;
@@ -112,6 +119,7 @@ private:
     std::map<std::string, bool> reported_;
 
     void on_write(uint32_t index, uint32_t value);
+    void bank_write(ShaderBank& b, uint32_t reg, uint32_t offset, uint32_t value);
     void draw(bool indexed);
     void note_unsupported(const char* what);
 };

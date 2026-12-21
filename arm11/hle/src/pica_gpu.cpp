@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // PICA200 GPU in software: see ctrhle/pica.hpp for what is and is not implemented.
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -23,9 +24,14 @@ enum : uint32_t {
     R_ATTR_BASE = 0x200, R_ATTR_CFG_LO = 0x201, R_ATTR_CFG_HI = 0x202, R_ATTR_LOADERS = 0x203, R_INDEX_ARRAY = 0x227, R_NUM_VERTICES = 0x228, R_USE_GS = 0x229,
     R_VERTEX_OFFSET = 0x22A, R_TRIGGER_DRAW = 0x22E, R_TRIGGER_DRAW_INDEXED = 0x22F, R_DEFAULT_ATTR_INDEX = 0x232, R_DEFAULT_ATTR_DATA = 0x233,
     R_CMDBUF_SIZE = 0x238, R_CMDBUF_ADDR = 0x23A, R_CMDBUF_TRIGGER = 0x23C, R_TOPOLOGY = 0x25E,
-    R_VS_BOOL = 0x2B0, R_VS_INT = 0x2B1, R_VS_INPUT_CFG = 0x2B9, R_VS_MAIN = 0x2BA, R_VS_ATTR_MAP_LO = 0x2BB, R_VS_ATTR_MAP_HI = 0x2BC, R_VS_OUTPUT_MASK = 0x2BD,
-    R_VS_UNIFORM_INDEX = 0x2C0, R_VS_UNIFORM_DATA = 0x2C1, R_VS_PROGRAM_OFFSET = 0x2CB, R_VS_PROGRAM_DATA = 0x2CC, R_VS_SWIZZLE_OFFSET = 0x2D5,
-    R_VS_SWIZZLE_DATA = 0x2D6,
+    R_VSH_COM_MODE = 0x244, R_VS_OUT_TOTAL_A = 0x24A, R_GSH_MISC0 = 0x252, R_GSH_MISC1 = 0x254,
+    // the vertex shader unit (0x2B0) and the geometry shader unit (0x280) share one layout, `S_*` are offsets from the unit's base
+    R_VS_BASE = 0x2B0, R_GS_BASE = 0x280,
+    S_BOOL = 0x0, S_INT = 0x1, S_INPUT_CFG = 0x9, S_MAIN = 0xA, S_ATTR_MAP_LO = 0xB, S_ATTR_MAP_HI = 0xC, S_OUTPUT_MASK = 0xD, S_UNIFORM_INDEX = 0x10,
+    S_UNIFORM_DATA = 0x11, S_PROGRAM_OFFSET = 0x1B, S_PROGRAM_DATA = 0x1C, S_SWIZZLE_OFFSET = 0x25, S_SWIZZLE_DATA = 0x26, S_END = 0x30,
+    R_VS_INPUT_CFG = R_VS_BASE + S_INPUT_CFG, R_VS_ATTR_MAP_LO = R_VS_BASE + S_ATTR_MAP_LO, R_VS_ATTR_MAP_HI = R_VS_BASE + S_ATTR_MAP_HI,
+    R_VS_OUTPUT_MASK = R_VS_BASE + S_OUTPUT_MASK, R_GS_INPUT_CFG = R_GS_BASE + S_INPUT_CFG, R_GS_ATTR_MAP_LO = R_GS_BASE + S_ATTR_MAP_LO,
+    R_GS_ATTR_MAP_HI = R_GS_BASE + S_ATTR_MAP_HI, R_GS_OUTPUT_MASK = R_GS_BASE + S_OUTPUT_MASK,
 };
 
 inline uint32_t bits(uint32_t v, int lo, int n) { return v >> lo & ((1u << n) - 1); }
@@ -170,8 +176,11 @@ struct Gpu::Impl {
     }
     static uint32_t fmt_size(uint32_t f) { return f == 3 ? 4 : f == 2 ? 2 : 1; }
 
-    // runs the vertex shader for each requested vertex index and appends the output vertices
-    bool run_vertices(const std::vector<uint32_t>& indices, std::vector<Vertex>& out) {
+    // the enabled output registers of a shader unit's last run, compacted in register order (what the next stage receives)
+    using Attrs = std::array<Vec4, 16>;
+
+    // runs the vertex shader for each requested vertex index and appends its compacted outputs
+    bool run_vertices(const std::vector<uint32_t>& indices, std::vector<Attrs>& out) {
         const uint32_t base = (g.regs_[R_ATTR_BASE] & 0x1FFFFFFE) * 8;
         Loader ld[12];
         AttrSrc src[12];
@@ -243,25 +252,145 @@ struct Gpu::Impl {
                         }
                     }
                 }
+                for (int c = 0; c < 4; c++) v[c] = round_f24(v[c]);  // attribute floats arrive as 32-bit, the unit holds 24
                 u.v[reg] = v;
             }
-            run_shader(g.vs_, u);
-            g.stats_.shader_invocations++;
-            g.stats_.shader_steps += u.steps;
-            if (u.faulted) g.stats_.shader_faults++;
-            Vertex vtx;
-            const uint32_t total = bits(g.regs_[R_VS_OUT_TOTAL], 0, 3);
-            for (uint32_t o = 0; o < total && o < 7; o++) {
-                const uint32_t map_o = g.regs_[R_VS_OUT_ATTR + o];
-                for (int c = 0; c < 4; c++) {
-                    const uint32_t sem = bits(map_o, 8 * c, 5);
-                    if (sem < S_COUNT) vtx.a[sem] = u.o[o][c];
-                }
-            }
-            for (int c = 0; c < 4; c++) vtx.a[S_COLOR + c] = clamp01(vtx.a[S_COLOR + c]);
-            out.push_back(vtx);
+            run_shader(g.vs_.setup, u);
+            count_run(u);
+            Attrs o;
+            uint32_t n = 0;
+            for (uint32_t r = 0; r < 16; r++)
+                if (g.regs_[R_VS_OUTPUT_MASK] >> r & 1) o[n++] = u.o[r];
+            out.push_back(o);
         }
         return true;
+    }
+
+    void count_run(const ShaderUnit& u) {
+        g.stats_.shader_invocations++;
+        g.stats_.shader_steps += u.steps;
+        if (u.faulted) g.stats_.shader_faults++;
+    }
+
+    // maps the last shader stage's compacted outputs to the rasterizer's attributes through the output semantic map
+    Vertex to_vertex(const Vec4* attrs) const {
+        Vertex vtx;
+        const uint32_t total = bits(g.regs_[R_VS_OUT_TOTAL], 0, 3);
+        for (uint32_t o = 0; o < total && o < 7; o++) {
+            const uint32_t map_o = g.regs_[R_VS_OUT_ATTR + o];
+            for (int c = 0; c < 4; c++) {
+                const uint32_t sem = bits(map_o, 8 * c, 5);
+                if (sem < S_COUNT) vtx.a[sem] = attrs[o][c];
+            }
+        }
+        for (int c = 0; c < 4; c++) vtx.a[S_COLOR + c] = clamp01(vtx.a[S_COLOR + c]);
+        return vtx;
+    }
+
+    // primitive assembly (the PICA200's: list, strip, fan, and "shader" = list whose next triangle may be reversed by a geometry shader) ------
+    struct Assembler {
+        uint32_t topo = 0;
+        Vertex buf[2];
+        uint32_t index = 0;
+        bool strip_ready = false, winding = false;
+    };
+    void submit(Assembler& a, const Vertex& v) {
+        if (a.topo == 1 || a.topo == 2) {
+            if (a.strip_ready) triangle(a.buf[0], a.buf[1], v);
+            a.buf[a.index] = v;
+            if (a.topo == 1) {
+                a.strip_ready = a.strip_ready || a.index == 1;
+                a.index = !a.index;
+            } else {
+                a.index = 1;
+                a.strip_ready = true;
+            }
+        } else if (a.index < 2) {
+            a.buf[a.index++] = v;
+        } else {
+            a.index = 0;
+            if (a.topo == 3 && a.winding) {
+                triangle(a.buf[1], a.buf[0], v);
+                a.winding = false;
+            } else {
+                triangle(a.buf[0], a.buf[1], v);
+            }
+        }
+    }
+
+    // geometry shader stage --------------------------------------------------------------------------------------------------------
+    struct GsSink : PrimitiveSink {
+        Impl& im;
+        Assembler& as;
+        GsSink(Impl& i, Assembler& a) : im(i), as(a) {}
+        void emit_vertex(const Vec4* attrs, uint32_t) override { im.submit(as, im.to_vertex(attrs)); }
+        void flip_winding() override { as.winding = true; }
+    };
+
+    // Feeds the vertex shader outputs `vs_out` to the geometry shader unit by its input mode and assembles what it emits.
+    // `counts` (variable-primitive mode) holds, per invocation, the vertex count the index buffer gave.
+    void run_geometry(const std::vector<Attrs>& vs_out, const std::vector<uint32_t>& counts, Assembler& as) {
+        ShaderSetup& gs = g.gs_.setup;
+        GeometryEmitter em;
+        GsSink sink(*this, as);
+        em.sink = &sink;
+        em.output_mask = g.regs_[R_GS_OUTPUT_MASK] & 0xFFFF;
+        ShaderUnit u;
+        u.emitter = &em;
+        const uint32_t vs_n = bits(g.regs_[R_VS_OUT_TOTAL_A], 0, 4) + 1;
+        const uint64_t map = uint64_t(g.regs_[R_GS_ATTR_MAP_HI]) << 32 | g.regs_[R_GS_ATTR_MAP_LO];
+        const uint32_t mode = bits(g.regs_[R_GSH_MISC0], 0, 8);
+        auto run = [&] {
+            run_shader(gs, u);
+            count_run(u);
+            g.stats_.geometry_runs++;
+            gs.b |= 1u << 15;  // b15 is set true after every invocation: a program clearing it first can tell the first one of a batch
+        };
+        if (mode == 0) {  // point: the vertex outputs fill the unit's input registers
+            const uint32_t in_n = bits(g.regs_[R_GS_INPUT_CFG], 0, 4) + 1;
+            if (in_n % vs_n) {
+                g.note_unsupported("geometry shader input size not a multiple of the vertex shader output size");
+                return;
+            }
+            uint32_t filled = 0;
+            Vec4 in[16];
+            for (const Attrs& a : vs_out) {
+                for (uint32_t k = 0; k < vs_n; k++) in[filled + k] = a[k];
+                filled += vs_n;
+                if (filled < in_n) continue;
+                filled = 0;
+                for (uint32_t k = 0; k < in_n; k++) u.v[map >> (4 * k) & 0xF] = in[k];
+                run();
+            }
+        } else if (mode == 2) {  // fixed primitive: a constant number of vertices goes to the float uniforms from `start`
+            const uint32_t start = bits(g.regs_[R_GSH_MISC0], 16, 8), per = bits(g.regs_[R_GSH_MISC0], 8, 4) + 1;
+            if (bits(g.regs_[R_GSH_MISC0], 12, 4) + 1 != vs_n) g.note_unsupported("fixed-primitive geometry shader stride differs from the vertex output size");
+            uint32_t got = 0;
+            for (const Attrs& a : vs_out) {
+                for (uint32_t k = 0; k < vs_n; k++) {
+                    const uint32_t slot = start + got * vs_n + k;
+                    if (slot < kNumFloatUniforms) gs.f[slot] = a[k];
+                }
+                if (++got < per) continue;
+                got = 0;
+                run();
+            }
+        } else if (mode == 1) {  // variable primitive: the first index of each batch is the vertex count; main vertices keep all attributes
+            const uint32_t main_n = bits(g.regs_[R_GSH_MISC1], 0, 5) + 1;
+            size_t at = 0;
+            for (uint32_t count : counts) {
+                for (uint32_t k = 0; k < 4; k++) gs.f[0][k] = float(count);
+                uint32_t slot = 1;
+                for (uint32_t k = 0; k < count && at < vs_out.size(); k++, at++) {
+                    const uint32_t n = k < main_n ? vs_n : 1;
+                    for (uint32_t j = 0; j < n; j++, slot++)
+                        if (slot < kNumFloatUniforms) gs.f[slot] = vs_out[at][j];
+                }
+                run();
+            }
+        } else {
+            g.note_unsupported("geometry shader input mode");
+        }
     }
 
     // clipping ----------------------------------------------------------------------------------------------------------------------
@@ -346,6 +475,20 @@ struct Gpu::Impl {
         const int64_t bias0 = top_left(b, c) ? 0 : -1, bias1 = top_left(c, a) ? 0 : -1, bias2 = top_left(a, b) ? 0 : -1;
         const float depth_scale = f24_to_f32(g.regs_[R_VP_DEPTH_RANGE]), depth_offset = f24_to_f32(g.regs_[R_VP_DEPTH_NEAR]);
         const bool wbuffer = bits(g.regs_[R_DEPTHMAP], 0, 1) == 0;
+        // the level of detail needs the coordinate gradients; they are worked out only when some enabled unit's result depends on it
+        lod_needed_ = false;
+        for (uint32_t i = 0; i < 3; i++) {
+            if (!(g.regs_[R_TEX_MAIN] >> i & 1)) continue;
+            const uint32_t cfg = i == 0 ? R_TEX0 : i == 1 ? R_TEX1 : R_TEX2;
+            lod_needed_ = lod_needed_ || bits(g.regs_[cfg + 2], 1, 1) != bits(g.regs_[cfg + 2], 2, 1) || bits(g.regs_[cfg + 3], 16, 4) != 0;
+        }
+        // the interpolated attributes at the centre of the pixel whose edge function values are w0..w2
+        auto interpolate = [&](int64_t px, int64_t py, float* at) {
+            const float f0 = float(edge(b, c, px, py) + bias0), f1 = float(edge(c, a, px, py) + bias1), f2 = float(edge(a, b, px, py) + bias2);
+            const float iw = f0 * a.inv_w + f1 * b.inv_w + f2 * c.inv_w;
+            const float rw = iw == 0 ? 0.0f : 1.0f / iw;
+            for (int i = 4; i < S_COUNT; i++) at[i] = (a.a[i] * f0 + b.a[i] * f1 + c.a[i] * f2) * rw;
+        };
         for (int64_t y = y0; y < y1; y++) {
             for (int64_t x = x0; x < x1; x++) {
                 const int64_t px = x * 16 + 8, py = y * 16 + 8;
@@ -362,6 +505,16 @@ struct Gpu::Impl {
                 z = z < 0 ? 0 : z > 1 ? 1 : z;
                 float at[S_COUNT];
                 for (int i = 4; i < S_COUNT; i++) at[i] = (a.a[i] * f0 + b.a[i] * f1 + c.a[i] * f2) * rw;
+                if (lod_needed_) {
+                    float ax[S_COUNT], ay[S_COUNT];
+                    interpolate(px + 16, py, ax);
+                    interpolate(px, py + 16, ay);
+                    for (int k = 0; k < 3; k++) {
+                        const int tc = k == 0 ? S_TC0 : k == 1 ? S_TC1 : S_TC2;
+                        lod_grad_[k][0] = ax[tc] - at[tc], lod_grad_[k][1] = ax[tc + 1] - at[tc + 1];
+                        lod_grad_[k][2] = ay[tc] - at[tc], lod_grad_[k][3] = ay[tc + 1] - at[tc + 1];
+                    }
+                }
                 fragment(uint32_t(x), uint32_t(y), z, at);
             }
         }
@@ -382,25 +535,29 @@ struct Gpu::Impl {
         return v;
     }
 
-    Color4 sample(uint32_t unit, float u, float v) {
+    bool lod_needed_ = false;
+    float lod_grad_[3][4] = {};  // per texture coordinate set: du/dx, dv/dx, du/dy, dv/dy of the current fragment
+
+    // `coord` is the coordinate set (0-2) the unit reads
+    Color4 sample(uint32_t unit, uint32_t coord, float u, float v) {
         const uint32_t cfg = unit == 0 ? R_TEX0 : unit == 1 ? R_TEX1 : R_TEX2;
-        const uint32_t fmt = bits(g.regs_[unit == 0 ? R_TEX0_FMT : unit == 1 ? R_TEX1_FMT : R_TEX2_FMT], 0, 4);
+        TextureSampler s;
+        s.fmt = bits(g.regs_[unit == 0 ? R_TEX0_FMT : unit == 1 ? R_TEX1_FMT : R_TEX2_FMT], 0, 4);
         const uint32_t addr = bits(g.regs_[cfg + 4], 0, 28) * 8;
-        const uint32_t w = bits(g.regs_[cfg + 1], 16, 11), h = bits(g.regs_[cfg + 1], 0, 11);
+        s.w = bits(g.regs_[cfg + 1], 16, 11), s.h = bits(g.regs_[cfg + 1], 0, 11);
         if (!addr) return {0, 0, 0, 255};
-        if (!w || !h || fmt > 13) return {0, 0, 0, 255};
-        const uint32_t params = g.regs_[cfg + 2];
-        const uint32_t wrap_s = bits(params, 12, 3), wrap_t = bits(params, 8, 3), type = bits(params, 28, 3);
+        if (!s.w || !s.h || s.fmt > 13) return {0, 0, 0, 255};
+        const uint32_t params = g.regs_[cfg + 2], lod = g.regs_[cfg + 3], type = bits(params, 28, 3);
+        s.wrap_s = bits(params, 12, 3), s.wrap_t = bits(params, 8, 3);
         if (unit == 0 && type != 0) g.note_unsupported("texture type other than 2D (treated as 2D)");
-        int32_t s = int32_t(u * float(w)), tt = int32_t(v * float(h));
         const uint32_t border = g.regs_[cfg];
-        auto border_color = [&] { return Color4{int(border & 0xFF), int(border >> 8 & 0xFF), int(border >> 16 & 0xFF), int(border >> 24)}; };
-        if ((wrap_s == 1 && (s < 0 || s >= int32_t(w))) || (wrap_s == 5 && s >= int32_t(w))) return border_color();
-        if ((wrap_t == 1 && (tt < 0 || tt >= int32_t(h))) || (wrap_t == 5 && tt >= int32_t(h))) return border_color();
-        s = wrap_coord(wrap_s, s, int32_t(w));
-        tt = int32_t(h) - 1 - wrap_coord(wrap_t, tt, int32_t(h));
-        const auto& data = texture_data(addr, texture_bytes(fmt, w, h));
-        const Rgba c = decode_texel(fmt, data.data(), uint32_t(data.size()), w, uint32_t(s), uint32_t(tt));
+        s.border = Rgba{uint8_t(border), uint8_t(border >> 8), uint8_t(border >> 16), uint8_t(border >> 24)};
+        s.mag_linear = bits(params, 1, 1), s.min_linear = bits(params, 2, 1), s.mip_linear = bits(params, 24, 1);
+        s.max_level = std::min(bits(lod, 16, 4), 15u), s.min_level = std::min(bits(lod, 24, 4), s.max_level);
+        s.lod_bias = float(int32_t(bits(lod, 0, 13) << 19) >> 19) / 256.0f;  // fixed point 1.4.8
+        const auto& data = texture_data(addr, texture_chain_bytes(s.fmt, s.w, s.h, s.max_level + 1));
+        s.data = data.data(), s.size = uint32_t(data.size());
+        const Rgba c = sample_texture(s, u, v, lod_needed_ ? lod_grad_[coord] : nullptr);
         return {c.r, c.g, c.b, c.a};
     }
 
@@ -419,7 +576,7 @@ struct Gpu::Impl {
             if (!(main >> i & 1)) continue;
             const uint32_t coord = (i == 2 && (main >> 13 & 1)) ? 1 : i;
             const float u = coord == 0 ? at[S_TC0] : coord == 1 ? at[S_TC1] : at[S_TC2], v = coord == 0 ? at[S_TC0 + 1] : coord == 1 ? at[S_TC1 + 1] : at[S_TC2 + 1];
-            tex[i] = sample(i, u, v);
+            tex[i] = sample(i, coord, u, v);
         }
         if (main >> 10 & 1) g.note_unsupported("procedural texture unit 3");
         if (g.regs_[R_LIGHTING_ENABLE] & 1) g.note_unsupported("fragment lighting");
@@ -651,8 +808,10 @@ struct Gpu::Impl {
     void draw(bool indexed) {
         Stats& st = g.stats_;
         st.draws++;
-        if (bits(g.regs_[R_USE_GS], 0, 2) == 2 || bits(g.regs_[R_TOPOLOGY], 8, 2) == 3) {
-            g.note_unsupported("geometry shader");
+        const bool use_gs = bits(g.regs_[R_USE_GS], 0, 2) == 2;
+        const bool variable = use_gs && bits(g.regs_[R_GSH_MISC0], 0, 8) == 1;
+        if (variable && !indexed) {
+            g.note_unsupported("variable-primitive geometry shader without an index buffer");
             return;
         }
         if (bits(g.regs_[R_VS_INPUT_CFG], 24, 8) != 0xA0 && bits(g.regs_[R_VS_INPUT_CFG], 24, 8) != 0x00) g.note_unsupported("unknown shader mode");
@@ -687,29 +846,36 @@ struct Gpu::Impl {
         } else {
             for (uint32_t i = 0; i < count; i++) idx[i] = g.regs_[R_VERTEX_OFFSET] + i;
         }
-        std::vector<Vertex> verts;
-        if (!run_vertices(idx, verts)) return;
+        // variable-primitive mode: the index buffer interleaves a vertex count with that many vertex indices
+        std::vector<uint32_t> counts;
+        if (variable) {
+            std::vector<uint32_t> vertex_idx;
+            for (size_t i = 0; i < idx.size();) {
+                const uint32_t n = idx[i++];
+                counts.push_back(n);
+                for (uint32_t k = 0; k < n && i < idx.size(); k++) vertex_idx.push_back(idx[i++]);
+            }
+            idx = std::move(vertex_idx);
+        }
+        std::vector<Attrs> outs;
+        if (!run_vertices(idx, outs)) return;
         st.vertices += count;
+        Assembler as;
+        as.topo = bits(g.regs_[R_TOPOLOGY], 8, 2);
         if (g.verbose_) {
-            for (size_t i = 0; i < verts.size() && i < 8; i++) {
-                const auto& v = verts[i].a;
+            for (size_t i = 0; i < outs.size() && i < 8; i++) {
+                const auto& v = to_vertex(outs[i].data()).a;
                 char b[300];
                 std::snprintf(b, sizeof b, "gpu:   v%zu idx %u pos %.3f %.3f %.3f %.3f color %.2f %.2f %.2f %.2f tc0 %.3f %.3f", i, idx[i], v[0], v[1], v[2], v[3], v[8], v[9], v[10], v[11],
                               v[12], v[13]);
                 g.log_(b);
             }
         }
-        const uint32_t topo = bits(g.regs_[R_TOPOLOGY], 8, 2);
-        const size_t n = verts.size();
-        if (topo == 0) {
-            for (size_t i = 0; i + 2 < n; i += 3) triangle(verts[i], verts[i + 1], verts[i + 2]);
-        } else if (topo == 1) {
-            for (size_t i = 0; i + 2 < n; i++) {
-                if (i & 1) triangle(verts[i + 1], verts[i], verts[i + 2]);
-                else triangle(verts[i], verts[i + 1], verts[i + 2]);
-            }
+        if (use_gs) {
+            st.geometry_draws++;
+            run_geometry(outs, counts, as);
         } else {
-            for (size_t i = 1; i + 1 < n; i++) triangle(verts[0], verts[i], verts[i + 1]);
+            for (const Attrs& a : outs) submit(as, to_vertex(a.data()));
         }
     }
 };
@@ -742,17 +908,63 @@ void Gpu::write_register(uint32_t index, uint32_t value, uint32_t byte_mask) {
     on_write(index, regs_[index]);
 }
 
+// A write to a shader unit register: `offset` is the register's offset from the unit's base, `reg` its index (for the registers it reads back).
+void Gpu::bank_write(ShaderBank& b, uint32_t reg, uint32_t offset, uint32_t value) {
+    ShaderSetup& s = b.setup;
+    if (offset == S_BOOL) {
+        s.b = uint16_t(value);
+    } else if (offset >= S_INT && offset < S_INT + 4) {
+        for (int c = 0; c < 4; c++) s.i[offset - S_INT][c] = uint8_t(value >> (8 * c));
+    } else if (offset == S_MAIN) {
+        s.main_offset = value & 0xFFFF;
+    } else if (offset == S_UNIFORM_INDEX) {
+        b.uniform_index = value & 0x7F;
+        b.uniform_count = 0;
+    } else if (offset == S_PROGRAM_OFFSET) {
+        b.program_offset = value & 0xFFF;
+    } else if (offset == S_SWIZZLE_OFFSET) {
+        b.swizzle_offset = value & 0xFFF;
+    } else if (offset >= S_UNIFORM_DATA && offset < S_UNIFORM_DATA + 8) {
+        const bool f32 = regs_[reg - offset + S_UNIFORM_INDEX] >> 31;
+        b.uniform_buf[b.uniform_count++] = value;
+        if (b.uniform_count == (f32 ? 4u : 3u)) {
+            b.uniform_count = 0;
+            if (b.uniform_index < kNumFloatUniforms) {
+                Vec4& u = s.f[b.uniform_index];
+                if (f32) {
+                    for (int c = 0; c < 4; c++) std::memcpy(&u[3 - c], &b.uniform_buf[c], 4);
+                } else {
+                    u[3] = f24_to_f32(b.uniform_buf[0] >> 8);
+                    u[2] = f24_to_f32((b.uniform_buf[0] & 0xFF) << 16 | b.uniform_buf[1] >> 16);
+                    u[1] = f24_to_f32((b.uniform_buf[1] & 0xFFFF) << 8 | b.uniform_buf[2] >> 24);
+                    u[0] = f24_to_f32(b.uniform_buf[2] & 0xFFFFFF);
+                }
+            }
+            b.uniform_index++;
+        }
+    } else if (offset >= S_PROGRAM_DATA && offset < S_PROGRAM_DATA + 8) {
+        if (b.program_offset < kMaxProgram) s.program[b.program_offset] = value;
+        b.program_offset++;
+    } else if (offset >= S_SWIZZLE_DATA && offset < S_SWIZZLE_DATA + 8) {
+        if (b.swizzle_offset < kMaxSwizzle) s.swizzle[b.swizzle_offset] = value;
+        b.swizzle_offset++;
+    }
+}
+
 void Gpu::on_write(uint32_t index, uint32_t value) {
+    if (index >= R_VS_BASE && index < R_VS_BASE + S_END) {
+        const uint32_t off = index - R_VS_BASE;
+        bank_write(vs_, index, off, value);
+        // without the geometry unit's own configuration (VSH_COM_MODE bit 0) the unit receives the vertex shader's code and swizzle data
+        if (!(regs_[R_VSH_COM_MODE] & 1) && off >= S_PROGRAM_OFFSET && off < S_SWIZZLE_DATA + 8) bank_write(gs_, R_GS_BASE + off, off, value);
+        return;
+    }
+    if (index >= R_GS_BASE && index < R_GS_BASE + S_END) {
+        bank_write(gs_, index, index - R_GS_BASE, value);
+        return;
+    }
     switch (index) {
-        case R_VS_BOOL: vs_.b = uint16_t(value); return;
-        case R_VS_INT: case R_VS_INT + 1: case R_VS_INT + 2: case R_VS_INT + 3:
-            for (int c = 0; c < 4; c++) vs_.i[index - R_VS_INT][c] = uint8_t(value >> (8 * c));
-            return;
-        case R_VS_MAIN: vs_.main_offset = value & 0xFFFF; return;
-        case R_VS_UNIFORM_INDEX: uniform_index_ = value & 0x7F; uniform_count_ = 0; return;
         case R_DEFAULT_ATTR_INDEX: default_attr_index_ = value & 0xF; default_count_ = 0; return;
-        case R_VS_PROGRAM_OFFSET: program_offset_ = value & 0xFFF; return;
-        case R_VS_SWIZZLE_OFFSET: swizzle_offset_ = value & 0xFFF; return;
         case R_TRIGGER_DRAW: draw(false); return;
         case R_TRIGGER_DRAW_INDEXED: draw(true); return;
         case R_CMDBUF_TRIGGER: case R_CMDBUF_TRIGGER + 1: {
@@ -765,26 +977,6 @@ void Gpu::on_write(uint32_t index, uint32_t value) {
         }
         default: break;
     }
-    if (index >= R_VS_UNIFORM_DATA && index < R_VS_UNIFORM_DATA + 8) {
-        const bool f32 = regs_[R_VS_UNIFORM_INDEX] >> 31;
-        uniform_buf_[uniform_count_++] = value;
-        if (uniform_count_ == (f32 ? 4u : 3u)) {
-            uniform_count_ = 0;
-            if (uniform_index_ < kNumFloatUniforms) {
-                Vec4& u = vs_.f[uniform_index_];
-                if (f32) {
-                    for (int c = 0; c < 4; c++) std::memcpy(&u[3 - c], &uniform_buf_[c], 4);
-                } else {
-                    u[3] = f24_to_f32(uniform_buf_[0] >> 8);
-                    u[2] = f24_to_f32((uniform_buf_[0] & 0xFF) << 16 | uniform_buf_[1] >> 16);
-                    u[1] = f24_to_f32((uniform_buf_[1] & 0xFFFF) << 8 | uniform_buf_[2] >> 24);
-                    u[0] = f24_to_f32(uniform_buf_[2] & 0xFFFFFF);
-                }
-            }
-            uniform_index_++;
-        }
-        return;
-    }
     if (index >= R_DEFAULT_ATTR_DATA && index < R_DEFAULT_ATTR_DATA + 3) {
         default_buf_[default_count_++] = value;
         if (default_count_ == 3) {
@@ -796,16 +988,6 @@ void Gpu::on_write(uint32_t index, uint32_t value) {
             u[0] = f24_to_f32(default_buf_[2] & 0xFFFFFF);
             default_attr_index_++;
         }
-        return;
-    }
-    if (index >= R_VS_PROGRAM_DATA && index < R_VS_PROGRAM_DATA + 8) {
-        if (program_offset_ < kMaxProgram) vs_.program[program_offset_] = value;
-        program_offset_++;
-        return;
-    }
-    if (index >= R_VS_SWIZZLE_DATA && index < R_VS_SWIZZLE_DATA + 8) {
-        if (swizzle_offset_ < kMaxSwizzle) vs_.swizzle[swizzle_offset_] = value;
-        swizzle_offset_++;
         return;
     }
 }

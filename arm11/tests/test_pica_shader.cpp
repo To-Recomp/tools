@@ -2,6 +2,7 @@
 // PICA200 shader interpreter: instruction semantics, swizzles, relative addressing, control flow and the float formats.
 #include <cmath>
 #include <limits>
+#include <vector>
 
 #include "check.hpp"
 #include "ctrhle/pica_shader.hpp"
@@ -39,6 +40,34 @@ void test_float_formats() {
     CHECK_EQ(f16_to_f32(0x3C00), 1.0f);
     CHECK_EQ(f16_to_f32(0xC000), -2.0f);
     CHECK_EQ(f16_to_f32(0x3800), 0.5f);
+}
+
+void test_round_f24() {
+    const float step = std::ldexp(1.0f, -16);  // one unit of the 16-bit mantissa at 1.0
+    CHECK_EQ(round_f24(1.0f), 1.0f);
+    CHECK_EQ(round_f24(1.0f + step / 4), 1.0f);
+    CHECK_EQ(round_f24(1.0f + step * 0.75f), 1.0f + step);
+    CHECK_EQ(round_f24(1.0f + step / 2), 1.0f);                // a tie goes to the even mantissa
+    CHECK_EQ(round_f24(1.0f + step * 1.5f), 1.0f + 2 * step);  // ... which is the upper one here
+    CHECK_EQ(round_f24(-(1.0f + step * 0.75f)), -(1.0f + step));
+    CHECK_EQ(round_f24(2.0f - step / 4), 2.0f);                // the carry moves into the exponent
+    CHECK(std::isinf(round_f24(std::ldexp(1.0f, 64))));        // 2^64 does not fit
+    CHECK(std::isinf(round_f24(std::ldexp(2.0f - step / 2, 63))) );  // rounds up to 2^64
+    CHECK_EQ(round_f24(std::ldexp(2.0f - step, 63)), std::ldexp(2.0f - step, 63));  // the largest finite value
+    CHECK_EQ(round_f24(std::ldexp(1.0f, -62)), std::ldexp(1.0f, -62));
+    CHECK_EQ(round_f24(std::ldexp(1.0f, -63)), 0.0f);          // below the smallest normal: flushed
+    CHECK(!std::signbit(round_f24(-std::ldexp(1.0f, -70))));
+    CHECK(std::isinf(round_f24(-kInf)) && round_f24(-kInf) < 0);
+    CHECK(std::isnan(round_f24(std::numeric_limits<float>::quiet_NaN())));
+    // an instruction's result is rounded when it is written: 1 + 2^-20 cannot be kept
+    Rig r;
+    r.s.swizzle[0] = desc(0xF, xyzw, false, xyzw);
+    r.prog({fmt1(OP_ADD, 0, 0, 1, 0), 0x22u << 26});
+    r.u.v[0] = v4(1, 1, 1, 1), r.u.v[1] = v4(std::ldexp(1.0f, -20), step, 0.75f * step, 0);
+    r.run();
+    CHECK_EQ(r.u.o[0][0], 1.0f);
+    CHECK_EQ(r.u.o[0][1], 1.0f + step);
+    CHECK_EQ(r.u.o[0][2], 1.0f + step);
 }
 
 void test_arithmetic() {
@@ -185,9 +214,93 @@ void test_control_flow() {
     CHECK(j.u.faulted);
 }
 
+// SETEMIT (format 4): winding at bit 22, primitive emit at bit 23, vertex id at bits 24-25
+constexpr uint32_t setemit(uint32_t id, bool prim, bool winding = false) { return 0x2Bu << 26 | id << 24 | uint32_t(prim) << 23 | uint32_t(winding) << 22; }
+constexpr uint32_t emit_op = 0x2Au << 26;
+
+struct Sink : PrimitiveSink {
+    std::vector<Vec4> verts;  // first attribute of every vertex handed over
+    std::vector<uint32_t> counts;
+    int flips = 0;
+    void emit_vertex(const Vec4* a, uint32_t n) override { verts.push_back(a[0]), counts.push_back(n); }
+    void flip_winding() override { flips++; }
+};
+
+void test_emit() {
+    // a quad out of one point: v0 + c0..c3, o0 only; the 4th vertex reuses slot 0 of the previous primitive
+    Rig r;
+    r.s.swizzle[0] = desc(0xF, xyzw, false, xyzw);
+    const Vec4 corners[4] = {v4(0, 0, 0, 0), v4(1, 0, 0, 0), v4(0, 1, 0, 0), v4(1, 1, 0, 0)};
+    for (int i = 0; i < 4; i++) r.s.f[i] = corners[i];
+    r.prog({setemit(0, false),           fmt1(OP_ADD, 0, 0x20, 0, 0), emit_op,
+            setemit(1, false),           fmt1(OP_ADD, 0, 0x21, 0, 0), emit_op,
+            setemit(2, true),            fmt1(OP_ADD, 0, 0x22, 0, 0), emit_op,
+            setemit(0, true, true),      fmt1(OP_ADD, 0, 0x23, 0, 0), emit_op, 0x22u << 26});
+    Sink sink;
+    GeometryEmitter em;
+    em.sink = &sink;
+    em.output_mask = 1;
+    r.u.emitter = &em;
+    r.u.v[0] = v4(10, 20, 30, 1);
+    r.run();
+    // two primitives of three vertices each; the second is [corner 3, corner 1, corner 2] and asked for the reversed winding
+    CHECK_EQ(sink.verts.size(), size_t(6));
+    CHECK_EQ(sink.counts[0], 1u);
+    CHECK_EQ(sink.flips, 1);
+    const float expect[6][2] = {{10, 20}, {11, 20}, {10, 21}, {11, 21}, {11, 20}, {10, 21}};
+    for (int i = 0; i < 6; i++) CHECK(sink.verts[i][0] == expect[i][0] && sink.verts[i][1] == expect[i][1]);
+
+    // only the enabled outputs are handed over, in register order; vertex id 3 is dropped
+    Rig m;
+    m.s.swizzle[0] = desc(0xF, xyzw, false, xyzw);
+    m.prog({setemit(3, true), fmt1(OP_MOV, 0, 0, 0, 0), emit_op, setemit(2, true), fmt1(OP_MOV, 5, 0, 0, 0), fmt1(OP_MOV, 2, 0, 0, 0), emit_op, 0x22u << 26});
+    Sink s2;
+    GeometryEmitter e2;
+    e2.sink = &s2;
+    e2.output_mask = 1 << 2 | 1 << 5;
+    m.u.emitter = &e2;
+    m.u.v[0] = v4(7, 8, 9, 1);
+    m.run();
+    CHECK_EQ(s2.verts.size(), size_t(3));
+    CHECK_EQ(s2.counts[0], 2u);
+
+    // without an emitter (a vertex shader) both instructions do nothing
+    Rig v;
+    v.prog({setemit(0, true), emit_op, fmt1(OP_MOV, 0, 0, 0, 0), 0x22u << 26});
+    v.s.swizzle[0] = desc(0xF, xyzw);
+    v.u.v[0] = v4(1, 2, 3, 4);
+    v.run();
+    CHECK_EQ(v.u.o[0][2], 3.0f);
+    CHECK(!v.u.faulted);
+}
+
+void test_emit_banks() {
+    // two output banks swap at every EMIT: a register not written between two emits reads back its value from two emits ago
+    Rig r;
+    r.s.swizzle[0] = desc(0xF, xyzw);
+    r.prog({setemit(0, false), fmt1(OP_MOV, 0, 0, 0, 0), emit_op,  // writes 5 in bank A, emits it
+            setemit(1, false), emit_op,                            // nothing written: bank B, still 0
+            setemit(2, true), fmt1(OP_MOV, 0, 1, 0, 0), emit_op,   // writes 7 in bank A, emits it
+            0x22u << 26});
+    Sink sink;
+    GeometryEmitter em;
+    em.sink = &sink;
+    em.output_mask = 1;
+    r.u.emitter = &em;
+    r.u.v[0] = v4(5, 0, 0, 0), r.u.v[1] = v4(7, 0, 0, 0);
+    r.run();
+    CHECK_EQ(sink.verts.size(), size_t(3));
+    CHECK_EQ(sink.verts[0][0], 5.0f);
+    CHECK_EQ(sink.verts[1][0], 0.0f);
+    CHECK_EQ(sink.verts[2][0], 7.0f);
+}
+
 }  // namespace
 
 int main() {
+    test_emit();
+    test_emit_banks();
+    test_round_f24();
     test_float_formats();
     test_arithmetic();
     test_registers();
