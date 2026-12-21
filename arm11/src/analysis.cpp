@@ -8,7 +8,7 @@
 namespace arm11 {
 
 const char* origin_name(Origin o) {
-    static const char* n[] = {"entry", "call", "literal-pool", "data-pointer", "prologue-scan", "init-table", "leaf-scan", "gap-pointer"};
+    static const char* n[] = {"entry", "call", "literal-pool", "data-pointer", "prologue-scan", "init-table", "leaf-scan", "offset-table", "gap-pointer"};
     return n[unsigned(o)];
 }
 
@@ -155,6 +155,7 @@ public:
             if (opt_.prologue_scan) changed |= prologue_scan();
             if (opt_.prologue_scan) changed |= leaf_scan();
             if (opt_.data_pointers) changed |= gap_pointer_scan();
+            if (opt_.data_pointers) changed |= offset_table_scan();
         }
     }
 
@@ -166,7 +167,7 @@ private:
     uint32_t base_ = 0, size_ = 0;
     std::vector<uint32_t> pool_cands_;  // function pointer values, thumb bit included
     std::vector<std::pair<uint32_t, uint32_t>> data_cands_;  // (value, address of the word)
-    std::set<uint32_t> pool_seen_, data_seen_, init_seen_;
+    std::set<uint32_t> pool_seen_, data_seen_, init_seen_, offset_seen_;
     std::vector<uint32_t> init_cands_;  // function pointers (thumb bit included) from position-relative init tables
 
     bool in_text(uint32_t a, uint32_t n) const { return a >= base_ && a - base_ <= size_ && n <= size_ - (a - base_); }
@@ -531,7 +532,7 @@ private:
         if (!fetch(a, thumb, first) || !first.valid() || ((need_prologue || thumb) ? !looks_like_prologue(first) : !boundary_ok(a, thumb))) return false;
         // A pointer into the literal pool of another function would decode as code: those words are addresses or small constants (top
         // nibble 0, condition EQ), so a function reached from a literal pool or a data pointer must start with an unconditional instruction.
-        if ((origin == Origin::LiteralPool || origin == Origin::DataPointer || origin == Origin::LeafScan || origin == Origin::GapPointer) && first.cond != kCondAl) return false;
+        if ((origin == Origin::LiteralPool || origin == Origin::DataPointer || origin == Origin::LeafScan || origin == Origin::GapPointer || origin == Origin::OffsetTable) && first.cond != kCondAl) return false;
         const uint8_t s = st(a);
         if (s == (thumb ? State::ThumbHead : State::ArmHead)) {
             Txn t;
@@ -657,6 +658,65 @@ private:
             const uint8_t prev = A_.state[h - 2];
             if (prev != State::Data && prev != State::ArmHead) continue;  // (ArmHead: boundary_ok checks that it ends a path)
             changed |= try_function(a, Origin::LeafScan, false);
+        }
+        return changed;
+    }
+
+    // Computed jumps through a table of signed offsets from the table's own address, as codecs and library routines write them:
+    //     sub Rb,pc,#n            ; Rb = the table
+    //     ldr Rt,[Rb,Rx,lsl #2]   ; (or [Rb,Rx])
+    //     add pc,Rb,Rt            ; (or add pc,Rt,Rb)
+    // Every entry whose target lands on code in the segment is a function (the code is entered through the table with a return address set by
+    // `add lr,pc,#n`, or as a tail call), and the table words are data. The table ends at the first word that is not such an offset or at code
+    // the analysis already reached.
+    bool offset_table_scan() {
+        bool changed = false;
+        for (uint32_t a = base_ + 24; a + 4 <= base_ + size_; a += 4) {
+            if (A_.state[(a - base_) / 2] != State::ArmHead || offset_seen_.count(a)) continue;
+            Insn br;
+            if (!fetch(a, false, br) || br.op != Op::Add || br.rd != kPc || br.cond != kCondAl || br.op2 != Opnd::Reg || br.shift != Shift::Lsl || br.shamt != 0) continue;
+            // the loaded offset register and the base register, in either order
+            for (int order = 0; order < 2; order++) {
+                const uint8_t base_reg = order ? br.rm : br.rn, off_reg = order ? br.rn : br.rm;
+                uint32_t table = 0;
+                bool have_load = false;
+                for (uint32_t k = 1; k <= 10 && a >= base_ + 4 * k; k++) {
+                    const uint32_t pa = a - 4 * k;
+                    if (A_.state[(pa - base_) / 2] != State::ArmHead) break;
+                    Insn p;
+                    if (!fetch(pa, false, p)) break;
+                    if (!have_load && p.op == Op::Ldr && p.rd == off_reg && p.rn == base_reg && p.pre && !p.wb && p.cond == kCondAl) {
+                        have_load = true;
+                        continue;
+                    }
+                    if (have_load && (p.op == Op::Sub || p.op == Op::Add) && p.rd == base_reg && p.rn == kPc && p.has_lit && p.cond == kCondAl) {
+                        table = p.lit;
+                        break;
+                    }
+                }
+                if (!table) continue;
+                offset_seen_.insert(a);
+                std::vector<uint32_t> targets;
+                uint32_t n = 0;
+                for (; n < 1024; n++) {
+                    const uint32_t wa = table + 4 * n;
+                    uint32_t w;
+                    if (!in_text(wa, 4) || !img_.read32(wa, w)) break;
+                    if (A_.state[(wa - base_) / 2] == State::ArmHead || A_.state[(wa - base_) / 2] == State::Interior) break;
+                    const uint32_t t = table + w;
+                    Insn first;
+                    if (!in_text(t, 4) || (t & 3) || !fetch(t, false, first) || !first.valid()) break;
+                    targets.push_back(t);
+                }
+                if (targets.empty()) continue;
+                Txn t;
+                t.strict = false;
+                mark_data(t, table, 4 * n);
+                commit(t);
+                for (uint32_t tg : targets) changed |= try_function(tg, Origin::OffsetTable, false);
+                changed = true;
+                break;
+            }
         }
         return changed;
     }
