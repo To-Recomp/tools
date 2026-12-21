@@ -138,6 +138,9 @@ void Kernel::thread_main(std::shared_ptr<Cpu> cpu, uint32_t entry_key, std::shar
         request_exit(70);
     }
     std::lock_guard<std::mutex> g(mu_);
+    // a thread that ends releases every mutex it still owns (a thread waiting for one would wait for ever)
+    for (auto& kv : handles_)
+        if (kv.second->type == KObject::Mutex && kv.second->lock_count != 0 && kv.second->owner == cpu->thread_id) kv.second->lock_count = 0;
     self->finished = true;
     live_threads_--;
     cv_.notify_all();
@@ -426,6 +429,7 @@ void Kernel::svc_create_thread(Cpu& c) {
         cpu = std::shared_ptr<Cpu>(sys_.new_cpu(next_thread_id_).release());
         self = std::make_shared<KObject>(KObject::Thread);
         self->thread_id = next_thread_id_;
+        self->name = "thread " + std::to_string(next_thread_id_);
         thread_objs_[next_thread_id_] = self;
         cpu->tls = tls_for(next_thread_id_);
         cpu->r[0] = arg;

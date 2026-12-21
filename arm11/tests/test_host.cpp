@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // 3ds-run end to end: a program assembled from host_programs/<name>.s is wrapped in a synthetic NCCH, arm11-gen turns it into C++,
 // the host compiler builds it with the 3ds-run host library, and the resulting 3ds-run is started on the image.
-// Usage: test_host <basic|threads|arbiter|hle_srv|hle_gsp|hle_errf|unimplemented_svc|spin|bad_call|timer>
+// Usage: test_host <basic|threads|mutex_exit|arbiter|hle_srv|hle_gsp|hle_errf|unimplemented_svc|spin|bad_call|timer>
 #include <cstring>
 #include <fstream>
 
@@ -13,6 +13,7 @@
 #include "host_programs/hle_errf.inc"
 #include "host_programs/hle_gsp.inc"
 #include "host_programs/hle_srv.inc"
+#include "host_programs/mutex_exit.inc"
 #include "host_programs/spin.inc"
 #include "host_programs/timer.inc"
 #include "host_programs/threads.inc"
@@ -47,6 +48,7 @@ int main(int argc, char** argv) {
     std::vector<uint8_t> text;
     if (name == "basic") text = bytes_of(kHostBasicWords, sizeof kHostBasicWords / 4);
     else if (name == "threads") text = bytes_of(kHostThreadsWords, sizeof kHostThreadsWords / 4);
+    else if (name == "mutex_exit") text = bytes_of(kHostMutexExitWords, sizeof kHostMutexExitWords / 4);
     else if (name == "hle_srv") text = bytes_of(kHostHleSrvWords, sizeof kHostHleSrvWords / 4);
     else if (name == "hle_gsp") text = bytes_of(kHostHleGspWords, sizeof kHostHleGspWords / 4);
     else if (name == "hle_errf") text = bytes_of(kHostHleErrfWords, sizeof kHostHleErrfWords / 4);
@@ -101,6 +103,10 @@ int main(int argc, char** argv) {
             CHECK(has(out, "usage:"));
         } else if (name == "threads") {
             rc = run("--timeout 60", out);
+            if (rc != 0) std::fprintf(stderr, "%s\n", out.c_str());
+            CHECK_EQ(rc, 0);
+        } else if (name == "mutex_exit") {
+            rc = run("--timeout 20", out);
             if (rc != 0) std::fprintf(stderr, "%s\n", out.c_str());
             CHECK_EQ(rc, 0);
         } else if (name == "hle_srv") {
