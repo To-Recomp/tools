@@ -34,8 +34,8 @@ uint64_t pair64(uint32_t lo, uint32_t hi) { return uint64_t(hi) << 32 | lo; }
 
 }  // namespace
 
-Kernel::Kernel(rt::System& sys, const arm11::Executable& exe, const rt::Program& program)
-    : sys_(sys), exe_(exe), prog_(program), start_(std::chrono::steady_clock::now()) {
+Kernel::Kernel(rt::System& sys, const arm11::Executable& exe, const rt::Program& program, bool lenient)
+    : sys_(sys), exe_(exe), prog_(program), lenient_(lenient), start_(std::chrono::steady_clock::now()) {
     install();
 }
 
@@ -159,7 +159,8 @@ bool Kernel::signaled(const KObject& o, uint32_t tid, uint64_t snapshot) const {
         case KObject::Semaphore: return o.count > 0;
         case KObject::Event: return o.reset == 2 ? o.pulse_gen != snapshot : o.signaled;
         case KObject::Thread: return o.finished;
-        case KObject::Session: return false;
+        case KObject::Session:
+        case KObject::Arbiter: return false;
     }
     return false;
 }
@@ -307,6 +308,56 @@ void Kernel::svc_wait_n(Cpu& c) {
     c.r[1] = uint32_t(idx);
 }
 
+// ArbitrateAddress(arbiter r0, address r1, type r2, value r3, timeout ns r4:r5). Types: 0 signal (wake `value` waiters, -1 = all),
+// 1 wait if the word is less than value, 2 decrement the word and wait if it was less than value, 3 and 4 the same with a timeout.
+void Kernel::svc_arbitrate_address(Cpu& c) {
+    auto arb = get(c.r[0]);
+    if (!arb || arb->type != KObject::Arbiter) { c.r[0] = kResultBadHandle; return; }
+    const uint32_t addr = c.r[1], type = c.r[2];
+    const int32_t value = int32_t(c.r[3]);
+    if (type > 4) { c.r[0] = kResultBadEnum; return; }
+    if (addr & 3) { c.r[0] = kResultMisaligned; return; }
+    std::unique_lock<std::mutex> lk(mu_);
+    if (type == 0) {
+        int32_t n = value;
+        for (auto& w : arb->waiters)
+            if (w->addr == addr && !w->woken && n != 0) {
+                w->woken = true;
+                n--;
+            }
+        cv_.notify_all();
+        c.r[0] = kResultSuccess;
+        return;
+    }
+    uint32_t word;
+    if (!sys_.mem.read(addr, &word, 4)) { c.r[0] = kResultBadAddress; return; }
+    if (int32_t(word) >= value) { c.r[0] = kResultSuccess; return; }  // nothing to wait for
+    if (type == 2 || type == 4) {
+        const uint32_t dec = word - 1;
+        sys_.mem.write(addr, &dec, 4);
+    }
+    auto me = std::make_shared<KObject::Waiter>(KObject::Waiter{addr, false});
+    arb->waiters.push_back(me);
+    const bool forever = type < 3;
+    const int64_t ns = int64_t(pair64(c.r[4], c.r[5]));
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::nanoseconds(ns < 0 ? 0 : ns);
+    uint32_t result = kResultSuccess;
+    for (;;) {
+        if (sys_.stop) {
+            arb->waiters.erase(std::remove(arb->waiters.begin(), arb->waiters.end(), me), arb->waiters.end());
+            throw rt::ProcessExit{124};
+        }
+        if (me->woken) break;
+        const auto now = std::chrono::steady_clock::now();
+        if (!forever && now >= deadline) { result = kResultTimeout; break; }
+        auto until = now + std::chrono::milliseconds(20);
+        if (!forever && deadline < until) until = deadline;
+        cv_.wait_until(lk, until);
+    }
+    arb->waiters.erase(std::remove(arb->waiters.begin(), arb->waiters.end(), me), arb->waiters.end());
+    c.r[0] = result;
+}
+
 void Kernel::log_ipc(Cpu& c, const std::string& service, const char* what) {
     uint32_t cmd[16] = {};
     sys_.mem.read(c.tls + 0x80, cmd, sizeof cmd);
@@ -366,7 +417,14 @@ void Kernel::svc_send_sync_request(Cpu& c) {
 void Kernel::install() {
     auto& h = sys_.svc_handlers;
     for (unsigned i = 0; i < 256; i++)
-        h[i] = [i](Cpu& c, uint32_t) { rt::fault(c, "svc 0x%02x (%s) is not implemented: r0=%08x r1=%08x r2=%08x r3=%08x r4=%08x", i, svc_name(i), c.r[0], c.r[1], c.r[2], c.r[3], c.r[4]); };
+        h[i] = [this, i](Cpu& c, uint32_t) {
+            if (lenient_) {  // --lenient: report it, answer with an error and let the title decide
+                log(sys_, "svc 0x%02x (%s) is not implemented (answered with an error): r0=%08x r1=%08x r2=%08x r3=%08x r4=%08x", i, svc_name(i), c.r[0], c.r[1], c.r[2], c.r[3], c.r[4]);
+                c.r[0] = kResultBadEnum;
+                return;
+            }
+            rt::fault(c, "svc 0x%02x (%s) is not implemented: r0=%08x r1=%08x r2=%08x r3=%08x r4=%08x", i, svc_name(i), c.r[0], c.r[1], c.r[2], c.r[3], c.r[4]);
+        };
 
     h[0x01] = [this](Cpu& c, uint32_t) { svc_control_memory(c); };
     h[0x02] = [this](Cpu& c, uint32_t) { svc_query_memory(c); };
@@ -438,6 +496,11 @@ void Kernel::install() {
         o->signaled = false;
         c.r[0] = kResultSuccess;
     };
+    h[0x21] = [this](Cpu& c, uint32_t) {  // CreateAddressArbiter
+        c.r[1] = add(std::make_shared<KObject>(KObject::Arbiter));
+        c.r[0] = kResultSuccess;
+    };
+    h[0x22] = [this](Cpu& c, uint32_t) { svc_arbitrate_address(c); };
     h[0x23] = [this](Cpu& c, uint32_t) {  // CloseHandle
         std::lock_guard<std::mutex> g(mu_);
         c.r[0] = handles_.erase(c.r[0]) ? kResultSuccess : kResultBadHandle;

@@ -355,7 +355,33 @@ int main() {
         CHECK(c.lr_calls.count(kBase + 8));
     }
 
-    // 15. Stats on an empty image and without executable segment do not crash.
+    // 15. A static constructor list: a loop calling [Rb] + Rb for each word between two PC-relative bounds. The constructors are
+    // reachable only through the table.
+    {
+        Prog p;
+        const uint32_t f1 = kBase + 0x100, f2 = kBase + 0x140, table = kBase + 0x40;
+        p.code(kBase, {0xE92D4070 /* push {r4-r6, lr} */, ldr_lit(4, kBase + 4, kBase + 0x38), 0xE08F4004 /* add r4, pc, r4 */,
+                       ldr_lit(5, kBase + 0xC, kBase + 0x3C), 0xE08F5005 /* add r5, pc, r5 */, b(kBase + 0x14, kBase + 0x2C),
+                       0xE5940000 /* ldr r0, [r4] */, 0xE28FE004 /* add lr, pc, #4 */, 0xE0800004 /* add r0, r0, r4 */,
+                       0xE1A0F000 /* mov pc, r0 */, 0xE2844004 /* add r4, r4, #4 */, 0xE1540005 /* cmp r4, r5 */,
+                       b(kBase + 0x30, kBase + 0x18, 0x1), 0xE8BD8070 /* pop {r4-r6, pc} */});
+        p.put32(kBase + 0x38, table - (kBase + 8 + 8));       // add r4,pc,r4 is at +8: pc = +16
+        p.put32(kBase + 0x3C, table + 8 - (kBase + 0x10 + 8));  // two entries
+        p.put32(table, f1 - table);
+        p.put32(table + 4, f2 - (table + 4));
+        p.code(f1, {0xE3A00001 /* mov r0, #1 */, kBxLr});
+        p.code(f2, {0xE3A00002 /* mov r0, #2 */, kBxLr});
+        Analysis a = analyze(p.img);
+        CHECK(origin_is(a, f1, Origin::InitTable));
+        CHECK(origin_is(a, f2, Origin::InitTable));
+        CHECK_EQ(a.functions.size(), size_t(3));
+        CHECK(a.state_at(table) == Analysis::Data && a.state_at(table + 4) == Analysis::Data);
+        CHECK(a.lr_calls.count(kBase + 0x24));
+        // with data pointers switched off nothing is guessed
+        CHECK_EQ(analyze(p.img, Options{true, false, true}).functions.size(), size_t(1));
+    }
+
+    // 16. Stats on an empty image and without executable segment do not crash.
     {
         Image none;
         Analysis a = analyze(none);

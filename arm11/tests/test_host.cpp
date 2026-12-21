@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // 3ds-run end to end: a program assembled from host_programs/<name>.s is wrapped in a synthetic NCCH, arm11-gen turns it into C++,
 // the host compiler builds it with the 3ds-run host library, and the resulting 3ds-run is started on the image.
-// Usage: test_host <basic|threads|services|unimplemented_svc|spin|bad_call>
+// Usage: test_host <basic|threads|arbiter|services|unimplemented_svc|spin|bad_call>
 #include <cstring>
 #include <fstream>
 
 #include "check.hpp"
 #include "e2e.hpp"
+#include "host_programs/arbiter.inc"
 #include "host_programs/bad_call.inc"
 #include "host_programs/basic.inc"
 #include "host_programs/services.inc"
@@ -46,6 +47,7 @@ int main(int argc, char** argv) {
     else if (name == "services") text = bytes_of(kHostServicesWords, sizeof kHostServicesWords / 4);
     else if (name == "unimplemented_svc") text = bytes_of(kHostUnimplementedSvcWords, sizeof kHostUnimplementedSvcWords / 4);
     else if (name == "spin") text = bytes_of(kHostSpinWords, sizeof kHostSpinWords / 4);
+    else if (name == "arbiter") text = bytes_of(kHostArbiterWords, sizeof kHostArbiterWords / 4);
     else if (name == "bad_call") text = bytes_of(kHostBadCallWords, sizeof kHostBadCallWords / 4);
     else return 2;
 
@@ -106,6 +108,13 @@ int main(int argc, char** argv) {
             rc = run("--timeout 20", out);
             CHECK_EQ(rc, 70);
             CHECK(has(out, "svc 0x11 (GetCurrentProcessorNumber) is not implemented"));
+            rc = run("--timeout 20 --lenient", out);  // answered with an error, the program goes on and exits 0
+            CHECK_EQ(rc, 0);
+            CHECK(has(out, "svc 0x11 (GetCurrentProcessorNumber) is not implemented (answered with an error)"));
+        } else if (name == "arbiter") {
+            rc = run("--timeout 30", out);
+            if (rc != 0) std::fprintf(stderr, "%s\n", out.c_str());
+            CHECK_EQ(rc, 0);
         } else if (name == "spin") {
             rc = run("--timeout 1", out);
             CHECK_EQ(rc, 124);

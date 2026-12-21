@@ -8,7 +8,7 @@
 namespace arm11 {
 
 const char* origin_name(Origin o) {
-    static const char* n[] = {"entry", "call", "literal-pool", "data-pointer", "prologue-scan"};
+    static const char* n[] = {"entry", "call", "literal-pool", "data-pointer", "prologue-scan", "init-table"};
     return n[unsigned(o)];
 }
 
@@ -150,6 +150,7 @@ public:
             A_.rejects.clear();
             if (opt_.pool_pointers) changed |= try_candidates(pool_cands_, Origin::LiteralPool, true);
             if (opt_.data_pointers) changed |= try_data_candidates();
+            if (opt_.data_pointers) changed |= init_tables();
             if (opt_.prologue_scan) changed |= prologue_scan();
         }
     }
@@ -162,7 +163,8 @@ private:
     uint32_t base_ = 0, size_ = 0;
     std::vector<uint32_t> pool_cands_;  // function pointer values, thumb bit included
     std::vector<std::pair<uint32_t, uint32_t>> data_cands_;  // (value, address of the word)
-    std::set<uint32_t> pool_seen_, data_seen_;
+    std::set<uint32_t> pool_seen_, data_seen_, init_seen_;
+    std::vector<uint32_t> init_cands_;  // function pointers (thumb bit included) from position-relative init tables
 
     bool in_text(uint32_t a, uint32_t n) const { return a >= base_ && a - base_ <= size_ && n <= size_ - (a - base_); }
     uint8_t& st(uint32_t a) { return A_.state[(a - base_) / 2]; }
@@ -573,6 +575,64 @@ private:
                 if (data_seen_.insert(v).second) data_cands_.emplace_back(v, r.base + uint32_t(o));
             }
         }
+    }
+
+    // Static constructor lists: a loop that calls `[Rb] + Rb` for every word between two PC-relative bounds,
+    //     ldr Rt,[Rb]; add lr,pc,#4; add Rt,Rt,Rb; mov pc,Rt; add Rb,Rb,#4; cmp Rb,Rc; bne loop
+    // with Rb = pc + literal and Rc = pc + literal set up before the loop. Each word is the offset of a function from the word itself.
+    bool init_tables() {
+        bool changed = false;
+        auto arm_at = [&](uint32_t a, Insn& out) { return in_text(a, 4) && st(a) == State::ArmHead && fetch(a, false, out) && out.valid(); };
+        // `add Rd,pc,Rx` with `ldr Rx,[pc,#n]` shortly before: the address pc + literal, 0 when the shape is not found
+        auto pc_relative_base = [&](uint32_t from, uint8_t rd) -> uint32_t {
+            for (uint32_t k = 4; k <= 64; k += 4) {
+                Insn add;
+                if (from < base_ + k || !arm_at(from - k, add)) return 0;
+                if (add.op != Op::Add || add.rd != rd || add.rn != kPc || add.op2 != Opnd::Reg || add.shift != Shift::Lsl || add.shamt != 0 || add.s) continue;
+                for (uint32_t j = 4; j <= 16; j += 4) {
+                    Insn ld;
+                    uint32_t lit = 0;
+                    if (from - k < base_ + j || !arm_at(from - k - j, ld)) return 0;
+                    if (ld.op == Op::Ldr && ld.rd == add.rm && ld.has_lit && img_.read32(ld.lit, lit)) return add.addr + 8 + lit;
+                }
+                return 0;
+            }
+            return 0;
+        };
+        for (uint32_t a = base_; a + 16 <= base_ + size_; a += 4) {
+            if (st(a) != State::ArmHead) continue;
+            Insn i0, i1, i2, i3, inc, cmp;
+            if (!arm_at(a, i0) || !arm_at(a + 4, i1) || !arm_at(a + 8, i2) || !arm_at(a + 12, i3)) continue;
+            if (i0.op != Op::Ldr || i0.op2 != Opnd::Imm || i0.imm != 0 || !i0.pre || i0.wb || i0.rd == kPc || i0.rn == kPc || i0.conditional()) continue;
+            const uint8_t rt = i0.rd, rb = i0.rn;
+            auto is_lr = [&](const Insn& x) { return x.op == Op::Add && x.rd == kLr && x.has_lit && x.lit == a + 16; };
+            auto is_add = [&](const Insn& x) { return x.op == Op::Add && x.rd == rt && x.rn == rt && x.op2 == Opnd::Reg && x.rm == rb && x.shift == Shift::Lsl && x.shamt == 0 && !x.s; };
+            if (!((is_lr(i1) && is_add(i2)) || (is_add(i1) && is_lr(i2)))) continue;
+            if (i3.op != Op::Mov || i3.rd != kPc || i3.op2 != Opnd::Reg || i3.rm != rt || i3.shift != Shift::Lsl || i3.shamt != 0 || i3.conditional()) continue;
+            // the loop bound: cmp Rb,Rc within the next three instructions
+            uint8_t rc = 0xFF;
+            for (uint32_t k = 16; k <= 28; k += 4)
+                if (arm_at(a + k, cmp) && cmp.op == Op::Cmp && cmp.rn == rb && cmp.op2 == Opnd::Reg && cmp.shamt == 0) {
+                    rc = cmp.rm;
+                    break;
+                }
+            if (rc == 0xFF) continue;
+            const uint32_t start = pc_relative_base(a, rb), end = pc_relative_base(a, rc);
+            if (!start || !end || end <= start || (end - start) % 4 || (end - start) / 4 > 100000) continue;
+            if (!init_seen_.insert(start).second) continue;
+            for (uint32_t e = start; e < end; e += 4) {
+                uint32_t w;
+                if (!img_.read32(e, w)) break;
+                const uint32_t target = e + w;
+                if (in_text(target & ~1u, 2)) init_cands_.push_back(target);
+                Txn t;
+                mark_data(t, e, 4);
+                commit(t);
+            }
+            changed = true;
+        }
+        for (size_t k = 0; k < init_cands_.size(); k++) changed |= try_function(init_cands_[k], Origin::InitTable, false);
+        return changed;
     }
 
     bool prologue_scan() {

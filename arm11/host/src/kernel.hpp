@@ -26,7 +26,7 @@ constexpr uint32_t kResultBadAddress = 0xE0E01BF5;
 constexpr uint32_t kHandleCurrentThread = 0xFFFF8000, kHandleCurrentProcess = 0xFFFF8001;
 
 struct KObject {
-    enum Type { Mutex, Semaphore, Event, Thread, Session } type;
+    enum Type { Mutex, Semaphore, Event, Thread, Session, Arbiter } type;
     std::string name;
     // mutex
     uint32_t owner = 0, lock_count = 0;
@@ -36,6 +36,12 @@ struct KObject {
     int reset = 0;
     bool signaled = false;
     uint64_t pulse_gen = 0;
+    // address arbiter: threads waiting, in arrival order
+    struct Waiter {
+        uint32_t addr;
+        bool woken;
+    };
+    std::vector<std::shared_ptr<Waiter>> waiters;
     // thread
     uint32_t thread_id = 0;
     bool finished = false;
@@ -44,7 +50,7 @@ struct KObject {
 
 class Kernel {
 public:
-    Kernel(arm11rt::System& sys, const arm11::Executable& exe, const arm11rt::Program& program);
+    Kernel(arm11rt::System& sys, const arm11::Executable& exe, const arm11rt::Program& program, bool lenient = false);
     // Maps the process: image segments, stack, TLS of the main thread, configuration pages. Returns false with a message on failure.
     bool setup_process(std::string& err);
     // Starts the main thread at the entry point.
@@ -56,6 +62,7 @@ private:
     arm11rt::System& sys_;
     const arm11::Executable& exe_;
     const arm11rt::Program& prog_;
+    bool lenient_;  // an unimplemented SVC is logged and answered with an error instead of stopping the process
 
     std::mutex mu_;
     std::condition_variable cv_;
@@ -90,6 +97,7 @@ private:
     void svc_wait_n(arm11rt::Cpu& c);
     void svc_connect_to_port(arm11rt::Cpu& c);
     void svc_send_sync_request(arm11rt::Cpu& c);
+    void svc_arbitrate_address(arm11rt::Cpu& c);
     void log_ipc(arm11rt::Cpu& c, const std::string& service, const char* what);
 };
 

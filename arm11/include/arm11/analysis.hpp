@@ -19,6 +19,7 @@ enum class Origin : uint8_t {
     LiteralPool,  // word in a literal pool (LDR Rd,[PC,#n]) or ADR result pointing at a prologue
     DataPointer,  // word in ro/data pointing at a prologue (vtables, callback tables)
     PrologueScan, // unreached code starting with a push of LR
+    InitTable,    // entry of a table of position-relative code offsets called in a loop (static constructors)
     Count
 };
 const char* origin_name(Origin o);

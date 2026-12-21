@@ -6,7 +6,7 @@
 
 namespace arm11host {
 
-// 3ds-run <image> [--partition N] [--trace] [--timeout SECONDS]
+// 3ds-run <image> [--partition N] [--trace] [--lenient] [--timeout SECONDS]
 // Exit status: the process exit code from svcExitProcess; 124 on timeout; 70 on a guest fault; 2 on usage or load errors.
 int run(int argc, char** argv, const arm11rt::Program& program);
 
