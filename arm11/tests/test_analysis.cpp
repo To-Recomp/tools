@@ -335,6 +335,21 @@ int main() {
         CHECK(find(n, kBase + 0x10) == nullptr);
     }
 
+    // 12d. Offset table: `add r6,pc,#n; ldr r7,[r6,r12,lsl #2]; add pc,r6,r7` with signed offsets from the table; every landing point is a function.
+    {
+        Prog p;
+        const uint32_t mov1 = 0xE3A00001;
+        p.code(kBase, {0xE28F6078, 0xE796710C, 0xE086F007});
+        p.code(kBase + 0x80, {0x80, 0x88, 0x7FFFFFFF});
+        p.code(kBase + 0x100, {mov1, kBxLr});
+        p.code(kBase + 0x108, {mov1, kBxLr});
+        Analysis a = analyze(p.img);
+        CHECK(origin_is(a, kBase + 0x100, Origin::OffsetTable));
+        CHECK(origin_is(a, kBase + 0x108, Origin::OffsetTable));
+        Analysis n = analyze(p.img, Options{true, false, true});
+        CHECK(find(n, kBase + 0x100) == nullptr);
+    }
+
     // 12c. Gap pointer: an unreached word in the executable segment holding the address of unreached code (a function pointer cell).
     {
         Prog p;
