@@ -124,6 +124,20 @@ pop_frame:
     add r0, r0, #7
     pop {pc}
 
+@ LR computed in two steps (add lr, pc, #n; add lr, lr, #m) to the code after a dispatch to a function that returns there: r0 = twice(r0) + 100
+.globl lr_two_steps
+lr_two_steps:
+    push {lr}
+    add lr, pc, #4
+    add lr, lr, #16
+    mov pc, r1
+    nop
+    nop
+    nop
+    nop
+    add r0, r0, #100
+    pop {pc}
+
 @ the LR idiom: mov lr, pc; then an indirect branch is a call, and execution continues after it
 .globl lr_idiom_reg
 lr_idiom_reg:

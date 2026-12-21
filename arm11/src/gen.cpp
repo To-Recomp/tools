@@ -125,7 +125,7 @@ public:
 
     // One C++ function for a group of functions, with architectural control flow: PC and LR are values, every instruction of the group is
     // a label, calls inside the group are jumps, returns and indirect branches jump to `np` through a switch over all addresses.
-    // Leaving the region: `np` equals the return address of the C++ caller (return), or a function outside (it runs as a tail transfer
+    // Leaving the region: `np` equals the return address of the C++ caller (return), or a function outside (it runs with the current LR as its return address
     // and the region goes on where it returned to, Cpu::rv).
     std::string region(const std::vector<const Function*>& group, unsigned id, uint64_t& count) {
         nodes_.clear();
@@ -153,7 +153,7 @@ public:
         for (const auto& kv : nodes_) out += S("        case %s: goto L%08x;\n", hex(kv.first | (kv.second.thumb ? 1u : 0u)).c_str(), kv.first);
         out += "        default: break;\n    }\n";
         out += "    if (np == c.ra[c.depth - 1]) {\n        c.rv = np;\n        return;\n    }\n";
-        out += "    tail_key(c, np);\n    np = c.rv;\n    goto Ldispatch;\n}\n\n";
+        out += "    icall_key(c, np);\n    np = c.rv;\n    goto Ldispatch;\n}\n\n";
         for (const Function* f : group)
             out += S("void %s(Cpu& c) {\n    enter(c, %s);\n    rg_%04u(c, %s);\n}\n\n", fn_name(f->addr, f->thumb).c_str(), hex(f->addr).c_str(), id, hex(f->addr).c_str());
         st_.regions++;
@@ -286,7 +286,7 @@ private:
         switch (n.kind) {
             case Node::Stub: return S("    fell_off(c, %s, \"%s\");\n", hex(at).c_str(), n.msg.c_str());
             case Node::FnTail:
-                if (region_) return S("    tail_key(c, %s);\n    np = c.rv;\n    goto Ldispatch;\n", hex(n.target | (n.thumb ? 1u : 0u)).c_str());
+                if (region_) return S("    icall_key(c, %s);\n    np = c.rv;\n    goto Ldispatch;\n", hex(n.target | (n.thumb ? 1u : 0u)).c_str());
                 return S("    %s(c);\n    return;\n", fn_name(n.target, n.thumb).c_str());
             case Node::Code: break;
         }

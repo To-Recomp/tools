@@ -69,6 +69,7 @@ void check_programs(e2e::Program& p, bool pc_tracking) {
     expect_r0("lr_pair", "r0=5 r1=0", 106);
     expect_r0("lr_pair", "r0=5 r1=1", 107);
     expect_r0("lr_far", "r0=5 r1=" + twice, 110);
+    expect_r0("lr_two_steps", "r0=5 r1=" + twice, 110);
     expect_r0("lr_shared", "r0=5 r1=0", 106);
     expect_r0("lr_shared", "r0=5 r1=1", 115);
     expect_r0("lr_shared_tail", "r0=5 r1=0 r2=" + twice, 106);

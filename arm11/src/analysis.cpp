@@ -66,6 +66,7 @@ bool sets_flags(const Insn& i) {
 // The address `mov lr,pc` / `add lr,pc,#n` put in LR before a branch (0: none). Usually the address after the branch (a call); otherwise
 // code elsewhere in the function that shared code returns to through LR (`add lr,pc,#4; beq A; bne B`, `add lr,pc,#0x1c; ldr ..; add pc,..`).
 uint32_t return_address_set(const std::vector<Insn>& ring) {
+    uint32_t extra = 0;  // `add lr,lr,#n` after the write that made LR a code address
     for (size_t k = ring.size() - 1; k-- > 0;) {
         const Insn& i = ring[k];
         if (i.flow == Flow::Call || i.flow == Flow::IndirectCall) return 0;  // a call overwrote LR
@@ -74,8 +75,12 @@ uint32_t return_address_set(const std::vector<Insn>& ring) {
             case Op::Cmp: case Op::Cmn: case Op::Tst: case Op::Teq: case Op::Str: case Op::Strb: case Op::Strh: case Op::Stm: continue;
             default: break;
         }
-        if (i.op == Op::Mov && i.op2 == Opnd::Reg && i.rm == kPc && i.shift == Shift::Lsl && i.shamt == 0) return i.addr + 8;
-        if (i.op == Op::Add && i.has_lit) return i.lit;
+        if ((i.op == Op::Add || i.op == Op::Sub) && i.rn == kLr && i.op2 == Opnd::Imm && !i.s && !i.conditional()) {
+            extra += i.op == Op::Add ? i.imm : 0u - i.imm;
+            continue;
+        }
+        if (i.op == Op::Mov && i.op2 == Opnd::Reg && i.rm == kPc && i.shift == Shift::Lsl && i.shamt == 0) return i.addr + 8 + extra;
+        if (i.op == Op::Add && i.has_lit) return i.lit + extra;
         return 0;
     }
     return 0;
