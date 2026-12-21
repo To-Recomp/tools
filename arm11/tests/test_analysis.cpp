@@ -492,6 +492,25 @@ int main() {
         CHECK(analyze(r.img).lr_conts.empty());
     }
 
+    // 16c. A function whose last instructions set LR to code of its own and then run into another function's entry: the setting
+    // instruction owns the continuation (the next function returns there). Without the write nothing is recorded.
+    {
+        Prog p;
+        const uint32_t F = kBase + 0x40, G = F + 8, cont = F + 0x10;
+        p.code(kBase, {kPushLr, bl(kBase + 4, F), bl(kBase + 8, G), kPopPc});
+        p.code(F, {0xE28FE008 /* add lr, pc, #8 */, 0xE1A00000 /* nop */});
+        p.code(G, {0xE1A01001 /* mov r1, r1 */, 0xE1A02002, 0xE2800001 /* add r0, r0, #1 (cont) */, kBxLr});
+        Analysis a = analyze(p.img);
+        CHECK_EQ(a.lr_conts.count(F), size_t(1));
+        if (a.lr_conts.count(F)) CHECK_EQ(a.lr_conts.at(F), cont);
+        CHECK(find(a, F) != nullptr && find(a, G) != nullptr);
+        Prog q;
+        q.code(kBase, {kPushLr, bl(kBase + 4, F), bl(kBase + 8, G), kPopPc});
+        q.code(F, {0xE1A00000, 0xE1A00000});
+        q.code(G, {0xE1A01001, 0xE1A02002, 0xE2800001, kBxLr});
+        CHECK(analyze(q.img).lr_conts.empty());
+    }
+
     // 17. Stats on an empty image and without executable segment do not crash.
     {
         Image none;

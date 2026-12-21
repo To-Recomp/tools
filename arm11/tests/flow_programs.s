@@ -138,6 +138,19 @@ lr_two_steps:
     add r0, r0, #100
     pop {pc}
 
+@ the code that sets LR runs into the entry of the next function, which returns to code after it: r0 = r0 + 7 + 100
+.globl lr_fall
+lr_fall:
+    push {lr}
+    add lr, pc, #8
+.globl lr_fall_g
+lr_fall_g:
+    add r0, r0, #7
+    mov pc, lr
+    nop
+    add r0, r0, #100
+    pop {pc}
+
 @ the LR idiom: mov lr, pc; then an indirect branch is a call, and execution continues after it
 .globl lr_idiom_reg
 lr_idiom_reg:
