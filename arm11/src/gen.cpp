@@ -329,11 +329,11 @@ private:
     // A return to `value`. The function returns to its C++ caller, unless LR holds an address inside the function (shared code reached
     // with LR set by `add lr,pc,#n`): then execution goes on there.
     std::string ret(const std::string& value) {
-        if (conts_.empty()) return "return;\n";
+        if (conts_.empty()) return S("c.rv = %s;\nreturn;\n", value.c_str());
         std::string s = S("{\nuint32_t rt = %s;\nif (rt != c.ra[c.depth - 1]) {\nswitch (rt) {\n", value.c_str());
         for (uint32_t a : conts_)
             if (nodes_.count(a)) s += S("case %s: goto %s;\n", hex(a).c_str(), label(a).c_str());
-        s += "default: break;\n}\n}\n}\nreturn;\n";
+        s += "default: break;\n}\n}\nc.rv = rt;\nreturn;\n}\n";
         return s;
     }
 
@@ -341,7 +341,7 @@ private:
     // that LR may be one of them, so the return after the target is a return to the LR the transfer started with.
     std::string tail(const std::string& call) {
         if (conts_.empty()) return call + "return;\n";
-        return "{\nuint32_t lrv = c.r[14];\n" + call + ret("lrv") + "}\n";
+        return "{\n" + call + ret("c.rv") + "}\n";
     }
 
     // Indirect transfer of control to `value`. interwork: bit 0 selects the state (BX, LDR/LDM to PC); otherwise the state is kept.
@@ -383,7 +383,7 @@ private:
                 s += "switch (t) {\n" + cases + "default: break;\n}\n";
             }
         }
-        s += "if (is_return(c, t)) return;\n";
+        s += "if (is_return(c, t)) {\nc.rv = t;\nreturn;\n}\n";
         s += tail(S("tail_key(c, t);\n"));
         return s;
     }
@@ -598,8 +598,8 @@ private:
                 return;
             }
             const char* fn = in.op == Op::Ldr ? "ld32" : in.op == Op::Ldrb ? "ld8" : in.op == Op::Ldrh ? "ld16" : in.op == Op::Ldrsb ? "ld8s" : "ld16s";
-            const bool ret = in.rd == kPc && in.flow == Flow::Return;  // the loaded return address is not needed: the C++ call returns
-            code += ret && conts_.empty() ? S("(void)%s(c, a);\n", fn) : S("uint32_t v = %s(c, a);\n", fn);
+            const bool ret = in.rd == kPc && in.flow == Flow::Return;
+            code += S("uint32_t v = %s(c, a);\n", fn);
             wb();
             if (in.rd == kPc) {
                 if (ret) {
@@ -650,7 +650,7 @@ private:
             const std::string at = k ? S("a + %u", 4 * k) : "a";
             if (load) {
                 if (i == kPc) {
-                    code += in.flow == Flow::Return && conts_.empty() ? S("(void)ld32(c, %s);\n", at.c_str()) : S("uint32_t v = ld32(c, %s);\n", at.c_str());
+                    code += S("uint32_t v = ld32(c, %s);\n", at.c_str());
                     pc_loaded = true;
                 } else {
                     code += S("c.r[%u] = ld32(c, %s);\n", i, at.c_str());

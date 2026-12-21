@@ -103,6 +103,27 @@ lr_shared_tail:
 .Lshared_tail:
     mov pc, r2
 
+@ shared code that tail-jumps to a function popping the frame it pushed: r0 = (r1 == 0 ? r0 + 1 : r0 + 7) + 100
+.globl lr_pop_cont
+lr_pop_cont:
+    push {lr}
+    cmp r1, #0
+    add lr, pc, #12
+    bne .Lpop_shared
+    add r0, r0, #1
+    nop
+    nop
+    add r0, r0, #100
+    pop {pc}
+.Lpop_shared:
+    push {lr}
+    mov pc, r2
+
+.globl pop_frame
+pop_frame:
+    add r0, r0, #7
+    pop {pc}
+
 @ the LR idiom: mov lr, pc; then an indirect branch is a call, and execution continues after it
 .globl lr_idiom_reg
 lr_idiom_reg:
