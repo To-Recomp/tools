@@ -671,7 +671,7 @@ private:
     // the analysis already reached.
     bool offset_table_scan() {
         bool changed = false;
-        for (uint32_t a = base_ + 24; a + 4 <= base_ + size_; a += 4) {
+        for (uint32_t a = base_; a + 4 <= base_ + size_; a += 4) {
             if (A_.state[(a - base_) / 2] != State::ArmHead || offset_seen_.count(a)) continue;
             Insn br;
             if (!fetch(a, false, br) || br.op != Op::Add || br.rd != kPc || br.cond != kCondAl || br.op2 != Opnd::Reg || br.shift != Shift::Lsl || br.shamt != 0) continue;
