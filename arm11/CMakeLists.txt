@@ -10,7 +10,7 @@ endif()
 
 add_library(arm11 STATIC
   src/source.cpp src/sha256.cpp src/lzback.cpp src/container.cpp
-  src/arm.cpp src/thumb.cpp src/disasm.cpp src/analysis.cpp)
+  src/arm.cpp src/thumb.cpp src/disasm.cpp src/analysis.cpp src/gen.cpp)
 target_include_directories(arm11 PUBLIC include)
 target_include_directories(arm11 PRIVATE src)
 if(MSVC)
@@ -21,6 +21,22 @@ endif()
 
 add_executable(arm11-analyze src/main.cpp)
 target_link_libraries(arm11-analyze PRIVATE arm11)
+add_executable(arm11-gen src/gen_main.cpp)
+target_link_libraries(arm11-gen PRIVATE arm11)
+
+# Runtime of the generated code (CPU state, memory map, dispatcher, instruction semantics) and the 3ds-run host (SVCs, process setup).
+# The 3ds-run executable itself is built by the CMake project arm11-gen writes next to the generated sources.
+find_package(Threads REQUIRED)
+add_library(arm11rt STATIC runtime/memory.cpp runtime/runtime.cpp)
+target_include_directories(arm11rt PUBLIC include)
+target_link_libraries(arm11rt PUBLIC Threads::Threads)
+add_library(arm11host STATIC host/src/host.cpp host/src/kernel.cpp host/src/svc_names.cpp)
+target_include_directories(arm11host PUBLIC host/include)
+target_link_libraries(arm11host PUBLIC arm11rt arm11)
+if(NOT MSVC)
+  target_compile_options(arm11rt PRIVATE -Wall -Wextra)
+  target_compile_options(arm11host PRIVATE -Wall -Wextra)
+endif()
 
 option(ARM11_BUILD_TESTS "Build the tests (synthetic images only)" ON)
 if(ARM11_BUILD_TESTS)

@@ -1,0 +1,500 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#include "kernel.hpp"
+
+#include <algorithm>
+#include <cinttypes>
+#include <cstdarg>
+#include <cstdio>
+#include <cstring>
+
+#include "arm11host/host.hpp"
+
+namespace arm11host {
+
+using arm11rt::Cpu;
+namespace rt = arm11rt;
+
+namespace {
+
+constexpr uint64_t kSystemTickHz = 268111856;  // ARM11 clock of the 3DS
+
+void log(rt::System& sys, const char* fmt, ...) __attribute__((format(printf, 2, 3)));
+void log(rt::System& sys, const char* fmt, ...) {
+    char buf[1024];
+    va_list ap;
+    va_start(ap, fmt);
+    std::vsnprintf(buf, sizeof buf, fmt, ap);
+    va_end(ap);
+    std::lock_guard<std::mutex> g(sys.log_mu);
+    std::fprintf(stderr, "3ds-run: %s\n", buf);
+    std::fflush(stderr);
+}
+
+uint64_t pair64(uint32_t lo, uint32_t hi) { return uint64_t(hi) << 32 | lo; }
+
+}  // namespace
+
+Kernel::Kernel(rt::System& sys, const arm11::Executable& exe, const rt::Program& program)
+    : sys_(sys), exe_(exe), prog_(program), start_(std::chrono::steady_clock::now()) {
+    install();
+}
+
+// ---- process setup ------------------------------------------------------------------------------------------------------
+
+bool Kernel::setup_process(std::string& err) {
+    for (const arm11::Region& r : exe_.image.regions) {
+        const uint8_t perm = uint8_t(rt::PermR | (r.write ? rt::PermW : 0) | (r.exec ? rt::PermX : 0));
+        if (!sys_.mem.map(r.base, uint32_t(r.bytes.size()), perm, 4) || !sys_.mem.write(r.base, r.bytes.data(), uint32_t(r.bytes.size()))) {
+            err = "cannot map the " + r.name + " segment at the ExHeader address";
+            return false;
+        }
+    }
+    const uint32_t stack = std::max<uint32_t>((exe_.exheader.stack_size + 0xFFF) & ~0xFFFu, 0x1000);
+    if (!sys_.mem.map(rt::kStackTop - stack, stack, rt::PermR | rt::PermW, 5)) {
+        err = "cannot map the main thread stack";
+        return false;
+    }
+    // kernel configuration memory: all zero except the application memory type and size (64 MiB, the legacy layout)
+    if (!sys_.mem.map(rt::kConfigPage, 0x2000, rt::PermR | rt::PermW, 6)) {
+        err = "cannot map the configuration pages";
+        return false;
+    }
+    const uint32_t appmemalloc = 0x04000000;
+    sys_.mem.write(rt::kConfigPage + 0x40, &appmemalloc, 4);
+    sys_.mem.protect(rt::kConfigPage, 0x1000, rt::PermR);  // read-only for the guest; the shared page stays writable (zeroed)
+    return true;
+}
+
+uint32_t Kernel::tls_for(uint32_t slot) {
+    const uint32_t addr = rt::kTlsBase + slot * rt::kTlsSlot;
+    const uint32_t page = addr & ~(rt::kPageSize - 1);
+    if (!sys_.mem.is_mapped(page)) sys_.mem.map(page, rt::kPageSize, rt::PermR | rt::PermW, 6);
+    return addr;
+}
+
+void Kernel::start_main() {
+    std::lock_guard<std::mutex> g(mu_);
+    auto cpu = std::shared_ptr<Cpu>(sys_.new_cpu(next_thread_id_).release());
+    auto self = std::make_shared<KObject>(KObject::Thread);
+    self->thread_id = next_thread_id_;
+    self->name = "main";
+    thread_objs_[next_thread_id_] = self;
+    cpu->tls = tls_for(next_thread_id_);
+    cpu->r[13] = rt::kStackTop;
+    next_thread_id_++;
+    live_threads_++;
+    threads_.emplace_back(&Kernel::thread_main, this, cpu, prog_.entry, self);
+}
+
+void Kernel::thread_main(std::shared_ptr<Cpu> cpu, uint32_t entry_key, std::shared_ptr<KObject> self) {
+    try {
+        rt::run_function(*cpu, entry_key);
+        if (cpu->thread_id == 0) log(sys_, "the entry function of the main thread returned");
+    } catch (const rt::ThreadExit&) {
+    } catch (const rt::ProcessExit& e) {
+        request_exit(e.code);
+    } catch (const rt::Fault& f) {
+        {
+            std::lock_guard<std::mutex> g(sys_.log_mu);
+            std::fprintf(stderr, "3ds-run: guest fault: %s\n", f.what());
+            std::fflush(stderr);
+        }
+        request_exit(70);
+    } catch (const std::exception& e) {
+        log(sys_, "internal error on guest thread %u: %s", cpu->thread_id, e.what());
+        request_exit(70);
+    }
+    std::lock_guard<std::mutex> g(mu_);
+    self->finished = true;
+    live_threads_--;
+    cv_.notify_all();
+}
+
+void Kernel::request_exit(int code) {
+    std::lock_guard<std::mutex> g(mu_);
+    if (!exit_requested_) {
+        exit_requested_ = true;
+        exit_code_ = code;
+        sys_.stop = true;
+    }
+    cv_.notify_all();
+}
+
+int Kernel::wait(double timeout_s) {
+    std::unique_lock<std::mutex> lk(mu_);
+    auto done = [&] { return exit_requested_ || live_threads_ == 0; };
+    if (timeout_s > 0) {
+        if (!cv_.wait_for(lk, std::chrono::duration<double>(timeout_s), done)) {
+            log(sys_, "timeout after %g s", timeout_s);
+            exit_requested_ = true;
+            exit_code_ = 124;
+            sys_.stop = true;
+            cv_.notify_all();
+        }
+    } else {
+        cv_.wait(lk, done);
+    }
+    return exit_code_;
+}
+
+// ---- handles and waiting ------------------------------------------------------------------------------------------------
+
+std::shared_ptr<KObject> Kernel::get(uint32_t handle) {
+    std::lock_guard<std::mutex> g(mu_);
+    auto it = handles_.find(handle);
+    return it == handles_.end() ? nullptr : it->second;
+}
+
+uint32_t Kernel::add(std::shared_ptr<KObject> o) {
+    std::lock_guard<std::mutex> g(mu_);
+    const uint32_t h = next_handle_;
+    next_handle_ += 4;
+    handles_[h] = std::move(o);
+    return h;
+}
+
+bool Kernel::signaled(const KObject& o, uint32_t tid, uint64_t snapshot) const {
+    switch (o.type) {
+        case KObject::Mutex: return o.lock_count == 0 || o.owner == tid;
+        case KObject::Semaphore: return o.count > 0;
+        case KObject::Event: return o.reset == 2 ? o.pulse_gen != snapshot : o.signaled;
+        case KObject::Thread: return o.finished;
+        case KObject::Session: return false;
+    }
+    return false;
+}
+
+void Kernel::acquire(KObject& o, uint32_t tid) {
+    switch (o.type) {
+        case KObject::Mutex: o.owner = tid, o.lock_count++; break;
+        case KObject::Semaphore: o.count--; break;
+        case KObject::Event: if (o.reset == 0) o.signaled = false; break;
+        default: break;
+    }
+}
+
+uint32_t Kernel::wait_objects(Cpu& c, const std::vector<std::shared_ptr<KObject>>& objs, bool all, int64_t timeout_ns, int32_t& index) {
+    std::unique_lock<std::mutex> lk(mu_);
+    std::vector<uint64_t> snap;
+    for (auto& o : objs) snap.push_back(o->pulse_gen);
+    const bool forever = timeout_ns < 0;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::nanoseconds(forever ? 0 : timeout_ns);
+    for (;;) {
+        if (sys_.stop) throw rt::ProcessExit{124};
+        if (all) {
+            bool ok = true;
+            for (size_t i = 0; i < objs.size(); i++) ok = ok && signaled(*objs[i], c.thread_id, snap[i]);
+            if (ok) {
+                for (auto& o : objs) acquire(*o, c.thread_id);
+                index = int32_t(objs.size()) - 1;
+                return kResultSuccess;
+            }
+        } else {
+            for (size_t i = 0; i < objs.size(); i++)
+                if (signaled(*objs[i], c.thread_id, snap[i])) {
+                    acquire(*objs[i], c.thread_id);
+                    index = int32_t(i);
+                    return kResultSuccess;
+                }
+        }
+        const auto now = std::chrono::steady_clock::now();
+        if (!forever && now >= deadline) return kResultTimeout;
+        auto until = now + std::chrono::milliseconds(20);  // wake regularly to notice a stop request
+        if (!forever && deadline < until) until = deadline;
+        cv_.wait_until(lk, until);
+    }
+}
+
+// ---- SVCs ---------------------------------------------------------------------------------------------------------------
+
+void Kernel::svc_control_memory(Cpu& c) {
+    const uint32_t op = c.r[0], addr0 = c.r[1], size = c.r[3], perm = c.r[4] & 7;
+    const uint32_t kind = op & 0xFF;
+    const bool linear = (op & 0x10000) != 0;
+    const uint32_t len = (size + rt::kPageSize - 1) & ~(rt::kPageSize - 1);
+    c.r[1] = addr0;
+    if (addr0 & (rt::kPageSize - 1)) { c.r[0] = kResultMisaligned; return; }
+    switch (kind) {
+        case 3: {  // commit (allocate)
+            if (!len) { c.r[0] = kResultBadEnum; return; }
+            std::lock_guard<std::mutex> g(mu_);
+            uint32_t a = addr0;
+            uint32_t& cursor = linear ? linear_cursor_ : heap_cursor_;
+            if (!a) a = cursor;
+            if (!sys_.mem.map(a, len, uint8_t(perm), linear ? 7 : 5)) { c.r[0] = sys_.mem.range_free(a, len) ? kResultOutOfMemory : kResultBadAddress; return; }
+            if (a + len > cursor && a >= cursor) cursor = a + len;
+            c.r[0] = kResultSuccess;
+            c.r[1] = a;
+            return;
+        }
+        case 1:  // free
+            if (!sys_.mem.range_mapped(addr0, len)) { c.r[0] = kResultBadAddress; return; }
+            sys_.mem.unmap(addr0, len);
+            c.r[0] = kResultSuccess;
+            return;
+        case 6:  // protect
+            c.r[0] = sys_.mem.protect(addr0, len, uint8_t(perm)) ? kResultSuccess : kResultBadAddress;
+            return;
+        default:
+            log(sys_, "svcControlMemory operation 0x%x (map/unmap of aliases) is not implemented", op);
+            c.r[0] = kResultBadEnum;
+            return;
+    }
+}
+
+void Kernel::svc_query_memory(Cpu& c) {
+    const rt::MemInfo m = sys_.mem.query(c.r[2]);
+    c.r[0] = kResultSuccess;
+    c.r[1] = m.base;
+    c.r[2] = m.size;
+    c.r[3] = m.perm;
+    c.r[4] = m.state;
+    c.r[5] = 0;
+}
+
+void Kernel::svc_create_thread(Cpu& c) {
+    const uint32_t entry = c.r[1], arg = c.r[2], stack_top = c.r[3];
+    std::shared_ptr<KObject> self;
+    std::shared_ptr<Cpu> cpu;
+    uint32_t handle;
+    {
+        std::lock_guard<std::mutex> g(mu_);
+        cpu = std::shared_ptr<Cpu>(sys_.new_cpu(next_thread_id_).release());
+        self = std::make_shared<KObject>(KObject::Thread);
+        self->thread_id = next_thread_id_;
+        thread_objs_[next_thread_id_] = self;
+        cpu->tls = tls_for(next_thread_id_);
+        cpu->r[0] = arg;
+        cpu->r[13] = stack_top;
+        next_thread_id_++;
+        live_threads_++;
+        handle = next_handle_;
+        next_handle_ += 4;
+        handles_[handle] = self;
+        threads_.emplace_back(&Kernel::thread_main, this, cpu, rt::key_of(entry), self);
+    }
+    c.r[0] = kResultSuccess;
+    c.r[1] = handle;
+}
+
+void Kernel::svc_wait1(Cpu& c) {
+    std::shared_ptr<KObject> o;
+    if (c.r[0] == kHandleCurrentThread) {
+        std::lock_guard<std::mutex> g(mu_);
+        o = thread_objs_[c.thread_id];
+    } else {
+        o = get(c.r[0]);
+    }
+    if (!o) { c.r[0] = kResultBadHandle; return; }
+    int32_t idx;
+    c.r[0] = wait_objects(c, {o}, false, int64_t(pair64(c.r[2], c.r[3])), idx);
+}
+
+void Kernel::svc_wait_n(Cpu& c) {
+    const uint32_t handles = c.r[1], count = c.r[2];
+    const bool all = c.r[3] != 0;
+    const int64_t timeout = int64_t(pair64(c.r[0], c.r[4]));
+    std::vector<std::shared_ptr<KObject>> objs;
+    for (uint32_t i = 0; i < count; i++) {
+        uint32_t h;
+        if (!sys_.mem.read(handles + 4 * i, &h, 4)) { c.r[0] = kResultBadAddress; return; }
+        auto o = get(h);
+        if (!o) { c.r[0] = kResultBadHandle; return; }
+        objs.push_back(o);
+    }
+    int32_t idx = -1;
+    c.r[0] = wait_objects(c, objs, all, timeout, idx);
+    c.r[1] = uint32_t(idx);
+}
+
+void Kernel::log_ipc(Cpu& c, const std::string& service, const char* what) {
+    uint32_t cmd[16] = {};
+    sys_.mem.read(c.tls + 0x80, cmd, sizeof cmd);
+    const uint32_t normal = (cmd[0] >> 6) & 0x3F, translate = cmd[0] & 0x3F;
+    std::string words;
+    char buf[16];
+    for (uint32_t i = 1; i <= std::min<uint32_t>(normal + translate, 15); i++) {
+        std::snprintf(buf, sizeof buf, " %08x", cmd[i]);
+        words += buf;
+    }
+    log(sys_, "service not implemented: %s (%s) command header %08x (command 0x%04x, %u normal + %u translate words):%s", service.c_str(), what, cmd[0],
+        cmd[0] >> 16, normal, translate, words.c_str());
+}
+
+void Kernel::svc_connect_to_port(Cpu& c) {
+    std::string name;
+    if (!sys_.mem.read_cstr(c.r[1], name, 12)) { c.r[0] = kResultBadAddress; return; }
+    if (name != "srv:") {  // only the service manager port is reachable; everything else is reported and refused
+        log(sys_, "service not implemented: %s (svcConnectToPort)", name.c_str());
+        c.r[0] = kResultNotFound;
+        c.r[1] = 0;
+        return;
+    }
+    auto o = std::make_shared<KObject>(KObject::Session);
+    o->name = name;
+    c.r[1] = add(o);
+    c.r[0] = kResultSuccess;
+}
+
+void Kernel::svc_send_sync_request(Cpu& c) {
+    auto o = get(c.r[0]);
+    if (!o || o->type != KObject::Session) { c.r[0] = kResultBadHandle; return; }
+    uint32_t cmd[16] = {};
+    sys_.mem.read(c.tls + 0x80, cmd, sizeof cmd);
+    const uint32_t header = cmd[0];
+    uint32_t reply[2];
+    if (o->name == "srv:" && header == 0x00010002) {  // RegisterClient: acknowledged so that the title goes on to ask for services by name
+        reply[0] = 0x00010040;
+        reply[1] = kResultSuccess;
+        sys_.mem.write(c.tls + 0x80, reply, 8);
+        c.r[0] = kResultSuccess;
+        return;
+    }
+    if (o->name == "srv:" && header == 0x00050100) {  // GetServiceHandle: name in words 1-2, length in word 3
+        char name[9] = {};
+        std::memcpy(name, &cmd[1], 8);
+        log_ipc(c, std::string("srv: GetServiceHandle \"") + name + "\"", "svcSendSyncRequest");
+    } else {
+        log_ipc(c, o->name, "svcSendSyncRequest");
+    }
+    reply[0] = (header & 0xFFFF0000u) | 0x40;
+    reply[1] = kResultNotFound;
+    sys_.mem.write(c.tls + 0x80, reply, 8);
+    c.r[0] = kResultSuccess;  // the request was delivered; the (error) result is in the reply
+}
+
+void Kernel::install() {
+    auto& h = sys_.svc_handlers;
+    for (unsigned i = 0; i < 256; i++)
+        h[i] = [i](Cpu& c, uint32_t) { rt::fault(c, "svc 0x%02x (%s) is not implemented: r0=%08x r1=%08x r2=%08x r3=%08x r4=%08x", i, svc_name(i), c.r[0], c.r[1], c.r[2], c.r[3], c.r[4]); };
+
+    h[0x01] = [this](Cpu& c, uint32_t) { svc_control_memory(c); };
+    h[0x02] = [this](Cpu& c, uint32_t) { svc_query_memory(c); };
+    h[0x03] = [](Cpu& c, uint32_t) { throw rt::ProcessExit{int(c.r[0])}; };
+    h[0x08] = [this](Cpu& c, uint32_t) { svc_create_thread(c); };
+    h[0x09] = [](Cpu&, uint32_t) { throw rt::ThreadExit{}; };
+    h[0x0A] = [this](Cpu& c, uint32_t) {  // SleepThread(ns)
+        const uint64_t ns = pair64(c.r[0], c.r[1]);
+        const auto until = std::chrono::steady_clock::now() + std::chrono::nanoseconds(ns > uint64_t(INT64_MAX) ? INT64_MAX : int64_t(ns));
+        if (ns == 0) std::this_thread::yield();
+        while (std::chrono::steady_clock::now() < until) {
+            if (sys_.stop) throw rt::ProcessExit{124};
+            std::this_thread::sleep_for(std::min<std::chrono::nanoseconds>(std::chrono::milliseconds(10), until - std::chrono::steady_clock::now()));
+        }
+    };
+    h[0x13] = [this](Cpu& c, uint32_t) {  // CreateMutex(initially_locked)
+        auto o = std::make_shared<KObject>(KObject::Mutex);
+        if (c.r[1] & 1) o->owner = c.thread_id, o->lock_count = 1;
+        c.r[1] = add(o);
+        c.r[0] = kResultSuccess;
+    };
+    h[0x14] = [this](Cpu& c, uint32_t) {  // ReleaseMutex(handle)
+        auto o = get(c.r[0]);
+        if (!o || o->type != KObject::Mutex) { c.r[0] = kResultBadHandle; return; }
+        std::lock_guard<std::mutex> g(mu_);
+        if (o->lock_count == 0 || o->owner != c.thread_id) { c.r[0] = kResultBadHandle; return; }
+        if (--o->lock_count == 0) cv_.notify_all();
+        c.r[0] = kResultSuccess;
+    };
+    h[0x15] = [this](Cpu& c, uint32_t) {  // CreateSemaphore(initial, max)
+        if (int32_t(c.r[1]) < 0 || int32_t(c.r[2]) < int32_t(c.r[1])) { c.r[0] = kResultBadEnum; return; }
+        auto o = std::make_shared<KObject>(KObject::Semaphore);
+        o->count = int32_t(c.r[1]);
+        o->max = int32_t(c.r[2]);
+        c.r[1] = add(o);
+        c.r[0] = kResultSuccess;
+    };
+    h[0x16] = [this](Cpu& c, uint32_t) {  // ReleaseSemaphore(handle in r1, count in r2) -> previous count
+        auto o = get(c.r[1]);
+        if (!o || o->type != KObject::Semaphore) { c.r[0] = kResultBadHandle; return; }
+        std::lock_guard<std::mutex> g(mu_);
+        const int32_t n = int32_t(c.r[2]);
+        if (n < 0 || o->count + n > o->max) { c.r[0] = kResultBadEnum; return; }
+        c.r[1] = uint32_t(o->count);
+        o->count += n;
+        cv_.notify_all();
+        c.r[0] = kResultSuccess;
+    };
+    h[0x17] = [this](Cpu& c, uint32_t) {  // CreateEvent(reset type)
+        if (c.r[1] > 2) { c.r[0] = kResultBadEnum; return; }
+        auto o = std::make_shared<KObject>(KObject::Event);
+        o->reset = int(c.r[1]);
+        c.r[1] = add(o);
+        c.r[0] = kResultSuccess;
+    };
+    h[0x18] = [this](Cpu& c, uint32_t) {  // SignalEvent
+        auto o = get(c.r[0]);
+        if (!o || o->type != KObject::Event) { c.r[0] = kResultBadHandle; return; }
+        std::lock_guard<std::mutex> g(mu_);
+        if (o->reset == 2) o->pulse_gen++;
+        else o->signaled = true;
+        cv_.notify_all();
+        c.r[0] = kResultSuccess;
+    };
+    h[0x19] = [this](Cpu& c, uint32_t) {  // ClearEvent
+        auto o = get(c.r[0]);
+        if (!o || o->type != KObject::Event) { c.r[0] = kResultBadHandle; return; }
+        std::lock_guard<std::mutex> g(mu_);
+        o->signaled = false;
+        c.r[0] = kResultSuccess;
+    };
+    h[0x23] = [this](Cpu& c, uint32_t) {  // CloseHandle
+        std::lock_guard<std::mutex> g(mu_);
+        c.r[0] = handles_.erase(c.r[0]) ? kResultSuccess : kResultBadHandle;
+    };
+    h[0x24] = [this](Cpu& c, uint32_t) { svc_wait1(c); };
+    h[0x25] = [this](Cpu& c, uint32_t) { svc_wait_n(c); };
+    h[0x28] = [this](Cpu& c, uint32_t) {  // GetSystemTick: host time scaled to the ARM11 clock
+        const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start_).count();
+        const uint64_t ticks = uint64_t((unsigned __int128)ns * kSystemTickHz / 1000000000u);
+        c.r[0] = uint32_t(ticks);
+        c.r[1] = uint32_t(ticks >> 32);
+    };
+    h[0x2D] = [this](Cpu& c, uint32_t) { svc_connect_to_port(c); };
+    h[0x32] = [this](Cpu& c, uint32_t) { svc_send_sync_request(c); };
+    h[0x37] = [this](Cpu& c, uint32_t) {  // GetThreadId(handle in r1) -> r1
+        std::shared_ptr<KObject> o;
+        if (c.r[1] == kHandleCurrentThread) {
+            std::lock_guard<std::mutex> g(mu_);
+            o = thread_objs_[c.thread_id];
+        } else {
+            o = get(c.r[1]);
+        }
+        if (!o || o->type != KObject::Thread) { c.r[0] = kResultBadHandle; return; }
+        c.r[1] = o->thread_id;
+        c.r[0] = kResultSuccess;
+    };
+    h[0x3C] = [this](Cpu& c, uint32_t) {  // Break(reason)
+        const uint32_t reason = c.r[0];
+        log(sys_, "svcBreak reason %u (%s)", reason, reason == 0 ? "panic" : reason == 1 ? "assert" : reason == 2 ? "user" : reason == 3 ? "load RO" : reason == 4 ? "unload RO" : "unknown");
+        throw rt::ProcessExit{1};
+    };
+    h[0x3D] = [this](Cpu& c, uint32_t) {  // OutputDebugString(ptr, len): the guest's own text goes to stdout
+        std::string s(std::min<uint32_t>(c.r[1], 4096), '\0');
+        if (!sys_.mem.read(c.r[0], &s[0], uint32_t(s.size()))) { c.r[0] = kResultBadAddress; return; }
+        {
+            std::lock_guard<std::mutex> g(sys_.log_mu);
+            std::fwrite(s.data(), 1, s.size(), stdout);
+            if (s.empty() || s.back() != '\n') std::fputc('\n', stdout);
+            std::fflush(stdout);
+        }
+        c.r[0] = kResultSuccess;
+    };
+
+    if (sys_.trace) {  // log every SVC with its arguments and results
+        for (unsigned i = 0; i < 256; i++) {
+            auto inner = h[i];
+            h[i] = [this, i, inner](Cpu& c, uint32_t imm) {
+                {
+                    std::lock_guard<std::mutex> g(sys_.log_mu);
+                    std::fprintf(sys_.trace_out, "[t%u] svc 0x%02x %s r0=%08x r1=%08x r2=%08x r3=%08x r4=%08x\n", c.thread_id, i, svc_name(i), c.r[0], c.r[1], c.r[2], c.r[3], c.r[4]);
+                }
+                inner(c, imm);
+                std::lock_guard<std::mutex> g(sys_.log_mu);
+                std::fprintf(sys_.trace_out, "[t%u]   -> r0=%08x r1=%08x r2=%08x\n", c.thread_id, c.r[0], c.r[1], c.r[2]);
+            };
+        }
+    }
+}
+
+}  // namespace arm11host

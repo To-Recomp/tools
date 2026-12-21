@@ -43,6 +43,7 @@ struct Txn {
     std::unordered_set<uint32_t> fset;
     std::vector<uint32_t> pool_values;
     std::vector<JumpTable> tables;
+    std::vector<uint32_t> lr_calls;
     std::vector<uint32_t> unresolved;
     std::vector<uint32_t> unresolved_tail;
     std::vector<Stop> stops;
@@ -180,6 +181,7 @@ private:
     void commit(Txn& t) {
         for (const Function& f : t.funcs) A_.functions.emplace(f.addr, f);
         A_.tables.insert(A_.tables.end(), t.tables.begin(), t.tables.end());
+        A_.lr_calls.insert(t.lr_calls.begin(), t.lr_calls.end());
         A_.unresolved.insert(A_.unresolved.end(), t.unresolved.begin(), t.unresolved.end());
         A_.indirect_tail.insert(A_.indirect_tail.end(), t.unresolved_tail.begin(), t.unresolved_tail.end());
         A_.stops.insert(A_.stops.end(), t.stops.begin(), t.stops.end());
@@ -452,6 +454,7 @@ private:
                     // the continuation is the instruction after the branch: queue it now, since the branch ends the straight line
                     flow = flow == Flow::Branch ? Flow::Call : Flow::IndirectCall;
                     work.push_back(Item{a + in.size, th, a, true});
+                    t.lr_calls.push_back(a);
                 }
                 switch (flow) {
                     case Flow::Branch:
@@ -485,7 +488,7 @@ private:
                     }
                     default: break;
                 }
-                if (in.terminates()) break;
+                if (in.terminates() || in.exits()) break;
                 if (sets_flags(in)) ended = 0;
                 if (in.conditional() && (in.flow == Flow::Branch || in.flow == Flow::IndirectBranch || in.flow == Flow::Return || in.flow == Flow::Trap)) {
                     // EQ then NE (and the other complementary pairs) end the path: nothing falls through to what follows

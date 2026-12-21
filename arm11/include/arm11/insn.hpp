@@ -114,6 +114,8 @@ struct Insn {
 
     bool conditional() const { return cond != kCondAl && cond != kCondNv; }
     bool valid() const { return op != Op::Undefined; }
+    // SVC 0x03 (ExitProcess) and 0x09 (ExitThread) never return (3dbrew "SVC"): code after them is data or another function.
+    bool exits() const { return op == Op::Svc && !conditional() && (imm == 3 || imm == 9); }
     // Ends the straight-line path when unconditional.
     bool terminates() const {
         return !conditional() && (flow == Flow::Branch || flow == Flow::IndirectBranch || flow == Flow::Return || flow == Flow::Trap);
