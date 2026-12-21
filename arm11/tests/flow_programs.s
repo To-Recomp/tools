@@ -58,6 +58,36 @@ lr_pair:
 2:  add r0, r0, #2
     mov pc, lr
 
+@ LR set far from the branch: add lr, pc, #8 before a dispatch; the target returns to .Lfar_cont. r0 = twice(r0) + 100
+.globl lr_far
+lr_far:
+    push {lr}
+    add lr, pc, #8
+    mov pc, r1
+    mov r0, #0
+    mov r0, #0
+.Lfar_cont:
+    add r0, r0, #100
+    pop {pc}
+
+@ shared code inside the function that returns through LR: r0 += 100 + (r1 == 0 ? 1 : 10); the shared block changes the flags
+.globl lr_shared
+lr_shared:
+    push {lr}
+    cmp r1, #0
+    add lr, pc, #12
+    bne .Lshared
+    add r0, r0, #1
+    nop
+    nop
+.Lshared_cont:
+    add r0, r0, #100
+    pop {pc}
+.Lshared:
+    add r0, r0, #10
+    cmp r0, #0
+    mov pc, lr
+
 @ the LR idiom: mov lr, pc; then an indirect branch is a call, and execution continues after it
 .globl lr_idiom_reg
 lr_idiom_reg:

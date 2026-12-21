@@ -85,6 +85,7 @@ public:
     std::string function(const Function& f, uint64_t& count) {
         nodes_.clear();
         used_.clear();
+        conts_.clear();
         entry_ = f.addr;
         entry_thumb_ = f.thumb;
         walk(f);
@@ -116,6 +117,7 @@ private:
     std::map<uint32_t, JumpTable> tables_;
     std::map<uint32_t, Node> nodes_;
     std::set<uint32_t> used_;
+    std::set<uint32_t> conts_;  // addresses LR is set to inside the function: shared code returns to them
     uint32_t entry_ = 0;
     bool entry_thumb_ = false;
 
@@ -188,6 +190,11 @@ private:
                 n.thumb = th;
                 nodes_[a] = n;
                 const bool lr_call = an_.lr_calls.count(a) != 0;
+                auto lc = an_.lr_conts.find(a);
+                if (lc != an_.lr_conts.end() && !th) {
+                    conts_.insert(lc->second);
+                    work.emplace_back(lc->second, false);
+                }
                 if (in.flow == Flow::Branch && !lr_call) {
                     if (in.has_target) work.emplace_back(in.target, in.target_thumb);
                 } else if (in.flow == Flow::IndirectBranch && !lr_call) {
@@ -231,11 +238,6 @@ private:
         std::string code;
         bool falls = true;
         sem(in, lr_call, code, falls);
-        if (lr_call) {
-            // a call made by the first branch of a conditional pair returns to the end of the pair: the second branch must not test the flags the callee changed
-            auto sk = an_.lr_skips.find(in.addr);
-            if (sk != an_.lr_skips.end()) code += S("goto %s;\n", label(sk->second).c_str());
-        }
         if (opt_.comments) out += S("    // %08x %s%s\n", in.addr, format(in).c_str(), lr_call ? "  [call through mov lr,pc]" : "");
         if (opt_.track_pc) out += S("    c.pc = %s;\n", hex(in.addr).c_str());
         if (!code.empty()) {
@@ -324,6 +326,17 @@ private:
         return s;
     }
 
+    // A return to `value`. The function returns to its C++ caller, unless LR holds an address inside the function (shared code reached
+    // with LR set by `add lr,pc,#n`): then execution goes on there.
+    std::string ret(const std::string& value) {
+        if (conts_.empty()) return "return;\n";
+        std::string s = S("{\nuint32_t rt = %s;\nif (rt != c.ra[c.depth - 1]) {\nswitch (rt) {\n", value.c_str());
+        for (uint32_t a : conts_)
+            if (nodes_.count(a)) s += S("case %s: goto %s;\n", hex(a).c_str(), label(a).c_str());
+        s += "default: break;\n}\n}\n}\nreturn;\n";
+        return s;
+    }
+
     // Indirect transfer of control to `value`. interwork: bit 0 selects the state (BX, LDR/LDM to PC); otherwise the state is kept.
     // is_call: LR is already set, run the target as a nested call and continue. Else the transfer ends the instruction.
     std::string indirect(const Insn& in, const std::string& value, bool interwork, bool is_call) {
@@ -335,6 +348,12 @@ private:
             return s;
         }
         auto tab = tables_.find(in.addr);
+        auto lc = an_.lr_conts.find(in.addr);
+        if (tab == tables_.end() && lc != an_.lr_conts.end() && !in.thumb) {
+            // LR holds an address inside this function: the target is a function that returns there
+            s += S("icall_key(c, t);\ngoto %s;\n", label(lc->second).c_str());
+            return s;
+        }
         if (tab != tables_.end()) {
             const JumpTable& jt = tab->second;
             std::set<uint32_t> keys;
@@ -529,7 +548,7 @@ private:
             return;
         }
         if (in.flow == Flow::Return) {
-            code += "return;\n";
+            code += ret(e);
             falls = false;
             return;
         }
@@ -572,11 +591,11 @@ private:
             }
             const char* fn = in.op == Op::Ldr ? "ld32" : in.op == Op::Ldrb ? "ld8" : in.op == Op::Ldrh ? "ld16" : in.op == Op::Ldrsb ? "ld8s" : "ld16s";
             const bool ret = in.rd == kPc && in.flow == Flow::Return;  // the loaded return address is not needed: the C++ call returns
-            code += ret ? S("(void)%s(c, a);\n", fn) : S("uint32_t v = %s(c, a);\n", fn);
+            code += ret && conts_.empty() ? S("(void)%s(c, a);\n", fn) : S("uint32_t v = %s(c, a);\n", fn);
             wb();
             if (in.rd == kPc) {
                 if (ret) {
-                    code += "return;\n";
+                    code += this->ret("v");
                 } else {
                     code += indirect(in, "v", true, an_.lr_calls.count(in.addr) != 0);
                     if (an_.lr_calls.count(in.addr)) return;
@@ -623,7 +642,7 @@ private:
             const std::string at = k ? S("a + %u", 4 * k) : "a";
             if (load) {
                 if (i == kPc) {
-                    code += in.flow == Flow::Return ? S("(void)ld32(c, %s);\n", at.c_str()) : S("uint32_t v = ld32(c, %s);\n", at.c_str());
+                    code += in.flow == Flow::Return && conts_.empty() ? S("(void)ld32(c, %s);\n", at.c_str()) : S("uint32_t v = ld32(c, %s);\n", at.c_str());
                     pc_loaded = true;
                 } else {
                     code += S("c.r[%u] = ld32(c, %s);\n", i, at.c_str());
@@ -637,7 +656,7 @@ private:
         const bool base_loaded = load && ((in.reglist >> in.rn) & 1);
         if (in.wb && !base_loaded) code += S("c.r[%u] = b %s %u;\n", in.rn, in.up ? "+" : "-", bytes);
         if (pc_loaded) {
-            if (in.flow == Flow::Return) code += "return;\n";
+            if (in.flow == Flow::Return) code += ret("v");
             else code += indirect(in, "v", true, an_.lr_calls.count(in.addr) != 0);
             if (!an_.lr_calls.count(in.addr)) falls = false;
         }
@@ -662,7 +681,7 @@ private:
                 return;
             default:  // Bx, Bxj
                 if (in.flow == Flow::Return) {
-                    code += "return;\n";
+                    code += ret(R(in, in.rm));
                     falls = false;
                 } else if (in.flow == Flow::Branch) {  // Thumb BX PC
                     code += S("goto %s;\n", label(in.target).c_str());

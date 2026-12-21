@@ -45,7 +45,7 @@ struct Txn {
     std::vector<uint32_t> pool_values;
     std::vector<JumpTable> tables;
     std::vector<uint32_t> lr_calls;
-    std::vector<std::pair<uint32_t, uint32_t>> lr_skips;
+    std::vector<std::pair<uint32_t, uint32_t>> lr_conts;
     std::vector<uint32_t> unresolved;
     std::vector<uint32_t> unresolved_tail;
     std::vector<Stop> stops;
@@ -63,12 +63,12 @@ bool sets_flags(const Insn& i) {
     }
 }
 
-// `mov lr,pc` / `add lr,pc,#n` right before a branch make it a call: the continuation is the address LR receives (0: none). Usually the
-// address after the branch; with a conditional pair (`add lr,pc,#4; beq A; bne B`) it is the address after the last branch of the pair.
+// The address `mov lr,pc` / `add lr,pc,#n` put in LR before a branch (0: none). Usually the address after the branch (a call); otherwise
+// code elsewhere in the function that shared code returns to through LR (`add lr,pc,#4; beq A; bne B`, `add lr,pc,#0x1c; ldr ..; add pc,..`).
 uint32_t return_address_set(const std::vector<Insn>& ring) {
-    const Insn& br = ring.back();
     for (size_t k = ring.size() - 1; k-- > 0;) {
         const Insn& i = ring[k];
+        if (i.flow == Flow::Call || i.flow == Flow::IndirectCall) return 0;  // a call overwrote LR
         if (i.rd != kLr) continue;
         switch (i.op) {
             case Op::Cmp: case Op::Cmn: case Op::Tst: case Op::Teq: case Op::Str: case Op::Strb: case Op::Strh: case Op::Stm: continue;
@@ -190,7 +190,7 @@ private:
         for (const Function& f : t.funcs) A_.functions.emplace(f.addr, f);
         A_.tables.insert(A_.tables.end(), t.tables.begin(), t.tables.end());
         A_.lr_calls.insert(t.lr_calls.begin(), t.lr_calls.end());
-        A_.lr_skips.insert(t.lr_skips.begin(), t.lr_skips.end());
+        A_.lr_conts.insert(t.lr_conts.begin(), t.lr_conts.end());
         A_.unresolved.insert(A_.unresolved.end(), t.unresolved.begin(), t.unresolved.end());
         A_.indirect_tail.insert(A_.indirect_tail.end(), t.unresolved_tail.begin(), t.unresolved_tail.end());
         A_.stops.insert(A_.stops.end(), t.stops.begin(), t.stops.end());
@@ -206,14 +206,10 @@ private:
             if (pool_seen_.insert(v).second) pool_cands_.push_back(v);
     }
 
-    // True when every ARM instruction in [from, to) is a branch: the later branches of a conditional pair that share one LR value.
-    bool branch_pair_to(uint32_t from, uint32_t to) const {
-        if (to <= from || to - from > 12) return false;
-        for (uint32_t p = from; p < to; p += 4) {
-            Insn i;
-            if (!fetch(p, false, i) || !i.valid() || (i.flow != Flow::Branch && i.flow != Flow::IndirectBranch)) return false;
-        }
-        return true;
+    // A continuation LR is set to must be code the walk can follow.
+    bool continuation_ok(uint32_t cont) {
+        Insn i;
+        return in_text(cont, 4) && !(cont & 3) && st(cont) != State::Data && fetch(cont, false, i) && i.valid();
     }
 
     bool fetch(uint32_t a, bool thumb, Insn& out) const {
@@ -469,17 +465,16 @@ private:
 
                 Flow flow = in.flow;
                 uint32_t cont = 0;
-                if ((flow == Flow::Branch || flow == Flow::IndirectBranch) && !in.thumb) {
-                    cont = return_address_set(ring);
-                    if (cont != a + in.size && !(in.conditional() && branch_pair_to(a + in.size, cont))) cont = 0;
-                }
-                const bool lr_call = cont != 0;
+                if ((flow == Flow::Branch || flow == Flow::IndirectBranch) && !in.thumb) cont = return_address_set(ring);
+                const bool lr_call = cont != 0 && cont == a + in.size;
                 if (lr_call) {
-                    // the continuation is the instruction after the branch (or after the pair): queue it now, since the branch ends the straight line
+                    // the continuation is the instruction after the branch: queue it now, since the branch ends the straight line
                     flow = flow == Flow::Branch ? Flow::Call : Flow::IndirectCall;
-                    work.push_back(Item{cont, th, a, true});
+                    work.push_back(Item{a + in.size, th, a, true});
                     t.lr_calls.push_back(a);
-                    if (cont != a + in.size) t.lr_skips.emplace_back(a, cont);
+                } else if (cont != 0 && continuation_ok(cont)) {
+                    t.lr_conts.emplace_back(a, cont);
+                    work.push_back(Item{cont, th, a, false});
                 }
                 if (t.leaf && (flow == Flow::Call || flow == Flow::IndirectCall)) {
                     fail(t, Stop{a, a, th, StopKind::LeafCall, false});
