@@ -1,8 +1,8 @@
 # arm11
 
-ARM11 front end for static recompilation of Nintendo 3DS games: container reader, ARM/Thumb decoder and disassembler, function discovery, and the `arm11-analyze` command line. Project-agnostic: it knows the ARMv6K + VFPv2 architecture and the plain 3DS containers, no game.
+ARM11 front end and back end for static recompilation of Nintendo 3DS games: container reader, ARM/Thumb decoder and disassembler, function discovery (`arm11-analyze`), a C++ code generator (`arm11-gen`), the runtime library the generated code uses (`arm11rt`) and a minimal host that runs it (`3ds-run`). Project-agnostic: it knows the ARMv6K + VFPv2 architecture and the plain 3DS containers, no game.
 
-Status: front end only. Code generation and the 3DS runtime (SVC and service HLE, GPU) do not exist yet; the decoder keeps what they will need (see [Decoder](#decoder)).
+Status: phases 1 (front end) and 2 (code generation, runtime, a minimal honest SVC set) are done. Services (HLE of `srv:`, `fs:USER`, ...), GPU (PICA200) and audio do not exist yet: [what is missing](#limits).
 
 C++17, no dependencies. Plain (decrypted) content only: **there is no decryption code here and there never will be.** An NCCH whose NoCrypto flag is not set is refused with a message asking for decrypted content produced by third-party tools on your own machine.
 
@@ -14,7 +14,7 @@ cmake --build /var/tmp/arm11-build -j4
 ctest --test-dir /var/tmp/arm11-build --output-on-failure
 ```
 
-Tests use synthetic images only: hand-worked and independently assembled encodings, an LZ round trip against a reference compressor written in the test, NCSD/NCCH/ExeFS parsing on images the tests build, hand-assembled programs for function discovery, and the CLI on a synthetic `.3ds`. No game data is needed or stored.
+Tests use synthetic images only; see [Tests](#tests). They need a C++17 compiler at run time (the generated code is compiled by the tests) and take under a minute. No game data is needed or stored.
 
 ## Command line
 
@@ -75,6 +75,64 @@ Recursive descent from the entry point, one *transaction* per speculative functi
 
 Indirect branches whose target register comes from a load (`ldr Rx,[Rn,..]`, virtual calls, threaded dispatch) or follows a frame tear-down are counted apart from the unresolved ones.
 
+## Code generation
+
+```
+arm11-gen <image> <out-dir> [--namespace NAME] [--partition N] [--insns-per-file N] [--track-pc] [--no-comments]
+```
+
+Loads `<image>` like `arm11-analyze`, runs the analysis and writes into `<out-dir>`:
+
+| file | content |
+| --- | --- |
+| `arm11_decls.hpp` | the prototype of every function and `NAME::program` |
+| `arm11_gen_NNNN.cpp` | the functions, about `--insns-per-file` instructions (default 6000) per file |
+| `arm11_program.cpp` | the function table (sorted by `address | thumb`), the entry point, the text range, the SHA-256 of the decompressed `.code` |
+| `main.cpp` | `int main(argc, argv) { return arm11host::run(argc, argv, NAME::program); }` |
+| `CMakeLists.txt` | builds `3ds-run`: `cmake -S <out-dir> -B <build> -DARM11_ROOT=<this directory>` (`-DARM11_GEN_OPT=-O0` for a quick build; the default is `-O1`) |
+
+The output is deterministic and compiles warning-free with `-Wall -Wextra`. **It is a translation of the executable you gave it: keep it out of version control and do not distribute it.** The decisions behind the output are in [ADR 0002](../docs/adr/0002-arm11-generated-code-model.md); in short:
+
+- one C++ function per analysed function over `arm11rt::Cpu&`, every instruction a block of calls into the inline semantics of `arm11rt/ops.hpp` with constant operands;
+- condition codes as `if`, flags as `Cpu` fields, shifter carry-out for the flag-setting logical operations, PC reads as constants, interworking on BX/BLX/`LDR PC`/`LDM` with PC;
+- `bl`/`blx` and the idiom `mov lr,pc; mov pc,Rn` (also `bx`, `ldr pc`, `b`) as calls, returns as C++ returns, indirect branches through the runtime dispatcher with a check for "this is a return through a copy of LR";
+- jump tables resolved by the analysis as `switch`, addresses the analysis did not reach as stubs that fault with the address;
+- LDM/STM in the four modes with write-back, LDREX/STREX/CLREX (B, H, D), SWP, saturating and media instructions (Q flag, GE flags, SEL, PKH, SXT/UXT and the accumulate forms, REV, parallel add/subtract, SMLAD family, SMMUL family, USAD8), VFPv2 scalar arithmetic, compare, conversion, register transfers and VLDR/VSTR/VLDM/VSTM, `mrs`/`msr` of the flags, CP15 thread registers and barriers, SVC as a runtime call.
+
+## Runtime (arm11rt)
+
+Static library, `include/arm11rt/` and `runtime/`. `Cpu` (registers, flags, VFP, `tls` = CP15 `c13,c0,3`, `tpidrurw` = `c13,c0,2`, exclusive monitor, the guest call stack of return addresses, poll budget), `Memory` (a 4 GiB map in 4 KiB pages with separate read and write page tables, so a store to the text segment or to an unmapped page is a `Fault`), `System` (function table lookup, SVC handler table of `std::function`, `trace`, `stop`, `poll_hook`), the dispatcher (`call`, `icall_key`, `tail_key`, `is_return`), and the instruction semantics. A guest error (data abort, undefined instruction, call to an address that is not a recompiled function, unimplemented SVC, BKPT, unsupported privileged instruction) is an `arm11rt::Fault` whose message has the thread, registers and the guest call stack.
+
+Memory map of the process (3dbrew "Memory layout"), built by the host from the ExHeader: text, ro, data (with bss) at their addresses with their permissions, the main stack ending at `0x10000000`, heap at `0x08000000`, linear heap at `0x14000000` (both through `svcControlMemory`), configuration memory `0x1FF80000` (read-only, zero except application memory type and size), shared page `0x1FF81000`, thread local storage slots of 0x200 bytes from `0x1FF82000` (command buffer at `+0x80`).
+
+## 3ds-run
+
+```
+3ds-run <image> [--partition N] [--trace] [--timeout SECONDS]
+```
+
+Built from the generated project (above). Loads the same plain NCSD/NCCH the code was generated from (refuses another executable: the SHA-256 of `.code` is checked), maps the segments, runs the entry point on a host thread with `r0..r15 = 0`, `sp = 0x10000000`. `--trace` logs every SVC with its arguments and results and every function entry (stderr, a lot); `--timeout` stops the process after that long (status 124). Exit status: the code of `svcExitProcess`; 124 timeout; 70 guest fault; 2 usage or load error. Guest text from `svcOutputDebugString` goes to stdout, everything else to stderr.
+
+SVCs implemented (arguments and results as the 3dbrew register tables): `ControlMemory` (commit, free, protect; heap and linear heap), `QueryMemory`, `ExitProcess`, `CreateThread` (a host thread per guest thread, own TLS slot), `ExitThread`, `SleepThread`, `CreateMutex`, `ReleaseMutex`, `CreateSemaphore`, `ReleaseSemaphore`, `CreateEvent` (one-shot, sticky, pulse), `SignalEvent`, `ClearEvent`, `CloseHandle`, `WaitSynchronization1`, `WaitSynchronizationN` (any and all), `GetSystemTick` (host clock scaled to 268.111856 MHz), `GetThreadId`, `OutputDebugString`, `Break`, `ConnectToPort`, `SendSyncRequest`. Every other SVC is a fault that names it and prints `r0-r4`.
+
+Services are **not** emulated. `ConnectToPort("srv:")` succeeds and `srv:RegisterClient` is acknowledged so that a title goes on to ask for services by name; everything else is reported and refused:
+
+- `svcConnectToPort` of any other name: `3ds-run: service not implemented: <name> (svcConnectToPort)` and result `0xD88007FA`;
+- `svcSendSyncRequest` on the `srv:` session (other than RegisterClient), reported with the command header and the request words: `service not implemented: srv: GetServiceHandle "fs:USER" (svcSendSyncRequest) command header 00050100 (command 0x0005, 4 normal + 0 translate words): ...`, and the reply in the command buffer carries result `0xD88007FA`.
+
+That log is the to-do list for service HLE: run the title, read which services it asks for, in order.
+
+## Tests
+
+`ctest` runs, besides the front end tests:
+
+- `arm11_e2e_cases`: `tests/e2e_cases.txt` holds 408 small functions (one instruction family each, assembled with llvm-mc: data processing with every shift form and condition, multiplies, DSP and media, saturation, parallel arithmetic, loads and stores in every addressing mode, LDM/STM, exclusives, status register, VFP, Thumb) and 3 599 cases with inputs and the expected registers, flags and memory. The test generates C++ for all of them, compiles it with `-Wall -Wextra -Werror`, runs every case in a fresh process and compares; registers and flags not listed in a case must be unchanged.
+- `arm11_e2e_flow`: assembled programs (`tests/flow_programs.s`) for control flow with hand-worked results: loops, calls, recursion, the `mov lr,pc` idiom with register, memory, `bx` and direct-branch targets, `blx`, Thumb loops and ARM/Thumb calls both ways, the three jump table shapes, tail calls (direct, through a copy of LR, through a pointer), fall-through between functions, conditional returns and calls, SVC dispatch, CP15 thread registers and barriers, poll points, and the fatal errors (call to a non-function, BKPT, data after a non-returning call). Run twice: default options, and many small translation units with `--track-pc`.
+- `arm11_host_*`: `arm11-gen` and the host library end to end on synthetic NCCH images (`tests/host_programs/*.s`): debug output, tick, sleep, ControlMemory/QueryMemory, mutex, semaphore, event, handles, TLS; three threads incrementing one word with LDREX/STREX; the `srv:` and `ac:u` log; an unimplemented SVC; `--timeout` on an endless loop; a call to an unknown address; refusal of another executable.
+- `arm11_gen_cli`: `arm11-gen` usage, refusals, `--namespace`, output files, and the generated CMake project built and run.
+
+**Cross-check against a reference.** `tests/reference/reference.py` records and re-checks the expected values of `e2e_cases.txt` in Unicorn (QEMU's ARM1176 model, ARMv6K + VFPv2) and re-assembles every encoding with llvm-mc (`reference.py check` reports 0 mismatches). It is not run in CI (it needs `pip install unicorn` and LLVM): the committed file carries the recorded values. `tests/reference/make_cases.py` writes the source of the case file; `assemble_flow.py` assembles the `.s` programs into the `.inc` files the tests include. Where the reference and the ARM Architecture Reference Manual differ the generated code follows the manual and the case is left out (QEMU sets Q in SMLAD when the sum of the two products alone overflows; the manual only when the total does); `yield`, FPEXC access and `sev` are refused by Unicorn in user mode and are tested by hand in the flow programs or not at all. Behaviour that Unicorn cannot show (CP15 thread registers, SVC, calls) is covered by the hand-worked tests above.
+
 ## Glossary
 
 - **Image**: the process as loaded: text, ro and data (with bss) at the ExHeader addresses.
@@ -85,7 +143,13 @@ Indirect branches whose target register comes from a load (`ldr Rx,[Rn,..]`, vir
 - **Origin**: why a function is known: entry, call, literal pool, data pointer, prologue scan.
 - **Speculative function**: a candidate from a pointer or a prologue; accepted only if its whole closure decodes without a stop (calls that do not return excepted).
 - **Rejected**: a refused candidate with its first problem.
-- **LR call idiom**: `mov lr,pc` or `add lr,pc,#n` right before a branch that sets LR to the next instruction.
+- **LR call idiom**: `mov lr,pc` or `add lr,pc,#n` right before a branch that sets LR to the next instruction. `Analysis::lr_calls` lists the branch sites.
+- **Function key**: the address of a function with bit 0 set for Thumb; what the function table and the dispatcher are indexed by.
+- **Node**: one instruction, stub or function-to-function transfer of a function being generated; the generator walks the nodes reachable from the entry.
+- **Stub**: a node for an address the analysis marked as data, never reached, or that does not decode; the generated code faults there with the address.
+- **Frame**: one entry of `Cpu::ra`, the return address (LR value) of a guest call; an indirect branch to the current frame's return address is a return.
+- **Poll point**: function entry and backward branch; where `--timeout` and `--trace` take effect.
+- **Fault**: the host exception that reports a guest error (`arm11rt::Fault`).
 
 ## Limits
 
@@ -94,9 +158,27 @@ Indirect branches whose target register comes from a load (`ldr Rx,[Rn,..]`, vir
 - Discovery finds what control flow, literal pools, data pointers and prologues reveal. Code reached only by arithmetic on addresses, leaf functions never referenced, and replicated library routines with computed jumps (`add pc,Rn,Rm` offsets, `movle pc,Rn` over a PC-relative table) stay unresolved and are listed.
 - Calls that do not return and call inline data after them are recognised only when the data is unreachable as code or already marked as a pool.
 - A fall-through into data after a `nop` (a weak-symbol thunk) is not recognised and decodes a few data words as instructions.
-- The ARM idiom `mov lr,pc; mov pc,Rn` is resolved by the analysis, not by the decoder; the decoder reports the `mov pc,Rn` as `IndirectBranch`.
+- The ARM idiom `mov lr,pc; mov pc,Rn` is resolved by the analysis, not by the decoder; the decoder reports the `mov pc,Rn` as `IndirectBranch`. The analysis exports the sites in `Analysis::lr_calls`. `svc 3` and `svc 9` (ExitProcess, ExitThread) end a path: what follows is data or another function.
 
-## What the next phase needs
+Code generation and runtime:
 
-- Code generation: per-instruction semantics from `Insn` (it carries every field), flag-setting and condition semantics, shifter carry-out, PC reads (`addr + 8` ARM, `addr + 4` Thumb), interworking on branch and on loads to PC, the LR call idiom as a fused call, jump tables from `Analysis::tables`, a decision for functions the analysis missed (a fallback interpreter or a dispatcher over `Analysis::functions`).
-- Runtime: SVC dispatch (`Analysis::svc` lists the numbers reached), the thread-local storage pointer read with `mrc p15,0,Rt,c13,c0,3` (command buffers), barriers and cache maintenance (`mcr p15` forms listed by `--svc`), service HLE, memory layout from the ExHeader (heap, linear heap, stack size), exclusive monitor for LDREX/STREX, VFPv2 state.
+- A function returns to its C++ caller. Code that returns by other means (`setjmp`/`longjmp`, coroutines on LR, a stack unwound by hand) is not supported; an indirect branch to an address that is not a recompiled function entry is a fault naming the address. There is no interpreter fallback, so every function the analysis missed (see `--unresolved`, `--gaps`) shows up as such a fault at run time.
+- VFP: rounding to nearest (conversions honour FPSCR RMODE), flush-to-zero and default-NaN mode are not emulated, short-vector mode (FPSCR LEN/STRIDE) is refused, the cumulative exception flags come from the host FPU (underflow is detected after rounding on x86, before on ARM), `vmrs` of FPSID/FPINST is refused.
+- LDREX/STREX: host compare-and-swap on the loaded value; ABA goes unnoticed. Exclusive and SWP accesses must be aligned.
+- Privileged instructions (`cps`, `srs`, `rfe`, `msr`/`mrs` of SPSR, S-bit PC writes, CP15 forms other than the thread registers and barriers) are faults, not emulated. `LDRT`/`STRT` and `LDM ^` behave as the plain forms; there is one mode.
+- No flush of the instruction cache is needed or emulated (barriers and cache maintenance are a host memory fence).
+- The host is Linux/POSIX with GCC or Clang (uses `mmap`, `__atomic` builtins, `__int128`).
+
+3ds-run:
+
+- One process, no scheduler: guest priorities and processor ids are ignored, threads are host threads that run in parallel. Handle values, result codes of error paths other than those named in the source, and the `WaitSynchronizationN` wait-all index are approximations of the kernel's. No timers, address arbiters, shared memory blocks, `MapMemory`, process or resource limit objects, and no `svcSendSyncRequest` to anything but the `srv:` stub.
+- The configuration page is zero except the application memory type and size (64 MiB); the shared page is zero. A title that reads the firmware or kernel version gets 0.
+- Memory limits of the application are not enforced (the heap and linear heap are unbounded).
+- Initial registers are all zero: the real loader passes none that this host knows of.
+
+## What the next phase needs (services, GPU, audio)
+
+- Service HLE for what the title asks (run `3ds-run` and read the `service not implemented` lines: the next phase's to-do list), starting with `srv:` itself (GetServiceHandle, notifications), `fs:USER` (RomFS and save data through the host file system), `apt:`, `hid:`, `gsp::Gpu`, `cfg:`, `ac:`, `dsp::DSP`, as they appear.
+- The memory blocks the services hand out (shared memory for `hid:`, `gsp::Gpu` and `dsp::DSP`) and the address arbiter (`svcArbitrateAddress`, used by lock implementations), timers, `svcDuplicateHandle`.
+- GPU: the PICA200 command processor and shaders (a host graphics API behind GSP), the LCD framebuffers; audio: the DSP.
+- Missed functions: an interpreter fallback or more discovery for the dispatcher faults the analysis leaves.
