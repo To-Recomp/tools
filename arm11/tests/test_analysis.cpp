@@ -511,6 +511,22 @@ int main() {
         CHECK(analyze(q.img).lr_conts.empty());
     }
 
+    // 16d. A pointer in data to a function that follows a padding nop: the nop is where a caller enters, the push is where the table
+    // points; both are functions. A pointer to the middle of straight-line code is refused.
+    {
+        Prog p;
+        const uint32_t pad = kBase + 0x40, fn = pad + 4, mid = kBase + 0x80;
+        p.code(kBase, {kPushLr, bl(kBase + 4, pad), bl(kBase + 8, mid), kPopPc});
+        p.code(pad, {0xE1A00000 /* mov r0, r0 */, 0xE92D4070 /* push {r4-r6, lr} */, 0xE1A04000 /* mov r4, r0 */, 0xE8BD8070 /* pop {r4-r6, pc} */});
+        p.code(mid, {0xE92D4070, 0xE1A04000, 0xE2800001, 0xE2800002 /* straight-line code ... */, 0xE8BD8070});
+        p.put32(p.ro_base(), fn);
+        p.put32(p.ro_base() + 4, mid + 8);  // the middle of a function
+        Analysis a = analyze(p.img);
+        CHECK(find(a, pad) != nullptr);
+        CHECK(find(a, fn) != nullptr);
+        CHECK(find(a, mid + 8) == nullptr);
+    }
+
     // 17. Stats on an empty image and without executable segment do not crash.
     {
         Image none;
