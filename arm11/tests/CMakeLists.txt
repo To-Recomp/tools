@@ -12,3 +12,38 @@ endforeach()
 add_executable(test_cli_image test_cli_image.cpp)
 target_link_libraries(test_cli_image PRIVATE arm11_testlib)
 add_test(NAME arm11_cli COMMAND test_cli_image $<TARGET_FILE:arm11-analyze> ${CMAKE_CURRENT_BINARY_DIR}/cli_image.3ds)
+
+# End to end: generate C++ from synthetic programs, compile it with the host compiler and run it. The compiler, the include
+# directory, the runtime library and the runner come from here.
+set(E2E_DEFS
+  ARM11_TEST_CXX="${CMAKE_CXX_COMPILER}"
+  ARM11_TEST_INCLUDE="${CMAKE_CURRENT_SOURCE_DIR}/../include"
+  ARM11_TEST_RUNNER="${CMAKE_CURRENT_SOURCE_DIR}/e2e_runner.cpp"
+  ARM11_TEST_RT_LIB="$<TARGET_FILE:arm11rt>"
+  ARM11_TEST_DATA="${CMAKE_CURRENT_SOURCE_DIR}")
+foreach(t e2e_flow e2e_cases)
+  add_executable(test_${t} test_${t}.cpp)
+  target_link_libraries(test_${t} PRIVATE arm11_testlib)
+  target_compile_definitions(test_${t} PRIVATE ${E2E_DEFS})
+  add_dependencies(test_${t} arm11rt)
+  add_test(NAME arm11_${t} COMMAND test_${t})
+endforeach()
+
+# 3ds-run end to end: arm11-gen on a synthetic NCCH, the generated sources built with the host library.
+foreach(t basic threads services unimplemented_svc spin bad_call)
+  add_executable(test_host_${t} test_host.cpp)
+  target_link_libraries(test_host_${t} PRIVATE arm11_testlib)
+  target_compile_definitions(test_host_${t} PRIVATE ${E2E_DEFS}
+    ARM11_TEST_GEN="$<TARGET_FILE:arm11-gen>"
+    ARM11_TEST_HOST_INCLUDE="${CMAKE_CURRENT_SOURCE_DIR}/../host/include"
+    ARM11_TEST_HOST_LIBS="$<TARGET_FILE:arm11host> $<TARGET_FILE:arm11rt> $<TARGET_FILE:arm11>")
+  add_dependencies(test_host_${t} arm11-gen arm11host)
+  add_test(NAME arm11_host_${t} COMMAND test_host_${t} ${t})
+endforeach()
+
+# arm11-gen command line, and the CMake project it writes
+add_executable(test_gen_cli test_gen_cli.cpp)
+target_link_libraries(test_gen_cli PRIVATE arm11_testlib)
+target_compile_definitions(test_gen_cli PRIVATE ${E2E_DEFS})
+add_dependencies(test_gen_cli arm11-gen arm11host)
+add_test(NAME arm11_gen_cli COMMAND test_gen_cli $<TARGET_FILE:arm11-gen> ${CMAKE_CURRENT_SOURCE_DIR}/.. ${CMAKE_COMMAND} x)

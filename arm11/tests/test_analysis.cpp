@@ -330,7 +330,32 @@ int main() {
         CHECK(find(b2, fn) == nullptr);
     }
 
-    // 14. Stats on an empty image and without executable segment do not crash.
+    // 14. ExitProcess / ExitThread (svc 3, 9) never return: the data after them does not sink a speculative function, and
+    // the LR idiom sites are exported for the code generator.
+    {
+        Prog p;
+        const uint32_t fn = kBase + 0x40;
+        p.code(kBase, {kBxLr});
+        p.code(fn, {kPushLr, 0xEF000009 /* svc 9 */, 0x0FFFE000 /* pool data */});
+        p.put32(p.ro_base(), fn);
+        Analysis a = analyze(p.img, Options{false, true, false});
+        CHECK(origin_is(a, fn, Origin::DataPointer));
+        CHECK(a.stops.empty());
+        // svc 0x42 does return: the same shape is refused
+        Prog q;
+        q.code(kBase, {kBxLr});
+        q.code(fn, {kPushLr, 0xEF000042 /* svc 0x42 */, kUndef});
+        q.put32(q.ro_base(), fn);
+        CHECK(find(analyze(q.img, Options{false, true, false}), fn) == nullptr);
+        // mov lr,pc; mov pc,r1 is a call site
+        Prog r;
+        r.code(kBase, {kPushLr, 0xE1A0E00F /* mov lr, pc */, 0xE1A0F001 /* mov pc, r1 */, kPopPc});
+        Analysis c = analyze(r.img);
+        CHECK_EQ(c.lr_calls.size(), size_t(1));
+        CHECK(c.lr_calls.count(kBase + 8));
+    }
+
+    // 15. Stats on an empty image and without executable segment do not crash.
     {
         Image none;
         Analysis a = analyze(none);
