@@ -149,10 +149,11 @@ public:
             if (used_.count(b.first)) out += S("L%08x:;\n", b.first);
             out += b.second;
         }
-        out += "Ldispatch:;\n    poll(c);\n    switch (np) {\n";
+        // returning to the caller comes first: a nested region (entered by a function the region called) must leave for the frame that
+        // called it, even where its own code has that address
+        out += "Ldispatch:;\n    poll(c);\n    if (np == c.ra[c.depth - 1]) {\n        c.rv = np;\n        return;\n    }\n    switch (np) {\n";
         for (const auto& kv : nodes_) out += S("        case %s: goto L%08x;\n", hex(kv.first | (kv.second.thumb ? 1u : 0u)).c_str(), kv.first);
         out += "        default: break;\n    }\n";
-        out += "    if (np == c.ra[c.depth - 1]) {\n        c.rv = np;\n        return;\n    }\n";
         out += "    icall_key(c, np);\n    np = c.rv;\n    goto Ldispatch;\n}\n\n";
         for (const Function* f : group)
             out += S("void %s(Cpu& c) {\n    enter(c, %s);\n    rg_%04u(c, %s);\n}\n\n", fn_name(f->addr, f->thumb).c_str(), hex(f->addr).c_str(), id, hex(f->addr).c_str());
