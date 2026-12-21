@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // PICA200 GPU model: pixel codecs, GX fill/transfer/copy, ETC1, a triangle through the whole command-list path, PNG output.
+#include <algorithm>
+#include <array>
 #include <cstring>
+#include <memory>
+#include <vector>
 
 #include "check.hpp"
 #include "ctrhle/pica.hpp"
@@ -8,6 +12,7 @@
 #include "pica_texture.hpp"
 
 using namespace ctrhle::pica;
+using namespace ctrhle::pica::enc;
 
 namespace {
 struct Mem : PhysicalMemory {
@@ -94,6 +99,7 @@ void test_triangle() {
     cl(w, 0x2D6, {0xF | 0x1B << 5 | 0x1B << 14});
     cl(w, 0x2BA, {0});
     cl(w, 0x2BB, {0x10});
+    cl(w, 0x2BD, {3});  // outputs o0 and o1
     cl(w, 0x4F, {2});
     cl(w, 0x50, {0 | 1 << 8 | 2 << 16 | 3 << 24, 8 | 9 << 8 | 10 << 16 | 11 << 24});
     cl(w, 0x41, {f24(8.0f)});
@@ -128,6 +134,206 @@ void test_triangle() {
     CHECK(out.r == 0 && out.a == 0);
 }
 
+// ---- geometry shader ------------------------------------------------------------------------------------------------------------------
+
+uint32_t fbits(float f) {
+    uint32_t b;
+    std::memcpy(&b, &f, 4);
+    return b;
+}
+void clv(std::vector<uint32_t>& w, uint32_t id, const std::vector<uint32_t>& v) {
+    w.push_back(v[0]);
+    w.push_back(id | 0xF0000u | uint32_t(v.size() - 1) << 20 | 1u << 31);
+    for (size_t i = 1; i < v.size(); i++) w.push_back(v[i]);
+    if ((v.size() - 1) & 1) w.push_back(0);
+}
+// a shader unit's program (8 words per group, the unit's offset register auto-increments) and its identity operand descriptor
+void upload(std::vector<uint32_t>& w, uint32_t unit, const std::vector<uint32_t>& prog) {
+    for (size_t i = 0; i < prog.size(); i += 8) {
+        std::vector<uint32_t> chunk;
+        if (i == 0) chunk.push_back(0);
+        for (size_t k = i; k < prog.size() && k < i + 8; k++) chunk.push_back(prog[k]);
+        clv(w, unit + (i == 0 ? 0x1B : 0x1C), chunk);
+    }
+    cl(w, unit + 0x25, {0, desc(0xF, 0x1B, false, 0x1B)});
+}
+void uniform(std::vector<uint32_t>& w, uint32_t unit, uint32_t index, float x, float y, float z, float wv) {
+    cl(w, unit + 0x10, {index | 1u << 31, fbits(wv), fbits(z), fbits(y), fbits(x)});
+}
+constexpr uint32_t xyzw = 0x1B;
+constexpr uint32_t setemit(uint32_t id, bool prim, bool winding = false) { return 0x2Bu << 26 | id << 24 | uint32_t(prim) << 23 | uint32_t(winding) << 22; }
+constexpr uint32_t emit_op = 0x2Au << 26, end_op = 0x22u << 26;
+constexpr uint32_t mov(uint32_t dst, uint32_t src) { return fmt1(OP_MOV, dst, src, 0, 0); }
+constexpr uint32_t ADDR_VERTS = B + 0x4000, ADDR_INDEX = B + 0x6000, ADDR_LIST = B + 0x8000;
+
+struct Scene {
+    Mem m;
+    Gpu g{m, [](const std::string&) {}};
+    std::vector<uint32_t> w;
+
+    // 16x16 target, a vertex shader that passes position (v0 -> o0) and colour (v1 -> o1), vertex data at ADDR_VERTS (position and colour per vertex)
+    explicit Scene(const std::vector<std::array<float, 8>>& verts) {
+        std::memcpy(&m.vram[0x4000], verts.data(), verts.size() * 32);
+        cl(w, 0x2CB, {0});
+        cl(w, 0x2CC, {mov(0, 0), mov(1, 1), end_op});
+        cl(w, 0x2D5, {0});
+        cl(w, 0x2D6, {desc(0xF, xyzw, false, xyzw)});
+        cl(w, 0x2BA, {0});
+        cl(w, 0x2BB, {0x10});
+        cl(w, 0x2BD, {3});
+        cl(w, 0x4F, {2});
+        cl(w, 0x50, {0 | 1 << 8 | 2 << 16 | 3 << 24, 8 | 9 << 8 | 10 << 16 | 11 << 24});
+        cl(w, 0x41, {f24(8.0f)});
+        cl(w, 0x43, {f24(8.0f)});
+        cl(w, 0x4D, {f24(1.0f), 0});
+        cl(w, 0x68, {0});
+        cl(w, 0x6D, {1});
+        cl(w, 0x11E, {16u | 15u << 12});
+        cl(w, 0x117, {0});
+        cl(w, 0x11D, {(B >> 3)});
+        cl(w, 0x113, {0xF});
+        cl(w, 0x102, {3});
+        cl(w, 0x107, {0xF00});
+        cl(w, 0xC0, {0, 0, 0, 0, 0});
+        for (uint32_t s : {0xC8u, 0xD0u, 0xD8u, 0xF0u, 0xF8u}) cl(w, s, {0x000F000F, 0, 0, 0, 0});
+        cl(w, 0x200, {ADDR_VERTS >> 3});
+        cl(w, 0x201, {0xFF});
+        cl(w, 0x202, {0x10000000});
+        cl(w, 0x203, {0, 0x10, 0x20200000});
+        cl(w, 0x25E, {0});
+    }
+    // geometry shader stage: `mode` 0 point, 1 variable primitive, 2 fixed primitive; the unit takes two attributes per vertex (position, colour)
+    void geometry(uint32_t mode, uint32_t misc0, const std::vector<uint32_t>& prog) {
+        cl(w, 0x244, {1});
+        cl(w, 0x229, {2u | (mode == 1 ? 1u << 31 : 0)});
+        cl(w, 0x24A, {1});
+        cl(w, 0x251, {1});
+        cl(w, 0x252, {misc0});
+        cl(w, 0x25E, {3u << 8});
+        cl(w, 0x289, {1u | 8u << 24});
+        cl(w, 0x28A, {0});
+        cl(w, 0x28B, {0x10});
+        cl(w, 0x28D, {3});
+        upload(w, 0x280, prog);
+    }
+    void draw(uint32_t count, bool indexed = false) {
+        if (indexed) cl(w, 0x227, {0x2000u | 1u << 31});
+        cl(w, 0x228, {count});
+        cl(w, indexed ? 0x22F : 0x22E, {1});
+        w.push_back(0);
+        w.push_back(0);
+        CHECK(m.write(ADDR_LIST, w.data(), uint32_t(w.size() * 4)));
+        g.process_command_list(ADDR_LIST, uint32_t(w.size() * 4));
+        w.clear();
+    }
+    Rgba px(uint32_t x, uint32_t y) { return decode_pixel(PixelFormat::RGBA8, &m.vram[tiled_offset(x, 15 - y, 16, 4)]); }
+    int coverage() {
+        int n = 0;
+        for (uint32_t y = 0; y < 16; y++)
+            for (uint32_t x = 0; x < 16; x++) n += px(x, y).a != 0;
+        return n;
+    }
+};
+const std::array<float, 8> red_at(float x, float y) { return {x, y, -0.5f, 1, 1, 0, 0, 1}; }
+
+void test_gs_point_quad() {
+    // one point becomes a quad of two triangles (c0..c3 are the corner offsets); the second triangle re-uses two vertices of the first
+    auto program = [](bool flip) {
+        return std::vector<uint32_t>{setemit(0, false), fmt1(OP_ADD, 0, 0x20, 0, 0), mov(1, 1), emit_op, setemit(1, false), fmt1(OP_ADD, 0, 0x21, 0, 0), mov(1, 1), emit_op,
+                                     setemit(2, true), fmt1(OP_ADD, 0, 0x22, 0, 0), mov(1, 1), emit_op, setemit(0, true, flip), fmt1(OP_ADD, 0, 0x23, 0, 0), mov(1, 1), emit_op,
+                                     end_op};
+    };
+    auto scene = [&](bool flip, uint32_t cull) {
+        auto s = std::make_unique<Scene>(std::vector<std::array<float, 8>>{{0, 0, -0.5f, 1, 1, 0, 0, 1}});
+        s->geometry(0, 0, program(flip));
+        uniform(s->w, 0x280, 0, -1, -1, 0, 0);
+        uniform(s->w, 0x280, 1, 1, -1, 0, 0);
+        uniform(s->w, 0x280, 2, -1, 1, 0, 0);
+        uniform(s->w, 0x280, 3, 1, 1, 0, 0);
+        cl(s->w, 0x40, {cull});
+        s->draw(1);
+        return s;
+    };
+    auto q = scene(false, 0);
+    CHECK_EQ(q->coverage(), 256);
+    CHECK(q->px(1, 1).r == 255 && q->px(14, 14).r == 255 && q->px(1, 14).g == 0);
+    CHECK_EQ(q->g.stats().draws, uint64_t(1));
+    CHECK_EQ(q->g.stats().triangles, uint64_t(2));
+    CHECK_EQ(q->g.stats().shader_invocations, uint64_t(2));  // the vertex shader once, the geometry shader once
+    CHECK((q->g.geometry_shader().b >> 15 & 1) == 1);        // b15 is set after every invocation
+    // The triangles of the quad have opposite orientations; FLAG_WINDING on the second makes them equal. With a face culling mode that keeps one
+    // orientation, the unflipped quad is half drawn in both modes and the flipped one is all or nothing.
+    const int a1 = scene(false, 1)->coverage(), a2 = scene(false, 2)->coverage();
+    const int f1 = scene(true, 1)->coverage(), f2 = scene(true, 2)->coverage();
+    CHECK(a1 > 100 && a1 < 156 && a2 > 100 && a2 < 156);
+    CHECK((f1 == 256 && f2 == 0) || (f1 == 0 && f2 == 256));
+}
+
+void test_gs_fixed_primitive() {
+    // three vertices per invocation arrive in the float uniforms from start index 0, two registers each (position, colour); the program passes
+    // them on: the picture equals the plain triangle draw
+    const std::vector<std::array<float, 8>> tri = {red_at(-1, -1), red_at(0, -1), red_at(-1, 3), red_at(1, -1), red_at(0, -1), red_at(1, 3)};
+    Scene plain(tri);
+    plain.draw(6);
+    Scene gs(tri);
+    gs.geometry(2, 2u | 2u << 8 | 1u << 12 | 0u << 16,
+                {setemit(0, false), mov(0, 0x20), mov(1, 0x21), emit_op, setemit(1, false), mov(0, 0x22), mov(1, 0x23), emit_op, setemit(2, true), mov(0, 0x24), mov(1, 0x25), emit_op,
+                 end_op});
+    gs.draw(6);
+    CHECK(plain.coverage() > 60);
+    CHECK(std::equal(plain.m.vram.begin(), plain.m.vram.begin() + 0x400, gs.m.vram.begin()));  // the colour buffer, not the command lists
+    CHECK_EQ(gs.g.stats().triangles, uint64_t(2));
+    CHECK_EQ(gs.g.stats().shader_invocations, uint64_t(6 + 2));  // 6 vertex shader runs, 2 geometry shader runs
+}
+
+void test_gs_variable_primitive() {
+    // the index buffer interleaves a vertex count with that many vertex indices; the first vertex (main) arrives with two registers, the others with
+    // one. f0 holds the count; the program draws a triangle, and a second one when more than three vertices come.
+    const std::vector<uint32_t> prog = {mov(0x10, 0x20 + 50), 0x2Eu << 26 | 4u << 24 | 4u << 21 | 0x20u << 12 | 0x10u << 7, setemit(0, false), mov(0, 0x21), mov(1, 0x22), emit_op,
+                                        setemit(1, false), mov(0, 0x23), mov(1, 0x22), emit_op, setemit(2, true), mov(0, 0x24), mov(1, 0x22), emit_op,
+                                        fmt2(OP_IFC, 19, 0, 2, 1, 0), setemit(1, true), mov(0, 0x25), mov(1, 0x22), emit_op, end_op};
+    const std::vector<std::array<float, 8>> quad = {red_at(-1, -1), red_at(1, -1), red_at(1, 1), red_at(-1, 1)};
+    auto run = [&](std::initializer_list<uint16_t> indices) {
+        auto s = std::make_unique<Scene>(quad);
+        std::vector<uint16_t> idx(indices);
+        std::memcpy(&s->m.vram[0x6000], idx.data(), idx.size() * 2);
+        s->geometry(1, 1, prog);
+        uniform(s->w, 0x280, 50, 3.5f, 0, 0, 0);
+        s->draw(uint32_t(idx.size()), true);
+        return s;
+    };
+    const int half = run({3, 0, 1, 2})->coverage();
+    CHECK(half > 100 && half < 156);
+    CHECK_EQ(run({4, 0, 1, 2, 3})->coverage(), 256);
+    auto both = run({3, 0, 1, 2, 4, 0, 1, 2, 3});
+    CHECK_EQ(both->coverage(), 256);
+    CHECK_EQ(both->g.stats().shader_invocations, uint64_t(7 + 2));  // seven vertices, two batches
+    CHECK_EQ(both->g.stats().triangles, uint64_t(3));
+}
+
+void test_gs_unit_sharing() {
+    // without the geometry unit's own configuration (VSH_COM_MODE bit 0) the vertex shader's code and swizzle data land in both units
+    Scene s({red_at(0, 0)});
+    s.w.clear();
+    cl(s.w, 0x244, {0});
+    cl(s.w, 0x2CB, {5});
+    cl(s.w, 0x2CC, {0xABCD});
+    cl(s.w, 0x2D5, {7});
+    cl(s.w, 0x2D6, {0x1234});
+    cl(s.w, 0x244, {1});
+    cl(s.w, 0x2CB, {6});
+    cl(s.w, 0x2CC, {0xBEEF});
+    s.w.push_back(0);
+    s.w.push_back(0);
+    s.m.write(ADDR_LIST, s.w.data(), uint32_t(s.w.size() * 4));
+    s.g.process_command_list(ADDR_LIST, uint32_t(s.w.size() * 4));
+    CHECK_EQ(s.g.vertex_shader().program[5], 0xABCDu);
+    CHECK_EQ(s.g.geometry_shader().program[5], 0xABCDu);
+    CHECK_EQ(s.g.geometry_shader().swizzle[7], 0x1234u);
+    CHECK_EQ(s.g.vertex_shader().program[6], 0xBEEFu);
+    CHECK_EQ(s.g.geometry_shader().program[6], 0u);
+}
+
 void test_png() {
     const uint8_t img[2 * 2 * 4] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
     const auto p = ctrhle::encode_png(2, 2, img);
@@ -146,6 +352,10 @@ int main() {
     test_blits();
     test_etc1();
     test_triangle();
+    test_gs_point_quad();
+    test_gs_fixed_primitive();
+    test_gs_variable_primitive();
+    test_gs_unit_sharing();
     test_png();
     return check_result();
 }

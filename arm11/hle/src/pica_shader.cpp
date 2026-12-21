@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstring>
 #include <limits>
+#include <utility>
 
 namespace ctrhle::pica {
 
@@ -201,6 +202,20 @@ struct Interp {
         u.cmp[1] = compare(w >> 21 & 7, a[1], b[1]);
     }
 
+    // geometry shader output ---------------------------------------------------------------------------------------------------
+    void emit() {
+        GeometryEmitter& e = *u.emitter;
+        if (e.vertex_id >= 3) return;  // the three-vertex buffer has no fourth slot
+        uint32_t n = 0;
+        for (uint32_t r = 0; r < 16; r++)
+            if (e.output_mask >> r & 1) e.buffer[e.vertex_id][n++] = u.o[r];
+        if (e.prim_emit && e.sink) {
+            if (e.winding) e.sink->flip_winding();
+            for (int i = 0; i < 3; i++) e.sink->emit_vertex(e.buffer[i], n);
+        }
+        for (int i = 0; i < 16; i++) std::swap(u.o[i], u.o_other[i]);
+    }
+
     // control flow: structured recursion over [pc, end) -------------------------------------------------------------------------
     Flow block(uint32_t pc, uint32_t end) {
         while (pc < end && pc < kMaxProgram) {
@@ -214,7 +229,19 @@ struct Interp {
             const bool refx = w >> 25 & 1, refy = w >> 24 & 1;
             const uint32_t condop = w >> 22 & 3;
             switch (op) {
-                case OP_NOP: case OP_EMIT: case OP_SETEMIT: pc++; continue;
+                case OP_NOP: pc++; continue;
+                case OP_SETEMIT:
+                    if (GeometryEmitter* e = u.emitter) {
+                        e->winding = w >> 22 & 1;
+                        e->prim_emit = w >> 23 & 1;
+                        e->vertex_id = w >> 24 & 3;
+                    }
+                    pc++;
+                    continue;
+                case OP_EMIT:
+                    if (u.emitter) emit();
+                    pc++;
+                    continue;
                 case OP_END: return Flow::End;
                 case OP_BREAK: return Flow::Break;
                 case OP_BREAKC:
