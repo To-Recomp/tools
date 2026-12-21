@@ -463,6 +463,28 @@ int main() {
         CHECK_EQ(a.rejected[unsigned(Origin::LiteralPool)], uint64_t(1));
     }
 
+    // 16b. `add lr,pc,#4; beq A; bne B`: both branches are calls returning after the pair, A and B are functions (shared code that
+    // ends in `mov pc,lr` is not inlined into the caller).
+    {
+        Prog p;
+        const uint32_t A = kBase + 0x40, B = kBase + 0x50;
+        p.code(kBase, {kPushLr, cmp_imm(1, 0), 0xE28FE004 /* add lr, pc, #4 */, b(kBase + 12, A, 0x0), b(kBase + 16, B, 0x1),
+                       0xE2800064 /* add r0, r0, #100 */, kPopPc});
+        p.code(A, {0xE2800001 /* add r0, r0, #1 */, 0xE1A0F00E /* mov pc, lr */});
+        p.code(B, {0xE2800002 /* add r0, r0, #2 */, 0xE1A0F00E /* mov pc, lr */});
+        Analysis a = analyze(p.img);
+        CHECK(a.lr_calls.count(kBase + 12) && a.lr_calls.count(kBase + 16));
+        CHECK(a.lr_skips.count(kBase + 12));
+        CHECK_EQ(a.lr_skips.count(kBase + 16), size_t(0));
+        CHECK_EQ(a.lr_skips.at(kBase + 12), kBase + 20);
+        CHECK(find(a, A) != nullptr && find(a, B) != nullptr);
+        // without the second branch the first one is not a call: the return address is not the next instruction
+        Prog q;
+        q.code(kBase, {kPushLr, cmp_imm(1, 0), 0xE28FE004, b(kBase + 12, A, 0x0), 0xE2800064, kPopPc});
+        q.code(A, {0xE1A0F00E});
+        CHECK(analyze(q.img).lr_calls.empty());
+    }
+
     // 17. Stats on an empty image and without executable segment do not crash.
     {
         Image none;

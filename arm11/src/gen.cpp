@@ -231,6 +231,11 @@ private:
         std::string code;
         bool falls = true;
         sem(in, lr_call, code, falls);
+        if (lr_call) {
+            // a call made by the first branch of a conditional pair returns to the end of the pair: the second branch must not test the flags the callee changed
+            auto sk = an_.lr_skips.find(in.addr);
+            if (sk != an_.lr_skips.end()) code += S("goto %s;\n", label(sk->second).c_str());
+        }
         if (opt_.comments) out += S("    // %08x %s%s\n", in.addr, format(in).c_str(), lr_call ? "  [call through mov lr,pc]" : "");
         if (opt_.track_pc) out += S("    c.pc = %s;\n", hex(in.addr).c_str());
         if (!code.empty()) {

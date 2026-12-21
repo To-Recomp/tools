@@ -42,6 +42,22 @@ fact:
     mul r0, r0, r4
 1:  pop {r4, pc}
 
+@ the LR idiom with a conditional pair: add lr, pc, #4; beq A; bne B. r0 += 100 + (r1 == 0 ? 1 : 2); A changes the flags before it returns
+.globl lr_pair
+lr_pair:
+    push {lr}
+    cmp r1, #0
+    add lr, pc, #4
+    beq 1f
+    bne 2f
+    add r0, r0, #100
+    pop {pc}
+1:  add r0, r0, #1
+    cmp r0, #200
+    mov pc, lr
+2:  add r0, r0, #2
+    mov pc, lr
+
 @ the LR idiom: mov lr, pc; then an indirect branch is a call, and execution continues after it
 .globl lr_idiom_reg
 lr_idiom_reg:

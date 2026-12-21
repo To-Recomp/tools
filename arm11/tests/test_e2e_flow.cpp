@@ -66,6 +66,8 @@ void check_programs(e2e::Program& p, bool pc_tracking) {
     }
 
     // the call idiom: continues after the branch, for ARM and Thumb targets and for a direct branch
+    expect_r0("lr_pair", "r0=5 r1=0", 106);
+    expect_r0("lr_pair", "r0=5 r1=1", 107);
     expect_r0("lr_idiom_reg", "r0=5 r1=" + twice, 110);
     expect_r0("lr_idiom_mem", "r0=5 r1=200000 m:200004=" + twice, 110);
     expect_r0("lr_idiom_bx", "r0=5 r1=" + add3, 108);
