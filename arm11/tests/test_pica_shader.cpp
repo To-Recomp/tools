@@ -42,6 +42,34 @@ void test_float_formats() {
     CHECK_EQ(f16_to_f32(0x3800), 0.5f);
 }
 
+void test_round_f24() {
+    const float step = std::ldexp(1.0f, -16);  // one unit of the 16-bit mantissa at 1.0
+    CHECK_EQ(round_f24(1.0f), 1.0f);
+    CHECK_EQ(round_f24(1.0f + step / 4), 1.0f);
+    CHECK_EQ(round_f24(1.0f + step * 0.75f), 1.0f + step);
+    CHECK_EQ(round_f24(1.0f + step / 2), 1.0f);                // a tie goes to the even mantissa
+    CHECK_EQ(round_f24(1.0f + step * 1.5f), 1.0f + 2 * step);  // ... which is the upper one here
+    CHECK_EQ(round_f24(-(1.0f + step * 0.75f)), -(1.0f + step));
+    CHECK_EQ(round_f24(2.0f - step / 4), 2.0f);                // the carry moves into the exponent
+    CHECK(std::isinf(round_f24(std::ldexp(1.0f, 64))));        // 2^64 does not fit
+    CHECK(std::isinf(round_f24(std::ldexp(2.0f - step / 2, 63))) );  // rounds up to 2^64
+    CHECK_EQ(round_f24(std::ldexp(2.0f - step, 63)), std::ldexp(2.0f - step, 63));  // the largest finite value
+    CHECK_EQ(round_f24(std::ldexp(1.0f, -62)), std::ldexp(1.0f, -62));
+    CHECK_EQ(round_f24(std::ldexp(1.0f, -63)), 0.0f);          // below the smallest normal: flushed
+    CHECK(!std::signbit(round_f24(-std::ldexp(1.0f, -70))));
+    CHECK(std::isinf(round_f24(-kInf)) && round_f24(-kInf) < 0);
+    CHECK(std::isnan(round_f24(std::numeric_limits<float>::quiet_NaN())));
+    // an instruction's result is rounded when it is written: 1 + 2^-20 cannot be kept
+    Rig r;
+    r.s.swizzle[0] = desc(0xF, xyzw, false, xyzw);
+    r.prog({fmt1(OP_ADD, 0, 0, 1, 0), 0x22u << 26});
+    r.u.v[0] = v4(1, 1, 1, 1), r.u.v[1] = v4(std::ldexp(1.0f, -20), step, 0.75f * step, 0);
+    r.run();
+    CHECK_EQ(r.u.o[0][0], 1.0f);
+    CHECK_EQ(r.u.o[0][1], 1.0f + step);
+    CHECK_EQ(r.u.o[0][2], 1.0f + step);
+}
+
 void test_arithmetic() {
     Rig r;
     r.s.swizzle[0] = desc(0xF, xyzw, false, wzyx);  // src2 reversed
@@ -272,6 +300,7 @@ void test_emit_banks() {
 int main() {
     test_emit();
     test_emit_banks();
+    test_round_f24();
     test_float_formats();
     test_arithmetic();
     test_registers();

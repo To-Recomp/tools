@@ -22,6 +22,24 @@ float f24_to_f32(uint32_t raw) {
     return f;
 }
 
+float round_f24(float x) {
+    uint32_t b;
+    std::memcpy(&b, &x, 4);
+    const uint32_t exp = b >> 23 & 0xFF;
+    if (exp == 0xFF) return x;
+    if (exp < 127 - 62) {  // below the smallest normal 24-bit float
+        b = 0;  // there is no negative zero
+    } else {
+        const uint32_t sign = b & 0x80000000u;
+        uint32_t mag = (b & 0x7FFFFFFFu);
+        mag += 0x3F + (mag >> 7 & 1);  // 7 low mantissa bits go; the carry may bump the exponent
+        mag &= ~0x7Fu;
+        b = mag >= (127u + 64) << 23 ? sign | 0x7F800000u : sign | mag;
+    }
+    std::memcpy(&x, &b, 4);
+    return x;
+}
+
 float f16_to_f32(uint32_t raw) {
     raw &= 0xFFFF;
     const uint32_t sign = raw >> 15, exp = raw >> 10 & 0x1F, mant = raw & 0x3FF;
@@ -78,7 +96,7 @@ struct Interp {
     void write(uint32_t dst, uint32_t mask, const Vec4& v) {
         Vec4& d = dst < 0x10 ? u.o[dst] : u.r[dst & 0xF];
         for (int i = 0; i < 4; i++)
-            if (mask & (8 >> i)) d[i] = v[i];
+            if (mask & (8 >> i)) d[i] = round_f24(v[i]);
     }
     bool cond(uint32_t op, bool refx, bool refy) const {
         const bool x = u.cmp[0] == refx, y = u.cmp[1] == refy;

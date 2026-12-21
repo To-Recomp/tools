@@ -6,13 +6,13 @@
 // vertex pipeline (attribute loaders and formats, fixed attributes, index buffers, vertex shader in software with `pica_shader.hpp`, output
 // semantic map), the geometry shader stage (point, variable-primitive and fixed-primitive input modes, EMIT/SETEMIT, shader primitive topology),
 // primitive assembly (list, strip, fan, shader), near-plane clipping, viewport transform, a scanline rasterizer with perspective-correct
-// attributes, three texture units (nearest filtering, all 2D formats incl. ETC1/ETC1A4, wrap modes, border colour), the six texture environment
+// attributes, three texture units (nearest and bilinear filtering, mipmaps and level of detail, all 2D formats incl. ETC1/ETC1A4, wrap modes, border colour), the six texture environment
 // stages with the combiner buffer, alpha test, stencil and depth test (D16/D24/D24S8), blending, logic ops and the write masks into the tiled colour
 // and depth buffers, and the GX memory fill, display transfer and texture copy.
 //
 // Not implemented (said by a log line when a command list asks for it): fragment lighting, procedural textures, fog, gas and
-// shadow rendering, cube and projective texture types (treated as 2D), linear/mipmap filtering, LOD, texture units 1-2 coordinate quirks, clip planes
-// beyond near, the 24-bit float rounding, per-draw timing and hardware error behaviour (a command that would hang the GPU is skipped).
+// shadow rendering, cube and projective texture types (treated as 2D), texture units 1-2 coordinate quirks, clip planes
+// beyond near, per-draw timing and hardware error behaviour (a command that would hang the GPU is skipped).
 #pragma once
 #include <cstdint>
 #include <functional>

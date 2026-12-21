@@ -6,8 +6,9 @@
 // Geometry shaders: EMIT and SETEMIT (3dbrew "GPU/Shader Instruction Set" format 4) write into a `GeometryEmitter` the unit points at; without
 // one (a vertex shader) they are no-ops.
 //
-// Not emulated: the 24-bit float format (values are host `float`s, the 16-bit mantissa is not rounded), the 4/8/4-deep call/if/loop stacks'
-// overflow behaviour (control flow is structured recursion with a step limit), subnormal handling beyond flushing results.
+// Values are host `float`s rounded to the 24-bit register format (`round_f24`) whenever an instruction writes a register; the intermediate
+// results inside one instruction (the partial sums of a dot product) are not. Not emulated: the 4/8/4-deep call/if/loop stacks' overflow
+// behaviour (control flow is structured recursion with a step limit).
 #pragma once
 #include <array>
 #include <cstdint>
@@ -26,6 +27,9 @@ constexpr int kMaxProgram = 512, kMaxSwizzle = 128, kNumFloatUniforms = 96;
 // Float formats of the GPU registers: 24-bit (1 sign, 7 exponent bias 63, 16 mantissa) and 16-bit (1, 5 bias 15, 10).
 float f24_to_f32(uint32_t raw24);
 float f16_to_f32(uint32_t raw16);
+// A float rounded to what a shader register can hold: 16 mantissa bits (round to nearest, ties to even), exponent range 2^-62 .. 2^63 (smaller
+// magnitudes flush to zero, larger ones become infinity). Infinities and NaNs pass through. The rounding mode is [INFERENCE]: no public source documents it.
+float round_f24(float x);
 
 struct ShaderSetup {
     std::array<uint32_t, kMaxProgram> program{};

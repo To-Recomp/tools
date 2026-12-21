@@ -252,6 +252,7 @@ struct Gpu::Impl {
                         }
                     }
                 }
+                for (int c = 0; c < 4; c++) v[c] = round_f24(v[c]);  // attribute floats arrive as 32-bit, the unit holds 24
                 u.v[reg] = v;
             }
             run_shader(g.vs_.setup, u);
