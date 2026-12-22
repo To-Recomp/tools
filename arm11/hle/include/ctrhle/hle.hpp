@@ -203,6 +203,9 @@ public:
     bool screenshot(uint32_t screen, pica::Image& img);
     // The input (keys, circle pad, touch, motion) the title sees from the next input sample on (see ctrhle/input.hpp; InputMixer merges sources).
     void set_input(const Input& in);
+    // Audio: the DSP's final mix, 160 stereo pairs (interleaved s16 at 32 728.5 Hz) per call, once per audio frame while the DSP runs, on the frame thread.
+    // Without a sink nothing is decoded or mixed. See DspModel for what is modelled.
+    void set_audio_sink(std::function<void(const int16_t* stereo, uint32_t frames)> sink);
     // Logs the next `n` GPU draws in detail (target, viewport, state, the first vertices).
     void log_draws(uint32_t n);
     // Saves the render target as a PNG after every logged draw that wrote pixels (set before the run).

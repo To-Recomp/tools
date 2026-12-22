@@ -1,0 +1,51 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Where the DSP model's final mix goes: a WAV file (always available, for measuring) and an SDL3 audio stream (when built with SDL3).
+// Both take what `ctrhle::Hle::set_audio_sink` delivers: 160 interleaved stereo s16 pairs per audio frame at 32 728 Hz.
+#pragma once
+#include <cstdint>
+#include <cstdio>
+#include <memory>
+#include <string>
+
+namespace arm11host {
+
+constexpr uint32_t kAudioRate = 32728;  // the DSP's 32 728.5 Hz, whole
+
+// A 16-bit stereo PCM WAV file written as the frames arrive; the header sizes are kept current (at least once per second of audio) so a file of a
+// run that is killed is still valid.
+class WavWriter {
+public:
+    static std::unique_ptr<WavWriter> create(const std::string& path, std::string& err);
+    ~WavWriter();
+    void push(const int16_t* stereo, uint32_t frames);
+    uint64_t frames() const { return frames_; }
+    void finish();  // patches the header and closes the file (also done by the destructor)
+
+private:
+    WavWriter() = default;
+    void patch();
+    std::FILE* f_ = nullptr;
+    uint64_t frames_ = 0, patched_ = 0;
+};
+
+#ifdef ARM11_HAVE_SDL
+// Plays the frames through the default audio device. At most `max_queued_ms` of audio wait in the stream: when the player falls behind, the oldest
+// is not kept (a stall of the emulation is not turned into a delay of everything after it).
+class SdlAudio {
+public:
+    static std::unique_ptr<SdlAudio> create(std::string& err, uint32_t max_queued_ms = 250);
+    ~SdlAudio();
+    void push(const int16_t* stereo, uint32_t frames);
+    uint32_t queued_bytes() const;
+    uint64_t dropped_frames() const { return dropped_; }
+
+private:
+    SdlAudio() = default;
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+    uint32_t max_queued_ms_ = 250;
+    uint64_t dropped_ = 0;
+};
+#endif
+
+}  // namespace arm11host

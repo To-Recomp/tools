@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // PICA200 texture formats (internal to the GPU model).
 #pragma once
+#include <atomic>
 #include <cstdint>
+#include <memory>
+#include <mutex>
+#include <vector>
 
 #include "ctrhle/pica.hpp"
 
@@ -14,6 +18,29 @@ Rgba decode_texel(uint32_t fmt, const uint8_t* data, uint32_t size, uint32_t w, 
 // texture coordinate wrap modes of the unit's config word
 int32_t wrap_coord(uint32_t mode, int32_t c, int32_t size);
 
+// A texture chain decoded to RGBA8 on demand, one 8x8 tile at a time, shared by every fragment (and thread) that samples it. A texel is decoded
+// from the tiled data once instead of for every sample that touches it. `data` must outlive the object.
+class DecodedTexture {
+public:
+    DecodedTexture(uint32_t fmt, uint32_t w, uint32_t h, uint32_t levels, const uint8_t* data, uint32_t size);
+    uint32_t level_offset(uint32_t level) const { return levels_[level].offset; }
+    // texel (x, y) of `level`, y counting from the top row of the stored data (the arguments of decode_texel); both inside the level
+    Rgba texel(uint32_t level, uint32_t x, uint32_t y);
+
+private:
+    struct Level {
+        uint32_t w = 0, h = 0, offset = 0, tiles_x = 0;
+        std::vector<Rgba> px;
+        std::unique_ptr<std::atomic<uint8_t>[]> done;  // per tile
+    };
+    void decode_tile(Level& l, uint32_t level, uint32_t tile);
+    uint32_t fmt_;
+    const uint8_t* data_;
+    uint32_t size_;
+    std::vector<Level> levels_;
+    std::mutex mu_;
+};
+
 // One texture unit's sampling state. `data` holds the base level followed by the mip levels (`max_level` + 1 levels in all, each level
 // half the size of the previous one, tiled like the base level).
 struct TextureSampler {
@@ -25,6 +52,7 @@ struct TextureSampler {
     float lod_bias = 0.0f;
     const uint8_t* data = nullptr;
     uint32_t size = 0;
+    DecodedTexture* cache = nullptr;  // optional: decoded texels of `data` (the sampler then never decodes itself)
 };
 // Bytes of the base level and `levels` - 1 mip levels below it.
 uint32_t texture_chain_bytes(uint32_t fmt, uint32_t w, uint32_t h, uint32_t levels);

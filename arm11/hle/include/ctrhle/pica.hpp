@@ -7,10 +7,10 @@
 // semantic map), the geometry shader stage (point, variable-primitive and fixed-primitive input modes, EMIT/SETEMIT, shader primitive topology),
 // primitive assembly (list, strip, fan, shader), near-plane clipping, viewport transform, a scanline rasterizer with perspective-correct
 // attributes, three texture units (nearest and bilinear filtering, mipmaps and level of detail, all 2D formats incl. ETC1/ETC1A4, wrap modes, border colour), the six texture environment
-// stages with the combiner buffer, alpha test, stencil and depth test (D16/D24/D24S8), blending, logic ops and the write masks into the tiled colour
+// stages with the combiner buffer, alpha test, stencil and depth test (D16/D24/D24S8), blending, logic ops fog (linear and table, depth from the depth map, flip), and the write masks into the tiled colour
 // and depth buffers, and the GX memory fill, display transfer and texture copy.
 //
-// Not implemented (said by a log line when a command list asks for it): fragment lighting, procedural textures, fog, gas and
+// Not implemented (said by a log line when a command list asks for it): fragment lighting, procedural textures, gas and
 // shadow rendering, cube and projective texture types (treated as 2D), texture units 1-2 coordinate quirks, clip planes
 // beyond near, per-draw timing and hardware error behaviour (a command that would hang the GPU is skipped).
 #pragma once
@@ -63,6 +63,7 @@ struct Stats {
     uint64_t geometry_draws = 0, geometry_runs = 0;                         // draws with the geometry stage on, geometry shader runs
     uint64_t fills = 0, display_transfers = 0, texture_copies = 0;
     uint64_t texture_reads = 0;
+    uint64_t draw_ns = 0, blit_ns = 0;  // wall time spent in draws (vertices to fragments) and in fills, transfers and copies
     // Where draws, triangles and fragments went (a debugging aid: each draw, triangle and fragment is counted under exactly one reason).
     // draws = draws_empty + draws_no_target + draws_bad_buffer + draws_assembled; triangles_in = tri_nonfinite + tri_clip_dropped + tri_degenerate + tri_culled +
     // tri_outside + tri_no_coverage + triangles_with_pixels (= `triangles` minus the culled and degenerate ones); `fragments` = the pixels inside a drawn triangle.
@@ -131,6 +132,8 @@ private:
     uint32_t default_attr_index_ = 0, default_count_ = 0, default_buf_[4] = {};
     Vec4 default_attr_[16];
     uint32_t depth_ = 0;
+    uint32_t fog_lut_[128] = {};  // GPUREG_FOG_LUT_DATA: bits 0-12 difference to the next entry, 13-23 value (fixed point 0.11)
+    uint32_t fog_lut_index_ = 0;
     bool verbose_ = false;
     std::atomic<uint32_t> log_draws_{0};
     std::string dump_dir_;

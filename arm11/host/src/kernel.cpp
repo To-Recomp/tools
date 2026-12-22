@@ -120,7 +120,7 @@ void Kernel::thread_main(std::shared_ptr<Cpu> cpu, uint32_t entry_key, std::shar
         Baton* b;
         Core(Baton* x, uint32_t priority) : b(x) { if (b) b->lock(priority); }
         ~Core() { if (b) b->unlock(); }
-    } core(serialize_ ? &baton_ : nullptr, cpu->thread_id < kMaxThreads ? tinfo_[cpu->thread_id].priority.load() : 0x30);
+    } core(serialize_ && on_app_core(*cpu) ? &baton_ : nullptr, cpu->thread_id < kMaxThreads ? tinfo_[cpu->thread_id].priority.load() : 0x30);
     try {
         rt::run_function(*cpu, entry_key);
         if (cpu->thread_id == 0) hostlog(sys_, "the entry function of the main thread returned");
@@ -473,7 +473,10 @@ void Kernel::svc_create_thread(Cpu& c) {
         self->name = "thread " + std::to_string(next_thread_id_);
         thread_objs_[next_thread_id_] = self;
         cpu->tls = tls_for(next_thread_id_);
-        if (next_thread_id_ < kMaxThreads) tinfo_[next_thread_id_].priority = c.r[0] & 0x3F;
+        if (next_thread_id_ < kMaxThreads) {
+            tinfo_[next_thread_id_].priority = c.r[0] & 0x3F;
+            tinfo_[next_thread_id_].other_core = int32_t(c.r[4]) >= 1;  // -2 default and -1 all cores run on the application core here
+        }
         cpu->r[0] = arg;
         cpu->r[13] = stack_top;
         next_thread_id_++;
@@ -935,6 +938,7 @@ void Kernel::install() {
         for (unsigned i : {0x0Au, 0x22u, 0x24u, 0x25u, 0x32u}) {  // SleepThread, ArbitrateAddress, WaitSynchronization1/N, SendSyncRequest
             auto inner = h[i];
             h[i] = [this, inner](Cpu& c, uint32_t imm) {
+                if (!on_app_core(c)) return inner(c, imm);
                 baton_.unlock();
                 try {
                     inner(c, imm);
@@ -946,6 +950,7 @@ void Kernel::install() {
             };
         }
         sys_.poll_hook = [this](Cpu& c) {
+            if (!on_app_core(c)) return;
             const uint32_t prio = priority_of(c);
             if (baton_.contended(prio)) {
                 baton_.unlock();

@@ -65,7 +65,8 @@ struct KObject {
 // a time; the kernel runs the ready thread of the highest priority (0 is the highest, 0x3F the lowest), threads of one priority take turns, and
 // a thread that becomes ready preempts a running one of lower priority at once. That is what the code was written against (a worker of low
 // priority only runs when the threads that feed it are asleep); running them truly in parallel loses wakeups in protocols that check a flag in
-// user mode and then wait in the kernel.
+// user mode and then wait in the kernel. Threads created for another core (processor 1 and up: the system core) do not take the baton: they run
+// beside the application core, as on the console, where a producer on one core and its consumer on the other do not wait for each other.
 class Baton {
 public:
     void lock(uint32_t priority) {
@@ -142,6 +143,8 @@ public:
     bool read_screen(uint32_t screen, ctrhle::pica::Image& img) { return hle_->screenshot(screen, img); }
     // The input the title sees (keys, circle pad, touch, motion).
     void set_input(const ctrhle::Input& in) { hle_->set_input(in); }
+    // The DSP's final mix (see Hle::set_audio_sink).
+    void set_audio_sink(std::function<void(const int16_t*, uint32_t)> sink) { hle_->set_audio_sink(std::move(sink)); }
     void log_draws(uint32_t n) { hle_->log_draws(n); }
     void set_gpu_dump_dir(const std::string& d) { hle_->set_gpu_dump_dir(d); }
 
@@ -176,11 +179,13 @@ private:
         std::atomic<uint64_t> svcs{0};
         std::atomic<arm11rt::Cpu*> cpu{nullptr};
         std::atomic<uint32_t> priority{0x30};  // 3dbrew thread priority: 0 highest, 0x3F lowest (what the application core is handed out by)
+        std::atomic<bool> other_core{false};   // created for the system core (processor 1 or higher): it runs beside the application core, not on it
         std::string waiting;  // under mu_: the objects a WaitSynchronization is blocked on
     };
     static constexpr uint32_t kMaxThreads = 128;
     std::mutex tinfo_mu_;  // guards `cpu` of tinfo_ against the end of the thread it points to
     ThreadInfo tinfo_[kMaxThreads];
+    bool on_app_core(const arm11rt::Cpu& c) const { return c.thread_id >= kMaxThreads || !tinfo_[c.thread_id].other_core; }
     uint32_t priority_of(const arm11rt::Cpu& c) const { return c.thread_id < kMaxThreads ? tinfo_[c.thread_id].priority.load() : 0x30; }
     void dump_threads();
     void dump_arbiters();

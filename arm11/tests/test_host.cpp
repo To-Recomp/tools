@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // 3ds-run end to end: a program assembled from host_programs/<name>.s is wrapped in a synthetic NCCH, arm11-gen turns it into C++,
 // the host compiler builds it with the 3ds-run host library, and the resulting 3ds-run is started on the image.
-// Usage: test_host <basic|threads|mutex_exit|arbiter|hle_srv|hle_gsp|hle_errf|unimplemented_svc|spin|bad_call|timer|thread_gone>
+// Usage: test_host <basic|threads|syscore|mutex_exit|arbiter|hle_srv|hle_gsp|hle_errf|unimplemented_svc|spin|bad_call|timer|thread_gone>
 #include <cstring>
 #include <fstream>
 
@@ -15,6 +15,7 @@
 #include "host_programs/hle_srv.inc"
 #include "host_programs/mutex_exit.inc"
 #include "host_programs/spin.inc"
+#include "host_programs/syscore.inc"
 #include "host_programs/timer.inc"
 #include "host_programs/thread_gone.inc"
 #include "host_programs/threads.inc"
@@ -54,6 +55,7 @@ int main(int argc, char** argv) {
     else if (name == "hle_gsp") text = bytes_of(kHostHleGspWords, sizeof kHostHleGspWords / 4);
     else if (name == "hle_errf") text = bytes_of(kHostHleErrfWords, sizeof kHostHleErrfWords / 4);
     else if (name == "unimplemented_svc") text = bytes_of(kHostUnimplementedSvcWords, sizeof kHostUnimplementedSvcWords / 4);
+    else if (name == "syscore") text = bytes_of(kHostSyscoreWords, sizeof kHostSyscoreWords / 4);
     else if (name == "spin") text = bytes_of(kHostSpinWords, sizeof kHostSpinWords / 4);
     else if (name == "timer") text = bytes_of(kHostTimerWords, sizeof kHostTimerWords / 4);
     else if (name == "thread_gone") text = bytes_of(kHostThreadGoneWords, sizeof kHostThreadGoneWords / 4);
@@ -107,6 +109,10 @@ int main(int argc, char** argv) {
             rc = run("--timeout 60", out);
             if (rc != 0) std::fprintf(stderr, "%s\n", out.c_str());
             CHECK_EQ(rc, 0);
+        } else if (name == "syscore") {
+            rc = run("--timeout 20", out);  // a thread for the system core spins at a higher priority than the main thread and still lets it run
+            if (rc != 7) std::fprintf(stderr, "%s\n", out.c_str());
+            CHECK_EQ(rc, 7);
         } else if (name == "mutex_exit") {
             rc = run("--timeout 20", out);
             if (rc != 0) std::fprintf(stderr, "%s\n", out.c_str());

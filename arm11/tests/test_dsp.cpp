@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // DspModel: the audio pipe protocol, the double-buffered shared memory regions and the source bookkeeping, against a flat DSP memory.
+#include <algorithm>
+#include <cmath>
 #include <cstring>
 
 #include "check.hpp"
@@ -332,6 +334,222 @@ void test_region_choice_wraps() {
 
 }  // namespace
 
+// ---- audio: decoding and mixing ---------------------------------------------------------------------------------------------------------
+
+// A reference ADPCM encoder written independently of the decoder: it picks the nibble that comes closest to a target signal with the same filter
+// (scale 0, coefficient pair `idx`), so decoding its output must reproduce the closed-loop reconstruction the encoder tracked.
+std::vector<uint8_t> adpcm_encode(const std::vector<int>& target, int idx, int scale, const int16_t coef[16], std::vector<int>& expect) {
+    std::vector<uint8_t> out;
+    int y1 = 0, y2 = 0;
+    for (size_t i = 0; i < target.size(); i += 14) {
+        out.push_back(uint8_t(idx << 4 | scale));
+        uint8_t byte = 0;
+        for (size_t k = 0; k < 14; k++) {
+            const int want = i + k < target.size() ? target[i + k] : 0;
+            int best = 0, best_err = 1 << 30, best_v = 0;
+            for (int n = -8; n < 8; n++) {
+                const int v = std::clamp(((n * (1 << scale) << 11) + 0x400 + coef[idx * 2] * y1 + coef[idx * 2 + 1] * y2) >> 11, -32768, 32767);
+                if (std::abs(v - want) < best_err) best_err = std::abs(v - want), best = n, best_v = v;
+            }
+            byte = k & 1 ? uint8_t(byte | (best & 15)) : uint8_t((best & 15) << 4);
+            if (k & 1) out.push_back(byte);
+            y2 = y1, y1 = best_v;
+            if (i + k < target.size()) expect.push_back(best_v);
+        }
+    }
+    return out;
+}
+
+void test_decoders() {
+    // PCM8 scales to 16 bits, PCM16 is little endian, stereo stays interleaved
+    const uint8_t p8[] = {0x00, 0x7F, 0x80, 0xFF};
+    auto d8 = decode_pcm8(p8, 2, 2);
+    CHECK(d8.size() == 4 && d8[0] == 0 && d8[1] == 127 * 256 && d8[2] == -128 * 256 && d8[3] == -256);
+    const uint8_t p16[] = {0x34, 0x12, 0x00, 0x80};
+    auto d16 = decode_pcm16(p16, 2, 1);
+    CHECK(d16.size() == 2 && d16[0] == 0x1234 && d16[1] == -32768);
+    // ADPCM with the coefficient pair 0 = (0, 0): every sample is nibble * 2^scale, the first nibble is the high one, nibbles above 7 are negative
+    int16_t coef[16] = {};
+    int16_t yn[2] = {};
+    const uint8_t a0[8] = {0x03, 0x1F, 0x78, 0x80, 0x00, 0x00, 0x00, 0x00};  // scale 3, pair 0
+    auto d = decode_adpcm(a0, 14, coef, yn);
+    CHECK(d.size() == 14);
+    CHECK(d[0] == 1 * 8 && d[1] == -1 * 8 && d[2] == 7 * 8 && d[3] == -8 * 8 && d[4] == -8 * 8 && d[5] == 0);
+    // a pair that feeds the previous sample back (coefficient 2048 = 1.0 in 11 bit fixed point): a running sum; the history carries into the next call
+    coef[2] = 2048;  // pair 1: c0 = 1.0
+    const uint8_t a1[8] = {0x10, 0x11, 0x11, 0x1F, 0x00, 0x00, 0x00, 0x00};  // pair 1, scale 0: +1 +1 +1 +1 +1 -1 ...
+    yn[0] = 100, yn[1] = 0;
+    d = decode_adpcm(a1, 6, coef, yn);
+    CHECK(d.size() == 6 && d[0] == 101 && d[3] == 104 && d[4] == 105 && d[5] == 104);
+    CHECK(yn[0] == 104 && yn[1] == 105);
+    // clamped to 16 bits
+    yn[0] = 32767, yn[1] = 0;
+    d = decode_adpcm(a1, 2, coef, yn);
+    CHECK(d[0] == 32767 && d[1] == 32767);
+    // against the independent encoder: a sine at a coefficient pair that predicts it (2 cos w, -1 in 11 bit fixed point)
+    int16_t c2[16] = {};
+    const double w = 0.15;
+    c2[2] = int16_t(std::lround(2 * std::cos(w) * 2048)), c2[3] = -2048;
+    std::vector<int> target, expect;
+    for (int i = 0; i < 100; i++) target.push_back(int(3000 * std::sin(w * i)));
+    auto enc = adpcm_encode(target, 1, 4, c2, expect);
+    int16_t y[2] = {};
+    auto dec = decode_adpcm(enc.data(), 100, c2, y);
+    CHECK(dec.size() == 100);
+    bool same = true;
+    double err = 0;
+    for (int i = 0; i < 100; i++) same = same && dec[i] == expect[i], err += std::abs(dec[i] - target[i]);
+    CHECK(same);
+    CHECK(err / 100 < 600);  // the coded signal follows the target (16 nibble levels of 16 each: far from exact, far from silence)
+}
+
+struct AudioRig : Rig {
+    std::vector<uint8_t> fcram = std::vector<uint8_t>(0x100000);
+    std::vector<int16_t> out;  // everything the sink got, stereo interleaved
+    AudioRig() {
+        dsp.read_physical = [this](uint32_t p, void* d, uint32_t n) {
+            if (p < 0x20000000 || uint64_t(p) - 0x20000000 + n > fcram.size()) return false;
+            std::memcpy(d, &fcram[p - 0x20000000], n);
+            return true;
+        };
+        dsp.on_audio = [this](const int16_t* s, uint32_t frames) { out.insert(out.end(), s, s + frames * 2); };
+        start();
+    }
+    void pcm16(uint32_t at, const std::vector<int16_t>& v) {
+        for (size_t i = 0; i < v.size(); i++) fcram[at + 2 * i] = uint8_t(v[i]), fcram[at + 2 * i + 1] = uint8_t(v[i] >> 8);
+    }
+    // configures source `i` in region 0 with an embedded buffer and enables it; `flags1`: mono 1 / stereo 2 | format << 2
+    void source(uint32_t i, uint32_t addr, uint32_t len, uint16_t flags1, float rate, float gl, float gr, bool loop = false, uint16_t id = 1) {
+        const uint32_t c = mem.cfg(0, i);
+        mem.p32(c, 1u << 16 | 1u << 18 | 1u << 25 | 1u << 30 | 1u << 0 | 1u << 1);
+        mem.m[c + 0xA0] = 1;
+        uint32_t b;
+        std::memcpy(&b, &rate, 4);
+        mem.p32(c + 0x34, b);
+        std::memcpy(&b, &gl, 4);
+        mem.p32(c + 0x04, b);
+        std::memcpy(&b, &gr, 4);
+        mem.p32(c + 0x08, b);
+        mem.p32dsp(c + 0xAC, addr);
+        mem.p32dsp(c + 0xB0, len);
+        mem.p16(c + 0xB4, flags1);
+        mem.p16(c + 0xBC, loop ? 2 : 0);
+        mem.p16(c + 0xBE, id);
+    }
+    std::vector<int16_t> frame(size_t n) const { return std::vector<int16_t>(out.begin() + long(n) * 320, out.begin() + long(n + 1) * 320); }
+};
+
+void test_mix_pcm16() {
+    AudioRig r;
+    std::vector<int16_t> ramp(400);
+    for (int i = 0; i < 400; i++) ramp[i] = int16_t(100 * i);
+    r.pcm16(0x1000, ramp);
+    r.source(0, 0x20001000, 400, 1 | 1 << 2, 1.0f, 1.0f, 0.5f);  // mono PCM16, rate 1, left gain 1, right gain 0.5
+    present(r, 0, 1);
+    r.dsp.tick();
+    CHECK_EQ(r.out.size(), size_t(320));
+    for (int k = 0; k < 160; k++) {
+        CHECK_EQ(r.out[2 * k], int16_t(100 * k));          // rate 1, interpolation at whole samples: the input exactly
+        CHECK_EQ(r.out[2 * k + 1], int16_t(50 * k));       // gain 0.5 on the right
+    }
+    present(r, 1, 2);
+    r.dsp.tick();  // the next frame continues with samples 160..319
+    CHECK_EQ(r.out[320], int16_t(100 * 160));
+    CHECK_EQ(r.out[320 + 2 * 159], int16_t(100 * 319));
+    present(r, 0, 3);
+    r.dsp.tick();  // 80 samples left, then silence
+    CHECK_EQ(r.out[640 + 2 * 79], int16_t(100 * 399));
+    CHECK_EQ(r.out[640 + 2 * 80], 0);
+    CHECK_EQ(r.out[640 + 2 * 159], 0);
+    present(r, 1, 4);
+    r.dsp.tick();  // finished: silence
+    for (int k = 0; k < 320; k++) CHECK_EQ(r.out[960 + k], 0);
+}
+
+void test_mix_resample_stereo_pcm8() {
+    AudioRig r;
+    // stereo PCM8: left 0, 16, 32, ... right the negative; at rate 0.5 every other output sample lies between two inputs
+    std::vector<uint8_t> raw;
+    for (int i = 0; i < 200; i++) raw.push_back(uint8_t(i)), raw.push_back(uint8_t(-i));
+    std::memcpy(&r.fcram[0x2000], raw.data(), raw.size());
+    r.source(1, 0x20002000, 200, 2 | 0 << 2, 0.5f, 1.0f, 1.0f);
+    present(r, 0, 1);
+    r.dsp.tick();
+    CHECK_EQ(r.out[2 * 0], 0);
+    CHECK_EQ(r.out[2 * 2], 256);             // input sample 1 (value 1 << 8)
+    CHECK_EQ(r.out[2 * 1], 128);             // halfway between samples 0 and 1
+    CHECK_EQ(r.out[2 * 1 + 1], -128);        // the right channel is its own
+    CHECK_EQ(r.out[2 * 40], 20 * 256);
+    // the status counted 80 input samples, the output used 80.5 of them (the extra one only interpolates)
+    CHECK_EQ(r.mem.u32dsp(r.mem.sts(1, 1) + 4), 80u);
+}
+
+void test_mix_two_sources_and_clip() {
+    AudioRig r;
+    r.pcm16(0x1000, std::vector<int16_t>(300, 20000));
+    r.pcm16(0x2000, std::vector<int16_t>(300, 20000));
+    r.source(0, 0x20001000, 300, 1 | 1 << 2, 1.0f, 1.0f, 1.0f);
+    r.source(2, 0x20002000, 300, 1 | 1 << 2, 1.0f, 1.0f, 0.0f);
+    present(r, 0, 1);
+    r.dsp.tick();
+    CHECK_EQ(r.out[0], 32767);   // 20000 + 20000 clips
+    CHECK_EQ(r.out[1], 20000);   // the second source has no right gain
+}
+
+void test_mix_buffers_chain_and_loop() {
+    {
+        AudioRig r;
+        std::vector<int16_t> ramp(100);
+        for (int i = 0; i < 100; i++) ramp[i] = int16_t(10 * i);
+        r.pcm16(0x1000, ramp);
+        r.source(0, 0x20001000, 100, 1 | 1 << 2, 1.0f, 1.0f, 1.0f, true);  // looping: after sample 99 comes sample 0 again
+        present(r, 0, 1);
+        r.dsp.tick();
+        for (int k = 0; k < 160; k++) CHECK_EQ(r.out[2 * k], int16_t(10 * (k % 100)));
+    }
+    {
+        AudioRig r;
+        r.pcm16(0x1000, std::vector<int16_t>(100, 1000));
+        r.pcm16(0x2000, std::vector<int16_t>(100, -2000));
+        r.source(0, 0x20001000, 100, 1 | 1 << 2, 1.0f, 1.0f, 1.0f, false, 1);  // the embedded buffer, id 1
+        const uint32_t c = r.mem.cfg(0, 0);
+        r.mem.p32(c, r.mem.u32(c) | 1u << 19);  // and slot 0 of the queue: 100 samples of -2000, id 2
+        r.mem.p16(c + 0x4A, 1);
+        r.mem.p32dsp(c + 0x4C, 0x20002000);
+        r.mem.p32dsp(c + 0x4C + 4, 100);
+        r.mem.p16(c + 0x4C + 0x10, 2);
+        present(r, 0, 1);
+        r.dsp.tick();
+        CHECK_EQ(r.out[2 * 0], 1000);
+        CHECK_EQ(r.out[2 * 99], 1000);
+        CHECK_EQ(r.out[2 * 100], -2000);  // no gap between the buffers
+        CHECK_EQ(r.out[2 * 159], -2000);
+    }
+}
+
+void test_mix_adpcm_source() {
+    AudioRig r;
+    int16_t coef[16] = {};
+    coef[0] = 2048;  // pair 0: c0 = 1.0 (a running sum)
+    std::vector<uint8_t> frames;
+    for (int f = 0; f < 3; f++) {
+        frames.push_back(0x00 | 0);                  // pair 0, scale 0
+        for (int i = 0; i < 7; i++) frames.push_back(0x11);  // +1 +1 per byte: 14 samples of +1
+    }
+    std::memcpy(&r.fcram[0x3000], frames.data(), frames.size());
+    // coefficients of source 0 in the region the DSP reads
+    for (int k = 0; k < 16; k++) r.mem.p16(kRegionOffset[0] + off::AdpcmCoefficients + 2 * k, uint16_t(coef[k]));
+    r.source(0, 0x20003000, 42, 1 | 2 << 2, 1.0f, 1.0f, 1.0f);
+    const uint32_t c = r.mem.cfg(0, 0);
+    r.mem.p32(c, r.mem.u32(c) | 1u << 2 | 1u << 3);  // coefficients dirty
+    r.mem.p16(c + 0xBC, 1);                           // adpcm_dirty: the history from the configuration (yn = 1000, 0)
+    r.mem.p16(c + 0xB8, 1000);
+    present(r, 0, 1);
+    r.dsp.tick();
+    for (int k = 0; k < 42; k++) CHECK_EQ(r.out[2 * k], int16_t(1001 + k));
+    CHECK_EQ(r.out[2 * 42], 0);  // the buffer is over
+}
+
 int main() {
     test_layout();
     test_pipe_protocol();
@@ -343,5 +561,11 @@ int main() {
     test_consumption_rate();
     test_buffers_play_in_id_order();
     test_region_choice_wraps();
+    test_decoders();
+    test_mix_pcm16();
+    test_mix_resample_stereo_pcm8();
+    test_mix_two_sources_and_clip();
+    test_mix_buffers_chain_and_loop();
+    test_mix_adpcm_source();
     return check_result();
 }

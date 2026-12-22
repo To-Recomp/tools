@@ -20,6 +20,10 @@ foreach(t dsp y2r pica_shader pica_gpu)
   add_test(NAME arm11_${t} COMMAND test_${t})
 endforeach()
 
+# Rasterizer benchmark (not a test, not built by default): cmake --build . --target bench_pica
+add_executable(bench_pica EXCLUDE_FROM_ALL bench_pica.cpp)
+target_link_libraries(bench_pica PRIVATE ctrhle)
+
 # The invalid-VFP-operation debugging hook of the runtime.
 add_executable(test_invalid_op test_invalid_op.cpp)
 target_link_libraries(test_invalid_op PRIVATE arm11_testlib arm11rt)
@@ -61,8 +65,19 @@ if(TARGET SDL3::SDL3)
   set_tests_properties(arm11_window PROPERTIES ENVIRONMENT "SDL_VIDEODRIVER=dummy;SDL_AUDIODRIVER=dummy")
 endif()
 
+# The audio outputs: the WAV writer and (SDL3) the audio stream on the dummy driver.
+add_executable(test_audio test_audio.cpp)
+target_link_libraries(test_audio PRIVATE arm11_testlib arm11host)
+target_include_directories(test_audio PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../host/include)
+add_test(NAME arm11_audio COMMAND test_audio)
+if(TARGET SDL3::SDL3)
+  target_compile_definitions(test_audio PRIVATE ARM11_HAVE_SDL=1)
+  target_link_libraries(test_audio PRIVATE SDL3::SDL3)
+  set_tests_properties(arm11_audio PROPERTIES ENVIRONMENT "SDL_AUDIODRIVER=dummy")
+endif()
+
 # 3ds-run end to end: arm11-gen on a synthetic NCCH, the generated sources built with the host library.
-foreach(t basic threads mutex_exit arbiter hle_srv hle_gsp hle_errf unimplemented_svc spin bad_call timer thread_gone)
+foreach(t basic threads syscore mutex_exit arbiter hle_srv hle_gsp hle_errf unimplemented_svc spin bad_call timer thread_gone)
   add_executable(test_host_${t} test_host.cpp)
   target_link_libraries(test_host_${t} PRIVATE arm11_testlib)
   target_compile_definitions(test_host_${t} PRIVATE ${E2E_DEFS}

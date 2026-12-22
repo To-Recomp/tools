@@ -3,6 +3,7 @@
 #include "ctrhle/dsp_model.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 
@@ -52,7 +53,113 @@ void enqueue(Source& s, const Source::Buf& b) {
     s.queued++, s.queued_samples += b.length;
 }
 
+// extra fields of a SourceConfiguration entry (3dbrew / Citra family layout)
+constexpr uint32_t C_Gain = 0x04, C_Interp = 0x38, C_Flags1 = 0xB4, C_AdpcmYn = 0xB8;
+constexpr uint32_t D_Format = 1u << 0, D_MonoStereo = 1u << 1, D_AdpcmCoef = 1u << 2, D_Interp = 1u << 17, D_Gain0 = 1u << 25;
+
 }  // namespace
+
+namespace dsp {
+
+std::vector<int16_t> decode_pcm8(const uint8_t* data, uint32_t samples, uint32_t channels) {
+    std::vector<int16_t> out(size_t(samples) * channels);
+    for (size_t i = 0; i < out.size(); i++) out[i] = int16_t(int8_t(data[i]) * 256);
+    return out;
+}
+
+std::vector<int16_t> decode_pcm16(const uint8_t* data, uint32_t samples, uint32_t channels) {
+    std::vector<int16_t> out(size_t(samples) * channels);
+    for (size_t i = 0; i < out.size(); i++) out[i] = int16_t(data[2 * i] | data[2 * i + 1] << 8);
+    return out;
+}
+
+std::vector<int16_t> decode_adpcm(const uint8_t* data, uint32_t samples, const int16_t coef[16], int16_t yn[2]) {
+    std::vector<int16_t> out;
+    out.reserve(samples);
+    int y1 = yn[0], y2 = yn[1];
+    for (uint32_t frame = 0; out.size() < samples; frame++) {
+        const uint8_t* p = data + size_t(frame) * 8;
+        const int scale = p[0] & 15, idx = p[0] >> 4 & 7;
+        const int c0 = coef[idx * 2], c1 = coef[idx * 2 + 1];
+        for (uint32_t i = 0; i < 14 && out.size() < samples; i++) {
+            const uint32_t nibble = i & 1 ? p[1 + i / 2] & 15 : p[1 + i / 2] >> 4;
+            const int n = nibble >= 8 ? int(nibble) - 16 : int(nibble);
+            int v = (n * (1 << scale) * 2048 + 0x400 + c0 * y1 + c1 * y2) >> 11;
+            v = std::clamp(v, -32768, 32767);
+            y2 = y1, y1 = v;
+            out.push_back(int16_t(v));
+        }
+    }
+    yn[0] = int16_t(y1), yn[1] = int16_t(y2);
+    return out;
+}
+
+}  // namespace dsp
+
+// Decodes the buffer's samples from physical memory (only when an audio sink is attached). The ADPCM history is the configuration's when it says so
+// (`adpcm_dirty`), otherwise the one the previous buffer ended with.
+void DspModel::decode_buffer(dsp::Source& s, dsp::Source::Buf& b, const int16_t yn_cfg[2], bool adpcm_dirty) {
+    if (!on_audio || !read_physical || !b.length || b.length > (1u << 22)) return;
+    const uint32_t channels = s.format == 2 ? 1 : std::max<uint32_t>(s.channels, 1);
+    const uint32_t bytes = s.format == 0 ? b.length * channels : s.format == 1 ? b.length * channels * 2 : (b.length + 13) / 14 * 8;
+    std::vector<uint8_t> raw(bytes);
+    if (!read_physical(b.address, raw.data(), bytes)) return;
+    b.channels = uint8_t(channels);
+    if (s.format == 0) {
+        b.pcm = std::make_shared<std::vector<int16_t>>(decode_pcm8(raw.data(), b.length, channels));
+    } else if (s.format == 1) {
+        b.pcm = std::make_shared<std::vector<int16_t>>(decode_pcm16(raw.data(), b.length, channels));
+    } else {
+        if (adpcm_dirty) s.adpcm_yn[0] = yn_cfg[0], s.adpcm_yn[1] = yn_cfg[1];
+        b.pcm = std::make_shared<std::vector<int16_t>>(decode_adpcm(raw.data(), b.length, s.adpcm_coef, s.adpcm_yn));
+    }
+}
+
+// One frame of the source, before the playback position moves: the 160 output samples read the input at frac0 + k * rate (the input samples the
+// model's own bookkeeping consumes this frame), following the queue and the loops; where nothing is left the input is silence.
+void DspModel::render_source(dsp::Source& s, double frac0, float* mix) {
+    const double rate = s.rate;
+    const size_t need = size_t(std::ceil(frac0 + rate * kSamplesPerFrame)) + 2;
+    std::vector<int16_t> in(need * 2, 0);  // stereo frames; a mono source is duplicated
+    size_t got = 0, qi = 0;
+    uint32_t pos = s.queue.empty() ? 0 : s.front_started ? s.position : s.queue[0].start;
+    while (got < need && qi < s.queue.size()) {
+        const Source::Buf& b = s.queue[qi];
+        if (!b.pcm || !b.length || pos >= b.length) {
+            if (b.looping && b.pcm && b.length && pos >= b.length) {
+                pos = 0;
+                continue;
+            }
+            qi++;
+            if (qi < s.queue.size()) pos = s.queue[qi].start;
+            continue;
+        }
+        const size_t take = std::min<size_t>(need - got, b.length - pos);
+        const int16_t* src = b.pcm->data() + size_t(pos) * b.channels;
+        for (size_t i = 0; i < take; i++) {
+            const int16_t l = src[i * b.channels], r = b.channels == 2 ? src[i * b.channels + 1] : l;
+            in[(got + i) * 2] = l, in[(got + i) * 2 + 1] = r;
+        }
+        got += take, pos += uint32_t(take);
+        if (pos >= b.length) {
+            if (b.looping) {
+                pos = 0;
+            } else {
+                qi++;
+                if (qi < s.queue.size()) pos = s.queue[qi].start;
+            }
+        }
+    }
+    for (uint32_t k = 0; k < kSamplesPerFrame; k++) {
+        const double t = frac0 + double(k) * rate;
+        const size_t i = size_t(t);
+        const float f = s.interpolation == 2 ? 0.0f : float(t - double(i));
+        for (int c = 0; c < 2; c++) {
+            const float a = in[i * 2 + c], d = in[(i + 1) * 2 + c];
+            mix[k * 2 + c] += (a + (d - a) * f) * s.gain[c];
+        }
+    }
+}
 
 void DspModel::reset() {
     for (auto& p : pipe_) p.clear();
@@ -147,6 +254,8 @@ void DspModel::process_sources(uint32_t rd, uint32_t wr) {
     std::vector<uint8_t> cfg(kNumSources * off::ConfigSize);
     if (!mem_.read(kRegionOffset[rd] + off::SourceConfiguration, cfg.data(), uint32_t(cfg.size()))) return;
     uint8_t status[kNumSources * off::StatusSize] = {};
+    const bool audio = on_audio && read_physical;
+    float mix[kSamplesPerFrame * 2] = {};
     for (uint32_t i = 0; i < kNumSources; i++) {
         uint8_t* c = &cfg[i * off::ConfigSize];
         Source& s = sources_[i];
@@ -158,6 +267,19 @@ void DspModel::process_sources(uint32_t rd, uint32_t wr) {
             if (!s.queue.empty()) s.queue.erase(s.queue.begin() + (s.front_started ? 1 : 0), s.queue.end());
         }
         if (dirty & D_Enable) s.enabled = c[C_Enable] != 0;
+        if (audio) {
+            const uint16_t flags1 = rd16(c + C_Flags1);
+            if (dirty & (D_Format | D_Embedded)) s.format = uint8_t(std::min<uint32_t>(flags1 >> 2 & 3, 2));
+            if (dirty & (D_MonoStereo | D_Embedded)) s.channels = (flags1 & 3) == 2 ? 2 : 1;
+            if (dirty & D_AdpcmCoef) {
+                uint8_t raw[32];
+                if (mem_.read(kRegionOffset[rd] + off::AdpcmCoefficients + i * 32, raw, 32))
+                    for (int k = 0; k < 16; k++) s.adpcm_coef[k] = int16_t(rd16(raw + 2 * k));
+            }
+            if (dirty & D_Interp) s.interpolation = c[C_Interp];
+            if (dirty & D_Gain0)
+                for (int k = 0; k < 4; k++) s.gain[k] = rdf(c + C_Gain + 4 * k);
+        }
         if (dirty & D_SyncCount) s.sync_count = rd16(c + C_SyncCount);
         if (dirty & D_Rate) {
             const float r = rdf(c + C_Rate);
@@ -167,8 +289,12 @@ void DspModel::process_sources(uint32_t rd, uint32_t wr) {
         const uint32_t play_position = rd32_dsp(c + C_PlayPosition);
         if (dirty & D_Embedded) {
             const uint16_t flags2 = rd16(c + C_Flags2);
-            Source::Buf b{rd32_dsp(c + C_EmbAddr), rd32_dsp(c + C_EmbLen), rd16(c + C_EmbId), bool(flags2 & 2), false, 0};
+            Source::Buf b{rd32_dsp(c + C_EmbAddr), rd32_dsp(c + C_EmbLen), rd16(c + C_EmbId), bool(flags2 & 2), false, 0, nullptr, 1};
             if (dirty & D_PlayPosition) b.start = std::min(play_position, b.length);
+            if (audio) {
+                const int16_t yn[2] = {int16_t(rd16(c + C_AdpcmYn)), int16_t(rd16(c + C_AdpcmYn + 2))};
+                decode_buffer(s, b, yn, flags2 & 1);
+            }
             enqueue(s, b);
         } else if ((dirty & D_PlayPosition) && !s.queue.empty()) {
             s.position = std::min(play_position, s.queue.front().length);
@@ -177,7 +303,12 @@ void DspModel::process_sources(uint32_t rd, uint32_t wr) {
             for (uint32_t b = 0; b < 4; b++) {
                 if (!(qmask >> b & 1)) continue;
                 const uint8_t* q = c + C_Buffers + b * kBufSize;
-                enqueue(s, {rd32_dsp(q), rd32_dsp(q + 4), rd16(q + 0x10), q[0xF] != 0, true, 0});
+                Source::Buf nb{rd32_dsp(q), rd32_dsp(q + 4), rd16(q + 0x10), q[0xF] != 0, true, 0, nullptr, 1};
+                if (audio) {
+                    const int16_t yn[2] = {int16_t(rd16(q + 0xA)), int16_t(rd16(q + 0xC))};
+                    decode_buffer(s, nb, yn, q[0xE] != 0);
+                }
+                enqueue(s, nb);
             }
         }
         // the DSP acknowledges what it consumed
@@ -189,6 +320,7 @@ void DspModel::process_sources(uint32_t rd, uint32_t wr) {
         // One frame of playback: 160 output samples consume rate * 160 input samples, whatever the sample format (the lengths are in samples).
         // A source that has nothing left to play is switched off and reports buffer id 0, the buffer it finished last in "last buffer id".
         if (s.enabled) {
+            if (audio) render_source(s, s.fraction, mix);
             s.fraction += double(s.rate) * kSamplesPerFrame;
             uint32_t n = uint32_t(s.fraction);
             s.fraction -= n;
@@ -246,6 +378,11 @@ void DspModel::process_sources(uint32_t rd, uint32_t wr) {
         mem_.write(base + C_BuffersDirty, c + C_BuffersDirty, 2);
     }
     mem_.write(kRegionOffset[wr] + off::SourceStatus, status, sizeof status);
+    if (audio) {
+        int16_t out[kSamplesPerFrame * 2];
+        for (uint32_t k = 0; k < kSamplesPerFrame * 2; k++) out[k] = int16_t(std::clamp(std::lround(mix[k]), -32768L, 32767L));
+        on_audio(out, kSamplesPerFrame);
+    }
 }
 
 std::string DspModel::describe() const {

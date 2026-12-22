@@ -125,6 +125,8 @@ public:
     const char* name() const override { return "dsp::DSP"; }
     void audio_frame();  // one DSP audio frame elapsed (the service lock is held by the caller)
     const DspModel& model() const;
+    // The final mix of every audio frame (160 stereo pairs, interleaved s16, 32 728.5 Hz) goes to `sink`; empty: no audio is rendered. Call with the DSP lock held.
+    void set_audio_sink(std::function<void(const int16_t*, uint32_t)> sink);
 
 private:
     struct Mem;
