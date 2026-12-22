@@ -142,6 +142,8 @@ public:
     bool read_screen(uint32_t screen, ctrhle::pica::Image& img) { return hle_->screenshot(screen, img); }
     // The input the title sees (keys, circle pad, touch, motion).
     void set_input(const ctrhle::Input& in) { hle_->set_input(in); }
+    // The DSP's final mix (see Hle::set_audio_sink).
+    void set_audio_sink(std::function<void(const int16_t*, uint32_t)> sink) { hle_->set_audio_sink(std::move(sink)); }
     void log_draws(uint32_t n) { hle_->log_draws(n); }
     void set_gpu_dump_dir(const std::string& d) { hle_->set_gpu_dump_dir(d); }
 

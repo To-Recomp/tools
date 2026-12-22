@@ -2,8 +2,9 @@
 // ctrhle DSP model: what an application expects of the DSP firmware, as documented publicly (3dbrew "DSP Services" and "Application
 // Interface", and the structure layout the Citra family of emulators describes). It is NOT the DSP firmware and runs no DSP code: it
 // answers the audio pipe, keeps the two double-buffered shared-memory regions the way the firmware does and does the bookkeeping of the
-// sources (dirty flags, sync counts, buffer queues, play positions) frame by frame. Nothing is decoded, mixed or played yet: the final mix
-// stays silent. No firmware, no audio data and no part of any title is in here.
+// sources (dirty flags, sync counts, buffer queues, play positions) frame by frame. When an audio sink is attached (`on_audio`, with
+// `read_physical` for the buffers), the sources are also decoded (PCM8, PCM16, DSP-ADPCM), resampled (linear) and mixed into stereo: see
+// "audio" below for what is and is not modelled. No firmware, no audio data and no part of any title is in here.
 //
 // DSP memory as the process sees it: 0x80000 bytes mapped at 0x1FF00000 (program memory in the first 0x40000, data memory from
 // 0x1FF40000, DSP word address w = process address (0x1FF40000 + 2 * w)). The application-accessible data lives in two regions of 0x8000
@@ -14,6 +15,7 @@
 #include <array>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -78,6 +80,8 @@ struct Source {
         bool looping = false;
         bool from_queue = true;  // handed over through the four-slot queue; the embedded buffer is not announced by "current buffer id changed"
         uint32_t start = 0;      // first sample to play (the play position that came with an embedded buffer)
+        std::shared_ptr<const std::vector<int16_t>> pcm;  // the decoded samples, `channels` interleaved (only with an audio sink)
+        uint8_t channels = 1;
     };
     std::vector<Buf> queue;     // buffers waiting, the one playing first
     uint32_t position = 0;      // samples played of queue.front()
@@ -89,13 +93,34 @@ struct Source {
     uint64_t queued = 0, finished = 0;  // buffers the application handed over, buffers played to their end
     uint64_t queued_samples = 0;        // their length in samples
     uint64_t consumed = 0, active_frames = 0;  // input samples played, audio frames that had something to play
+    // sample format state of the source (set by the configuration's format, mono/stereo, ADPCM and gain fields)
+    uint8_t format = 0;         // 0 PCM8, 1 PCM16, 2 ADPCM
+    uint8_t channels = 1;       // 1 mono, 2 stereo
+    uint8_t interpolation = 0;  // 0 polyphase, 1 linear, 2 none (polyphase is played as linear)
+    int16_t adpcm_coef[16] = {};
+    int16_t adpcm_yn[2] = {};   // the filter history at the end of the last decoded ADPCM buffer
+    float gain[4] = {1, 1, 0, 0};  // mix 0: front left, front right, rear left, rear right
 };
+
+// Decoding (the formats of the 3DS DSP, 3dbrew "DSP Services" / the Citra family's notes). `samples` counts frames (one value per channel each).
+// PCM8: signed bytes, scaled to 16 bits; PCM16: little endian; ADPCM: frames of 8 bytes (header: scale in the low nibble, coefficient pair index
+// in bits 4-6; 7 bytes of nibbles, high nibble first) giving 14 samples each: y = (nibble * 2^scale * 2048 + 1024 + c0 * y1 + c1 * y2) >> 11, clamped to 16 bits.
+// `yn` is the filter history before the first sample and holds it after the last one.
+std::vector<int16_t> decode_pcm8(const uint8_t* data, uint32_t samples, uint32_t channels);
+std::vector<int16_t> decode_pcm16(const uint8_t* data, uint32_t samples, uint32_t channels);
+std::vector<int16_t> decode_adpcm(const uint8_t* data, uint32_t samples, const int16_t coef[16], int16_t yn[2]);
 
 }  // namespace dsp
 
 class DspModel {
 public:
     explicit DspModel(DspMemory& mem) : mem_(mem) {}
+    // audio: the final mix of every frame (160 stereo sample pairs, interleaved, 32 728.5 Hz) goes to `on_audio` while the DSP runs; needs
+    // `read_physical` (physical memory of the buffers, FCRAM from 0x20000000). Modelled: PCM8/PCM16/ADPCM decoding, linear resampling by the rate
+    // multiplier, mono and stereo sources, mix 0 front gains, buffer loops. Not modelled: the simple and biquad filters, the polyphase table, mixes 1
+    // and 2 (reverb and delay), the rear channels, the master volume, the compressor and the surround filters.
+    std::function<void(const int16_t* stereo, uint32_t frames)> on_audio;
+    std::function<bool(uint32_t paddr, void* dst, uint32_t n)> read_physical;
     // Called from within the model when the DSP raises an interrupt (a pipe has data, a frame was produced, a stop was answered).
     std::function<void(dsp::InterruptType, dsp::PipeId)> on_interrupt;
 
@@ -134,6 +159,8 @@ private:
     void reset();
     uint32_t read_region() const;  // index of the region the DSP reads now
     void process_sources(uint32_t rd, uint32_t wr);
+    void decode_buffer(dsp::Source& s, dsp::Source::Buf& b, const int16_t yn_cfg[2], bool adpcm_dirty);
+    void render_source(dsp::Source& s, double frac0, float* mix);  // adds one frame of the source to the stereo mix (before it advances)
 };
 
 }  // namespace ctrhle

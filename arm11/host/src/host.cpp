@@ -9,6 +9,7 @@
 #include <cstring>
 #include <algorithm>
 #include <chrono>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -16,6 +17,7 @@
 #include <vector>
 
 #include "arm11/container.hpp"
+#include "arm11host/audio.hpp"
 #include "arm11host/frontend.hpp"
 #ifdef ARM11_HAVE_SDL
 #include "arm11host/window.hpp"
@@ -27,7 +29,7 @@ namespace {
 
 void usage() {
     std::fputs(
-        "usage: 3ds-run <image> [--partition N] [--trace] [--lenient] [--timeout SECONDS] [--save-dir DIR] [--screenshot N FILE] [--window [SCALE]]\n"
+        "usage: 3ds-run <image> [--partition N] [--trace] [--lenient] [--timeout SECONDS] [--save-dir DIR] [--screenshot N FILE] [--window [SCALE]] [--wav FILE]\n"
         "  <image>      decrypted NCSD (.3ds, .cci) or NCCH (.cxi): the executable the code was generated from\n"
         "  --trace      log every SVC and every function entered (stderr)\n"
         "  --trace-ipc NAME  log every request and reply of the services whose name starts with NAME (e.g. fs:USER, APT)\n"
@@ -40,6 +42,9 @@ void usage() {
         "  --stick X Y AT DURATION  hold the circle pad at X Y (-156..156, y up) from AT seconds for DURATION seconds (repeatable)\n"
         "  --touch X Y AT DURATION  touch the bottom screen at pixel X Y (0..319, 0..239) from AT seconds for DURATION seconds (repeatable)\n"
         "  --window [SCALE]     show both screens in a window (SDL3, if built with it) and take keyboard, game controller and mouse input (see arm11host/window.hpp); SCALE sizes it (default 2)\n"
+        "  --wav FILE           write the DSP's final mix (16-bit stereo, 32728 Hz) to FILE as a WAV file\n"
+        "  --audio              play the DSP's final mix through the default audio device (SDL3; implied by --window, --mute turns it off)\n"
+        "  --mute               no audio device, even with --window\n"
         "  --gpu-draws AT N     AT seconds after the start log the next N GPU draws in detail (target, viewport, state, first vertices; debugging aid; repeatable)\n"
         "  --trap-invalid AT N  from AT seconds on log the next N invalid VFP operations (a NaN made from numbers: 0/0, 0*inf, inf-inf, sqrt(-x)) with the thread, operands and guest call chain (debugging aid)\n"
         "  --gpu-dump-dir DIR   with --gpu-draws, also save the render target as DIR/draw-NNNNNN.png after every logged draw that wrote pixels\n"
@@ -75,7 +80,8 @@ int run(int argc, char** argv, const arm11rt::Program& program) {
     std::vector<std::pair<double, int>> trap_logs;
     std::string gpu_dump_dir;
     InputScript script;
-    bool use_window = false;
+    bool use_window = false, want_audio = false, mute = false;
+    std::string wav_path;
     int window_scale = 2;
     for (int i = 1; i < argc; i++) {
         const std::string a = argv[i];
@@ -111,6 +117,12 @@ int run(int argc, char** argv, const arm11rt::Program& program) {
         } else if (a == "--touch" && i + 4 < argc) {
             script.add_touch(std::atoi(argv[i + 1]), std::atoi(argv[i + 2]), std::atof(argv[i + 3]), std::atof(argv[i + 4]));
             i += 4;
+        } else if (a == "--wav" && i + 1 < argc) {
+            wav_path = argv[++i];
+        } else if (a == "--audio") {
+            want_audio = true;
+        } else if (a == "--mute") {
+            mute = true;
         } else if (a == "--window") {
             use_window = true;
             if (i + 1 < argc && argv[i + 1][0] >= '0' && argv[i + 1][0] <= '9') window_scale = std::atoi(argv[++i]);
@@ -185,6 +197,32 @@ int run(int argc, char** argv, const arm11rt::Program& program) {
         return 2;
     }
     if (!gpu_dump_dir.empty()) kernel.set_gpu_dump_dir(gpu_dump_dir);
+    // the audio outputs: a WAV file and/or the audio device (kept for the life of the process, which ends with _exit)
+    static std::unique_ptr<WavWriter> wav;
+    if (!wav_path.empty()) {
+        std::string werr;
+        wav = WavWriter::create(wav_path, werr);
+        if (!wav) {
+            std::fprintf(stderr, "3ds-run: %s\n", werr.c_str());
+            return 2;
+        }
+    }
+#ifdef ARM11_HAVE_SDL
+    static std::unique_ptr<SdlAudio> speaker;
+    if ((want_audio || use_window) && !mute) {
+        std::string aerr;
+        speaker = SdlAudio::create(aerr);
+        if (!speaker) std::fprintf(stderr, "3ds-run: no audio device (%s): continuing without sound\n", aerr.c_str());
+    }
+    if (wav || speaker)
+        kernel.set_audio_sink([](const int16_t* s, uint32_t n) {
+            if (wav) wav->push(s, n);
+            if (speaker) speaker->push(s, n);
+        });
+#else
+    if (want_audio) std::fprintf(stderr, "3ds-run: this build has no audio device (SDL3 was not found when it was configured); --wav still works\n");
+    if (wav) kernel.set_audio_sink([](const int16_t* s, uint32_t n) { wav->push(s, n); });
+#endif
     kernel.start_main();
     // input sources: 0 the command line script, 1 the window
     static ctrhle::InputMixer mixer([](const ctrhle::Input& in) { kernel.set_input(in); });
@@ -271,6 +309,7 @@ int run(int argc, char** argv, const arm11rt::Program& program) {
     } else {
         code = kernel.wait(timeout);
     }
+    if (wav) wav->finish();
     for (const Dump& d : dumps) kernel.dump(d.addr, d.len, d.file);
     kernel.log_service_summary();
     std::fflush(stdout);

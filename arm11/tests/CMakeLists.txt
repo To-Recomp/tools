@@ -65,6 +65,17 @@ if(TARGET SDL3::SDL3)
   set_tests_properties(arm11_window PROPERTIES ENVIRONMENT "SDL_VIDEODRIVER=dummy;SDL_AUDIODRIVER=dummy")
 endif()
 
+# The audio outputs: the WAV writer and (SDL3) the audio stream on the dummy driver.
+add_executable(test_audio test_audio.cpp)
+target_link_libraries(test_audio PRIVATE arm11_testlib arm11host)
+target_include_directories(test_audio PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../host/include)
+add_test(NAME arm11_audio COMMAND test_audio)
+if(TARGET SDL3::SDL3)
+  target_compile_definitions(test_audio PRIVATE ARM11_HAVE_SDL=1)
+  target_link_libraries(test_audio PRIVATE SDL3::SDL3)
+  set_tests_properties(arm11_audio PROPERTIES ENVIRONMENT "SDL_AUDIODRIVER=dummy")
+endif()
+
 # 3ds-run end to end: arm11-gen on a synthetic NCCH, the generated sources built with the host library.
 foreach(t basic threads mutex_exit arbiter hle_srv hle_gsp hle_errf unimplemented_svc spin bad_call timer thread_gone)
   add_executable(test_host_${t} test_host.cpp)
