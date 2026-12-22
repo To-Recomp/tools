@@ -23,6 +23,7 @@ Dsp::~Dsp() = default;
 
 void Dsp::audio_frame() { model_->tick(); }
 const DspModel& Dsp::model() const { return *model_; }
+DspModel& Dsp::model_mut() { return *model_; }
 
 // Buffers are in physical memory; FCRAM from 0x20000000 is the process's linear heap from 0x14000000.
 void Dsp::set_audio_sink(std::function<void(const int16_t*, uint32_t)> sink) {

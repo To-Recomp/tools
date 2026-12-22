@@ -250,6 +250,7 @@ bool DspModel::aac_decode(const uint8_t* req, uint8_t* resp) {
     if (size == 0 || size > (1u << 20)) return fail("bad request size");
     std::vector<uint8_t> in(size);
     if (!read_physical(src, in.data(), size)) return fail("source address outside memory");
+    if (on_aac_request) on_aac_request(in.data(), size);
     std::vector<int16_t> pcm[2];
     uint32_t rate = 0, channels = 0, samples = 0;
     for (size_t pos = 0; pos + 7 <= in.size();) {

@@ -791,6 +791,8 @@ void test_binary_pipe_decode() {
     CHECK(ref.decode(fa.data(), fa.size(), ra2));
 
     PipeRig r;
+    std::vector<uint8_t> tapped;
+    r.dsp.on_aac_request = [&tapped](const uint8_t* d, uint32_t n) { tapped.insert(tapped.end(), d, d + n); };
     auto init = r.send(1, 0);
     CHECK_EQ(init.size(), size_t(32));
     CHECK_EQ(init[4], 0);
@@ -811,6 +813,7 @@ void test_binary_pipe_decode() {
     auto out = r.pcm(kD0, 2048);
     CHECK(std::equal(ra.pcm.begin(), ra.pcm.end(), out.begin()) && std::equal(rb.pcm.begin(), rb.pcm.end(), out.begin() + 1024));
     CHECK_EQ(r.dsp.aac_frames(), uint64_t(2));
+    CHECK(tapped == two);  // the debugging tap saw the request's data
     // the next request continues the overlap (a third frame) ...
     std::memcpy(&r.fcram[0x1000], fa.data(), fa.size());
     resp = r.send(1, 1, kSrc, uint32_t(fa.size()), kD0, kD1);

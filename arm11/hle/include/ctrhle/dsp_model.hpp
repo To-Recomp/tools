@@ -129,6 +129,9 @@ public:
     // Called from within the model when the DSP raises an interrupt (a pipe has data, a frame was produced, a stop was answered).
     std::function<void(dsp::InterruptType, dsp::PipeId)> on_interrupt;
 
+    // Debugging aid: every AAC decode request's ADTS data, as the application sent it, before it is decoded.
+    std::function<void(const uint8_t* data, uint32_t size)> on_aac_request;
+
     dsp::State state() const { return state_; }
     uint64_t frames() const { return frames_; }  // audio frames the DSP produced
     uint64_t flips() const { return flips_; }    // frames after which the application had finished a region of its own (its frame counter moved)

@@ -43,6 +43,7 @@ void usage() {
         "  --touch X Y AT DURATION  touch the bottom screen at pixel X Y (0..319, 0..239) from AT seconds for DURATION seconds (repeatable)\n"
         "  --window [SCALE]     show both screens in a window (SDL3, if built with it) and take keyboard, game controller and mouse input (see arm11host/window.hpp); SCALE sizes it (default 2)\n"
         "  --wav FILE           write the DSP's final mix (16-bit stereo, 32728 Hz) to FILE as a WAV file\n"
+        "  --dump-aac FILE      append the ADTS data of every AAC decode request on the DSP binary pipe to FILE (debugging aid)\n"
         "  --audio              play the DSP's final mix through the default audio device (SDL3; implied by --window, --mute turns it off)\n"
         "  --mute               no audio device, even with --window\n"
         "  --gpu-draws AT N     AT seconds after the start log the next N GPU draws in detail (target, viewport, state, first vertices; debugging aid; repeatable)\n"
@@ -81,7 +82,7 @@ int run(int argc, char** argv, const arm11rt::Program& program) {
     std::string gpu_dump_dir;
     InputScript script;
     bool use_window = false, want_audio = false, mute = false;
-    std::string wav_path;
+    std::string wav_path, aac_dump_path;
     int window_scale = 2;
     for (int i = 1; i < argc; i++) {
         const std::string a = argv[i];
@@ -119,6 +120,8 @@ int run(int argc, char** argv, const arm11rt::Program& program) {
             i += 4;
         } else if (a == "--wav" && i + 1 < argc) {
             wav_path = argv[++i];
+        } else if (a == "--dump-aac" && i + 1 < argc) {
+            aac_dump_path = argv[++i];
         } else if (a == "--audio") {
             want_audio = true;
         } else if (a == "--mute") {
@@ -197,6 +200,17 @@ int run(int argc, char** argv, const arm11rt::Program& program) {
         return 2;
     }
     if (!gpu_dump_dir.empty()) kernel.set_gpu_dump_dir(gpu_dump_dir);
+    if (!aac_dump_path.empty()) {
+        static FILE* aac_dump = std::fopen(aac_dump_path.c_str(), "ab");
+        if (!aac_dump) {
+            std::fprintf(stderr, "3ds-run: cannot open %s\n", aac_dump_path.c_str());
+            return 2;
+        }
+        kernel.set_aac_tap([](const uint8_t* d, uint32_t n) {
+            std::fwrite(d, 1, n, aac_dump);
+            std::fflush(aac_dump);
+        });
+    }
     // the audio outputs: a WAV file and/or the audio device (kept for the life of the process, which ends with _exit)
     static std::unique_ptr<WavWriter> wav;
     if (!wav_path.empty()) {
