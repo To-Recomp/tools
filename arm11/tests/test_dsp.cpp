@@ -285,6 +285,37 @@ void test_consumption_rate() {
     CHECK(r.dsp.source(0).enabled);
 }
 
+// Buffers are played in id order, not in order of arrival: slots of the queue are read in slot order and the embedded buffer comes separately.
+void test_buffers_play_in_id_order() {
+    Rig r;
+    r.start();
+    const uint32_t c = r.mem.cfg(0, 0);
+    r.mem.p32(c, 1u << 16 | 1u << 19 | 1u << 30);  // enable, queue, embedded buffer
+    r.mem.m[c + 0xA0] = 1;
+    r.mem.p32dsp(c + 0xAC, 0x3000), r.mem.p32dsp(c + 0xB0, 100), r.mem.p16(c + 0xBE, 10);  // embedded: id 10
+    r.mem.p16(c + 0x4A, 0b0011);
+    r.mem.p32dsp(c + 0x4C, 0x1000), r.mem.p32dsp(c + 0x4C + 4, 100), r.mem.p16(c + 0x4C + 0x10, 12);       // slot 0: id 12
+    r.mem.p32dsp(c + 0x4C + 20, 0x2000), r.mem.p32dsp(c + 0x4C + 24, 100), r.mem.p16(c + 0x4C + 20 + 0x10, 11);  // slot 1: id 11
+    present(r, 0, 1);
+    r.dsp.tick();  // 160 samples: buffer 10 and 60 of buffer 11
+    CHECK_EQ(r.mem.u16(r.mem.sts(1, 0) + 8), 11);
+    CHECK_EQ(r.mem.m[r.mem.sts(1, 0) + 1], 1);
+    CHECK_EQ(r.dsp.source(0).queue.size(), size_t(2));
+    CHECK_EQ(r.dsp.source(0).queue.front().id, 11);
+    // a buffer with an id lower than the ones waiting goes in front of them, but never in front of the one playing
+    const uint32_t c1 = r.mem.cfg(1, 0);
+    r.mem.p32(c1, 1u << 19);
+    r.mem.p16(c1 + 0x4A, 1);
+    r.mem.p32dsp(c1 + 0x4C, 0x4000), r.mem.p32dsp(c1 + 0x4C + 4, 100), r.mem.p16(c1 + 0x4C + 0x10, 9);
+    present(r, 1, 2);
+    r.dsp.tick();
+    // 11 (40 samples left) finished, then 9, then 12 started: 9 did not wait behind 12
+    CHECK_EQ(r.dsp.source(0).queue.size(), size_t(1));
+    CHECK_EQ(r.dsp.source(0).queue.front().id, 12);
+    CHECK_EQ(r.dsp.source(0).position, 20u);
+    CHECK_EQ(r.dsp.source(0).finished, uint64_t(3));
+}
+
 void test_region_choice_wraps() {
     Rig r;
     r.start();
@@ -310,6 +341,7 @@ int main() {
     test_queue_and_loop();
     test_embedded_buffer_position_keeps_queue();
     test_consumption_rate();
+    test_buffers_play_in_id_order();
     test_region_choice_wraps();
     return check_result();
 }

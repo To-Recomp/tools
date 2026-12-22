@@ -2,7 +2,9 @@
 // ctrhle: every service driven through synthetic IPC command buffers against a fake environment (flat memory, handle table, signal log).
 #include <cstring>
 #include <filesystem>
+#include <chrono>
 #include <fstream>
+#include <future>
 #include <map>
 
 #include "check.hpp"
@@ -886,6 +888,22 @@ void test_dsp() {
     CHECK_EQ(r.call(*dsp, {0x001F0000})[2], 0u);
 }
 
+// The DSP's audio frames and requests do not wait for the lock the other services run under (the GPU model draws a command list under it for
+// as long as the frame takes: the audio frames used to wait for it and the application's audio thread starved).
+void test_dsp_does_not_wait_for_other_services() {
+    Rig r;
+    auto s = r.srv();
+    auto dsp = r.service(*s, "dsp::DSP");
+    std::lock_guard<std::mutex> other_services(r.hle->mutex());
+    auto done = std::async(std::launch::async, [&] {
+        r.hle->audio_frame();
+        r.hle->dsp_summary();
+        return r.call(*dsp, {0x000F0080, 2, 0})[1];
+    });
+    CHECK(done.wait_for(std::chrono::seconds(20)) == std::future_status::ready);
+    if (done.wait_for(std::chrono::seconds(0)) == std::future_status::ready) CHECK_EQ(done.get(), 0u);
+}
+
 void test_unknown_service_command() {
     Rig r;
     auto s = r.srv();
@@ -914,6 +932,7 @@ int main() {
     test_cfg();
     test_ptm_ac_ndm();
     test_dsp();
+    test_dsp_does_not_wait_for_other_services();
     test_y2r();
     test_unknown_service_command();
     return check_result();

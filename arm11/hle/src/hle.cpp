@@ -45,6 +45,7 @@ void Hle::logf(const char* fmt, ...) {
 }
 
 void Hle::note_request(const std::string& service, uint32_t id, const std::string& name) {
+    std::lock_guard<std::mutex> g(req_mu_);
     auto key = std::make_pair(service, id);
     auto it = request_index_.find(key);
     if (it == request_index_.end()) {
@@ -56,7 +57,10 @@ void Hle::note_request(const std::string& service, uint32_t id, const std::strin
     }
 }
 
-std::vector<RequestRecord> Hle::requests() const { return requests_; }
+std::vector<RequestRecord> Hle::requests() const {
+    std::lock_guard<std::mutex> g(req_mu_);
+    return requests_;
+}
 
 void Hle::register_srv(const std::shared_ptr<Srv>& s) { srv_sessions_.push_back(s); }
 
@@ -145,12 +149,12 @@ std::string Hle::gpu_summary() {
 }
 
 std::string Hle::dsp_summary() {
-    std::lock_guard<std::mutex> g(mu_);
+    std::lock_guard<std::mutex> g(dsp_mu_);
     return dsp_->model().describe();
 }
 
 void Hle::audio_frame() {
-    std::lock_guard<std::mutex> g(mu_);
+    std::lock_guard<std::mutex> g(dsp_mu_);
     dsp_->audio_frame();
 }
 
@@ -175,7 +179,7 @@ void Hle::handle_request(Session& s, uint32_t tls) {
         return;
     }
     {
-        std::lock_guard<std::mutex> g(mu_);
+        std::lock_guard<std::mutex> g(s.service.get() == dsp_.get() ? dsp_mu_ : mu_);
         Call c{*this, env_, tls, in, out};
         s.service->handle(c);
     }

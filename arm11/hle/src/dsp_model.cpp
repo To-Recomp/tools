@@ -43,6 +43,15 @@ constexpr uint32_t kBufSize = 20;  // address, length, ps, yn[2], adpcm_dirty, l
 constexpr uint32_t D_PartialReset = 1u << 4, D_Enable = 1u << 16, D_Rate = 1u << 18, D_BufferQueue = 1u << 19, D_PlayPosition = 1u << 21, D_SyncCount = 1u << 28,
                    D_Reset = 1u << 29, D_Embedded = 1u << 30;
 
+// The DSP plays buffers in order of their id (serial number arithmetic: ids wrap), not in order of arrival: an application hands an embedded
+// buffer and slots of the queue over in separate frames and numbers them as it pleases. A buffer already being played keeps the front.
+void enqueue(Source& s, const Source::Buf& b) {
+    size_t at = s.front_started ? 1 : 0;
+    while (at < s.queue.size() && !(int16_t(uint16_t(b.id - s.queue[at].id)) < 0)) at++;
+    s.queue.insert(s.queue.begin() + at, b);
+    s.queued++, s.queued_samples += b.length;
+}
+
 }  // namespace
 
 void DspModel::reset() {
@@ -160,8 +169,7 @@ void DspModel::process_sources(uint32_t rd, uint32_t wr) {
             const uint16_t flags2 = rd16(c + C_Flags2);
             Source::Buf b{rd32_dsp(c + C_EmbAddr), rd32_dsp(c + C_EmbLen), rd16(c + C_EmbId), bool(flags2 & 2), false, 0};
             if (dirty & D_PlayPosition) b.start = std::min(play_position, b.length);
-            s.queue.push_back(b);
-            s.queued++, s.queued_samples += b.length;
+            enqueue(s, b);
         } else if ((dirty & D_PlayPosition) && !s.queue.empty()) {
             s.position = std::min(play_position, s.queue.front().length);
         }
@@ -169,8 +177,7 @@ void DspModel::process_sources(uint32_t rd, uint32_t wr) {
             for (uint32_t b = 0; b < 4; b++) {
                 if (!(qmask >> b & 1)) continue;
                 const uint8_t* q = c + C_Buffers + b * kBufSize;
-                s.queue.push_back({rd32_dsp(q), rd32_dsp(q + 4), rd16(q + 0x10), q[0xF] != 0, true, 0});
-                s.queued++, s.queued_samples += s.queue.back().length;
+                enqueue(s, {rd32_dsp(q), rd32_dsp(q + 4), rd16(q + 0x10), q[0xF] != 0, true, 0});
             }
         }
         // the DSP acknowledges what it consumed
