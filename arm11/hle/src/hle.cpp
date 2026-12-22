@@ -144,6 +144,11 @@ std::string Hle::gpu_summary() {
     return gsp_->gpu_summary();
 }
 
+std::string Hle::dsp_summary() {
+    std::lock_guard<std::mutex> g(mu_);
+    return dsp_->model().describe();
+}
+
 void Hle::audio_frame() {
     std::lock_guard<std::mutex> g(mu_);
     dsp_->audio_frame();
@@ -175,7 +180,7 @@ void Hle::handle_request(Session& s, uint32_t tls) {
         s.service->handle(c);
     }
     const uint32_t words = 1 + out.normal() + out.translate();
-    if (cfg_.trace) {
+    if (cfg_.trace || (!cfg_.trace_ipc.empty() && s.name.compare(0, cfg_.trace_ipc.size(), cfg_.trace_ipc) == 0)) {
         std::string rq, rp;
         char b[16];
         for (uint32_t i = 0; i < 1 + in.normal() + in.translate() && i < kMsgWords; i++) std::snprintf(b, sizeof b, " %08x", in.w[i]), rq += b;

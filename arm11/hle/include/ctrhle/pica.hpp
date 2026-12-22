@@ -121,7 +121,7 @@ private:
     void on_write(uint32_t index, uint32_t value);
     void bank_write(ShaderBank& b, uint32_t reg, uint32_t offset, uint32_t value);
     void draw(bool indexed);
-    void note_unsupported(const char* what);
+    void note_unsupported(const char* what, uint64_t times = 1);
 };
 
 }  // namespace ctrhle::pica

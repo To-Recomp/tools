@@ -147,6 +147,7 @@ private:
         }
         return true;
     }
+    std::string last_logged_;
     uint32_t start(Call& c) {
         std::vector<uint8_t> pl[4];
         const bool yuyv = p_.input == y2r::Yuyv422Batch;
@@ -159,8 +160,14 @@ private:
             const uint32_t n = uint32_t(std::min<size_t>(size_t(dst_.unit), out.size() - done));
             if (!c.env.write(a, out.data() + done, n)) return res::BadAddress;
         }
-        hle_->logf("hle: y2r converted %ux%u, input format %u, output format %u, rotation %u, alignment %u -> %zu bytes", p_.line_width, p_.lines, p_.input, p_.output,
-                   p_.rotation, p_.alignment, out.size());
+        // One line per distinct configuration: a video title converts every frame.
+        char sig[128];
+        std::snprintf(sig, sizeof sig, "%ux%u, input format %u, output format %u, rotation %u, alignment %u -> %zu bytes", p_.line_width, p_.lines, p_.input, p_.output,
+                      p_.rotation, p_.alignment, out.size());
+        if (last_logged_ != sig) {
+            last_logged_ = sig;
+            hle_->logf("hle: y2r converted %s", sig);
+        }
         busy_ = false;
         if (event_) c.env.signal_event(event_);
         return res::Success;

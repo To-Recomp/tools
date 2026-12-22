@@ -172,6 +172,7 @@ struct Title {
 struct Config {
     Title title;
     bool trace = false;         // log every request and reply (words of the command buffer)
+    std::string trace_ipc;      // like `trace` for the requests of the services whose name starts with this text (e.g. "fs:USER"), nothing else
     bool vblank_thread = true;  // a 60 Hz host thread raises the display interrupts (tests call Hle::vblank() themselves)
 };
 
@@ -206,6 +207,7 @@ public:
     void set_buttons(uint32_t held);
     // One line of GPU statistics, with the features a draw asked for that the model does not implement.
     std::string gpu_summary();
+    std::string dsp_summary();
 
     Env& env() { return env_; }
     const Config& config() const { return cfg_; }
