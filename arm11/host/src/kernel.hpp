@@ -24,6 +24,7 @@ constexpr uint32_t kResultNotFound = 0xD88007FA;     // no port / service of tha
 constexpr uint32_t kResultBadEnum = 0xD8E007ED;
 constexpr uint32_t kResultMisaligned = 0xD8E007F1;
 constexpr uint32_t kResultBadHandle = 0xD8E007F7;
+constexpr uint32_t kResultOutOfRange = 0xE0E01BFD;  // Kernel, invalid argument, out of range: a semaphore released past its maximum
 constexpr uint32_t kResultBadAddress = 0xE0E01BF5;
 constexpr uint32_t kHandleCurrentThread = 0xFFFF8000, kHandleCurrentProcess = 0xFFFF8001;
 
@@ -49,6 +50,14 @@ struct KObject {
         uint32_t thread = 0;
     };
     std::vector<std::shared_ptr<Waiter>> waiters;
+    // threads blocked in WaitSynchronization on this object, in arrival order (under Kernel::mu_)
+    struct SyncWaiter {
+        uint32_t thread;
+        bool all;                           // WaitSynchronizationN with wait_all
+        std::vector<const KObject*> objs;   // everything the thread waits for
+        std::vector<uint64_t> snap;         // pulse generations at the start of the wait
+    };
+    std::vector<SyncWaiter*> sync_waiters;
     // session: a connection to an HLE service (null for sessions this host does not serve)
     std::shared_ptr<ctrhle::Session> hle;
     // shared memory block handed out by a service: page aligned host memory the guest maps with svcMapMemoryBlock
@@ -201,6 +210,9 @@ private:
     // waiting
     uint32_t wait_objects(arm11rt::Cpu& c, const std::vector<std::shared_ptr<KObject>>& objs, bool all, int64_t timeout_ns, int32_t& index);
     bool signaled(const KObject& o, uint32_t tid, uint64_t snapshot) const;
+    // Whether `me` is the thread the kernel would give `o` to: of the threads waiting for it that could take it now, the one of the highest priority, and
+    // of equal priorities the one that waited first. A lower thread leaves it to them.
+    bool first_in_line(const KObject::SyncWaiter& me, const KObject& o) const;
     static void update_timer(KObject& o);
     void acquire(KObject& o, uint32_t tid);
 
