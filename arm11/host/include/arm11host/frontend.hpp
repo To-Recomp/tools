@@ -1,0 +1,70 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// The parts of a front end that need no window system: scripted input over time, the two-screen layout with the touch mapping, and the
+// controller model that turns keys and sticks into one `ctrhle::Input`. A window (SDL) only translates its events into calls on these.
+#pragma once
+#include <cstdint>
+#include <vector>
+
+#include "ctrhle/input.hpp"
+
+namespace arm11host {
+
+// Input given on the command line: keys, circle pad and touch held for a time span from a time on (seconds since the start of the run).
+class InputScript {
+public:
+    void add_key(uint32_t bit, double at, double duration) { events_.push_back({Kind::Key, at, duration, bit, 0, 0}); }
+    void add_stick(int x, int y, double at, double duration) { events_.push_back({Kind::Stick, at, duration, 0, x, y}); }
+    void add_touch(int x, int y, double at, double duration) { events_.push_back({Kind::Touch, at, duration, 0, x, y}); }
+    bool empty() const { return events_.empty(); }
+    // The input held at time `t`: an event holds from `at` up to, not including, `at + duration`. Overlapping keys are OR-ed; of overlapping
+    // sticks (or touches) the one that started last wins.
+    ctrhle::Input at(double t) const;
+    // When the last event ends.
+    double end() const;
+
+private:
+    enum class Kind { Key, Stick, Touch };
+    struct Event {
+        Kind kind;
+        double at, duration;
+        uint32_t bit;
+        int x, y;
+    };
+    std::vector<Event> events_;
+};
+
+// Where the two screens are in a window of `w` x `h` pixels: the top screen (400x240) above the bottom one (320x240, centred below it), the whole
+// scaled by the largest factor that fits and centred. Window coordinates are floats (as SDL delivers them).
+struct ScreenLayout {
+    struct Rect {
+        float x = 0, y = 0, w = 0, h = 0;
+        bool contains(float px, float py) const { return px >= x && py >= y && px < x + w && py < y + h; }
+    };
+    Rect top, bottom;
+    float scale = 1;
+    static ScreenLayout fit(float w, float h);
+    // The bottom screen pixel under a window position, clamped to the screen when `clamp` (a drag that leaves the screen keeps touching its edge);
+    // false (nothing touched) when outside and not clamped.
+    bool touch_at(float px, float py, bool clamp, uint16_t& x, uint16_t& y) const;
+};
+
+// What a pad, a keyboard and a mouse hold; `input()` is the merged `ctrhle::Input`. Pad directions are console style: the D-pad and the circle
+// pad act on the game's own selection, nothing here moves a pointer.
+enum class Control { A, B, X, Y, L, R, ZL, ZR, Start, Select, Up, Down, Left, Right, PadUp, PadDown, PadLeft, PadRight, Count };
+class ControllerState {
+public:
+    void set(Control c, bool down);
+    // An analog stick, each axis -1..1, y up. A radial dead zone is applied and the rest is rescaled to the circle pad's range.
+    void set_stick(float x, float y);
+    void set_touch(bool touching, uint16_t x, uint16_t y);
+    ctrhle::Input input() const;
+    static constexpr float kDeadZone = 0.15f;
+
+private:
+    bool down_[int(Control::Count)] = {};
+    float stick_x_ = 0, stick_y_ = 0;
+    bool touching_ = false;
+    uint16_t touch_x_ = 0, touch_y_ = 0;
+};
+
+}  // namespace arm11host

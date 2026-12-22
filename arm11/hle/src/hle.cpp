@@ -133,9 +133,9 @@ void Hle::vblank() {
     hid_->update();
 }
 
-void Hle::set_buttons(uint32_t held) {
+void Hle::set_input(const Input& in) {
     std::lock_guard<std::mutex> g(mu_);
-    hid_->set_buttons(held);
+    hid_->set_input(in);
 }
 
 bool Hle::screenshot(uint32_t screen, pica::Image& img) {

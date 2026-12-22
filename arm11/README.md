@@ -131,7 +131,7 @@ Services are answered by `ctrhle` (below). `svcConnectToPort` serves `srv:` and 
 | `APT:U/S/A` | GetLockHandle, Initialize (notification and resume events), Enable, Receive/GlanceParameter, SendParameter to itself, InquireNotification, NotifyToWait, CPU time limit, startup argument, PrepareToCloseApplication/CloseApplication; the state machine Idle, Initialized, Enabled (Wakeup parameter queued, resume event signalled), Running (Wakeup received), Closing | library/system applets, jumps, sleep, shared font (answers not supported), AppletUtility (undocumented: input logged, output zero) |
 | `err:f` | ThrowFatalError: the error (type, result with level/summary/module/description, pc, message or exception registers) is logged and the process stops, exit status 71 | the error screen |
 | `fs:USER` | Initialize, OpenFile, OpenFileDirectly, OpenArchive, CloseArchive, CreateFile, DeleteFile, CreateDirectory, FormatSaveData, file Read/Write/GetSize/SetSize/Close; archive SelfNCCH: RomFS (level 3 of the IVFC image, as fs shows it) and ExeFS files from the player's plain NCCH; archive SaveData: a host directory (`--save-dir`), unformatted until FormatSaveData (`0xC8A04554`, "not formatted") | OpenDirectory (not supported), every other archive (`0xC8804465` not mounted; SDMC `0xC8804482` media not found) |
-| `hid:USER` | GetIPCHandles, the shared memory block and five events, pad entry header updated at every frame | all input is neutral; no touch, accelerometer or gyroscope data |
+| `hid:USER` | GetIPCHandles, the shared memory block (3dbrew "HID Shared Memory"): pad ring (held, pressed, released, circle pad, keys 28-31 from the circle pad position), touch ring (pixel and raw entries), accelerometer and gyroscope rings (sampled once enabled), five events; EnableAccelerometer/Gyroscope, GetGyroscopeLowRawToDpsCoefficient and CalibrateParam, GetSoundVolume. One update per display frame | input comes from `ctrhle::Input` (`Hle::set_input`, `InputMixer` merges sources); motion is zero unless a source sets it; the debug pad (retail units have none) and the 3D slider (0.0) are not written |
 | `gsp::Gpu` | AcquireRight/ReleaseRight, RegisterInterruptRelayQueue with the shared memory, TriggerCmdReqQueue, FlushDataCache, WriteHWRegs/ReadHWRegs (a register file), SetBufferSwap, PDC0/PDC1 at 60 Hz, framebuffer info per screen; every GX command runs on the PICA200 model (below) and raises its completion interrupt at once | no cache model, no asynchronous GPU timing, the right eye is not read |
 | `cfg:u` | region from the product code, language, a few config blocks (country, language, EULA, sound output mode, the stereo display settings `0x00050005` that a title divides by), system model | other blocks answer an error; the console-unique hash is derived from the program id |
 | `ptm:u`, `ac:u`, `ndm:u` | battery full, charger in, shell open; no network connection; nothing to suspend | |
@@ -165,9 +165,19 @@ Source playback follows the Citra family's observed firmware behaviour: a source
 
 **Not implemented**: sample decoding (PCM8/PCM16/ADPCM), resampling, filters, mixing, the delay and reverb effects, the compressor, the surround filters, AAC, a sink. The title stalled in front of this for 10-20 s because the first version never produced frames and put the frame counter where the title owns it.
 
+## Input and window
+
+`3ds-run` takes input from the command line and, with `--window`, from a window:
+
+- `--press KEY AT DURATION`, `--stick X Y AT DURATION` (circle pad -156..156, y up) and `--touch X Y AT DURATION` (bottom screen pixel, 0..319 x 0..239) hold the input for DURATION seconds from AT seconds after the start (`InputScript`, `host/include/arm11host/frontend.hpp`).
+- `--window [SCALE]` opens the two screens (top 400x240 above bottom 320x240) in an SDL3 window (`host/include/arm11host/window.hpp`; built when CMake finds SDL3, `-DARM11_SDL=OFF` to skip it). Keyboard: arrow keys circle pad, `T F G H` D-pad, `A S Z X` = A B X Y, `Q W` = L R, `1 2` = ZL ZR, Enter = Start, Backspace = Select. Game controller: left stick circle pad (radial dead zone 0.15), D-pad, buttons by position on the pad (east A, south B, north X, west Y), shoulders L R, triggers ZL ZR, Start, Back = Select; the controller never moves a pointer, it drives the game's own selection. Mouse: the left button touches the bottom screen under the pointer; a drag that leaves the screen holds the edge. Ctrl+Escape or closing the window ends the run.
+- Sources are merged by `ctrhle::InputMixer` (keys OR-ed, the larger circle pad deflection, the touch of the highest source, motion summed), so a script and a window can be used together.
+
 ## Tests
 
 `ctest` runs, besides the front end tests:
+
+- `arm11_frontend`, `arm11_window`: the script over time, the screen layout and touch mapping, the controller model; the SDL window on the dummy video driver with synthetic keyboard, game controller and mouse events (only when SDL3 is found).
 
 - `arm11_pica_shader`, `arm11_pica_gpu`: every shader instruction family, float formats, control flow; pixel codecs, tiling, fills, transfers, ETC1, a triangle through a complete command list, PNG.
 - `arm11_dsp`, `arm11_y2r`: the DSP model (pipe protocol, timing of shutdown/sleep, region choice with wraparound, source queue/loop/reset bookkeeping, binary pipe) and the Y2R conversion (formula, plane layouts, output formats, pixel order for linear, 8x8, 180/90/270).
