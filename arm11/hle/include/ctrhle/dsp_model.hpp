@@ -89,7 +89,7 @@ struct Source {
     bool front_started = false; // queue.front() has been announced as the current buffer
     float rate = 1.0f;
     uint16_t current_id = 0, last_id = 0;
-    bool current_id_dirty = false;
+    bool current_id_dirty = false;  // "current buffer id changed": stays set until the application has gone through a frame (see DspModel::process_sources)
     uint64_t queued = 0, finished = 0;  // buffers the application handed over, buffers played to their end
     uint64_t queued_samples = 0;        // their length in samples
     uint64_t consumed = 0, active_frames = 0;  // input samples played, audio frames that had something to play
@@ -126,6 +126,8 @@ public:
 
     dsp::State state() const { return state_; }
     uint64_t frames() const { return frames_; }  // audio frames the DSP produced
+    uint64_t flips() const { return flips_; }    // frames after which the application had finished a region of its own (its frame counter moved)
+    uint64_t held() const { return held_; }      // source notifications kept for a frame because the application had not flipped yet
     uint64_t codec_requests() const { return codec_requests_; }
     // One line: state, frames, and for every source that ever got a buffer: enabled, buffers waiting, handed over, finished.
     std::string describe() const;  // AAC decode/encode requests received (answered with an error)
@@ -149,7 +151,9 @@ private:
     dsp::State state_ = dsp::State::Off;
     Pending pending_ = Pending::None;
     uint32_t reply_frames_ = 0;
-    uint64_t frames_ = 0, codec_requests_ = 0;
+    uint64_t frames_ = 0, codec_requests_ = 0, flips_ = 0, held_ = 0;
+    uint16_t app_counter_ = 0;  // the application's frame counter at the last frame
+    bool app_counter_known_ = false;
     std::vector<uint8_t> pipe_[4];
     dsp::Source sources_[dsp::kNumSources];
 

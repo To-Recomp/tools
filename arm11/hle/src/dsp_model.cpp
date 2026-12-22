@@ -166,6 +166,7 @@ void DspModel::reset() {
     for (auto& s : sources_) s = Source{};
     pending_ = Pending::None;
     reply_frames_ = 0;
+    app_counter_known_ = false;
 }
 
 void DspModel::write_struct_addresses() {
@@ -256,11 +257,24 @@ void DspModel::process_sources(uint32_t rd, uint32_t wr) {
     uint8_t status[kNumSources * off::StatusSize] = {};
     const bool audio = on_audio && read_physical;
     float mix[kSamplesPerFrame * 2] = {};
+    // The status the DSP writes is read by the application between two of its own frames. The firmware runs in step with a title that keeps up with
+    // it (4.9 ms per frame); a host that does not (a loaded machine, an audio thread that was not scheduled, frames made up in a burst after a stall)
+    // would overwrite the one-frame "current buffer id changed" notification before the application read it, and the title, which frees the
+    // buffer it handed over only when that notification comes, would later hand the same buffer to the DSP twice. So a notification stays in the
+    // status until the application has finished a frame of its own (its frame counter moved) since the one that published it.
+    uint8_t counter_bytes[2];
+    const uint16_t counter = mem_.read(kRegionOffset[rd] + off::FrameCounter, counter_bytes, 2) ? rd16(counter_bytes) : 0;
+    const bool flipped = !app_counter_known_ || counter != app_counter_;
+    app_counter_ = counter;
+    app_counter_known_ = true;
+    flips_ += flipped;
     for (uint32_t i = 0; i < kNumSources; i++) {
         uint8_t* c = &cfg[i * off::ConfigSize];
         Source& s = sources_[i];
         const uint32_t dirty = rd32(c + C_Dirty);
         const uint16_t qmask = rd16(c + C_BuffersDirty);
+        if (flipped) s.current_id_dirty = false;
+        else if (s.current_id_dirty) held_++;
         if (dirty & D_Reset) s = Source{};
         // partial reset: the queue is dropped, the buffer being played carries on
         if (dirty & D_PartialReset) {
@@ -368,7 +382,6 @@ void DspModel::process_sources(uint32_t rd, uint32_t wr) {
         wr32_dsp(st + 4, s.position);
         wr16(st + 8, s.current_id);
         wr16(st + 10, s.last_id);
-        s.current_id_dirty = false;
     }
     // the acknowledgements into the region the application wrote, the status into the other one
     for (uint32_t i = 0; i < kNumSources; i++) {
@@ -386,8 +399,9 @@ void DspModel::process_sources(uint32_t rd, uint32_t wr) {
 }
 
 std::string DspModel::describe() const {
-    char b[320];
-    std::snprintf(b, sizeof b, "dsp: %s, %llu frames", state_ == dsp::State::On ? "on" : state_ == dsp::State::Sleeping ? "asleep" : "off", static_cast<unsigned long long>(frames_));
+    char b[448];
+    std::snprintf(b, sizeof b, "dsp: %s, %llu frames (the application finished a frame after %llu, %llu notifications kept for it)", state_ == dsp::State::On ? "on" : state_ == dsp::State::Sleeping ? "asleep" : "off",
+                  static_cast<unsigned long long>(frames_), static_cast<unsigned long long>(flips_), static_cast<unsigned long long>(held_));
     std::string out = b;
     for (uint32_t i = 0; i < dsp::kNumSources; i++) {
         const dsp::Source& s = sources_[i];

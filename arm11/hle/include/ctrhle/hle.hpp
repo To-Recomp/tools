@@ -251,7 +251,7 @@ private:
     std::shared_ptr<Hid> hid_;
     std::shared_ptr<Apt> apt_;
     std::shared_ptr<Dsp> dsp_;
-    std::thread frame_thread_;
+    std::thread frame_thread_, audio_thread_;
     std::mutex stop_mu_;
     std::condition_variable stop_cv_;
     bool stop_ = false;
