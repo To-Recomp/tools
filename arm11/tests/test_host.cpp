@@ -216,6 +216,6 @@ int main(int argc, char** argv) {
             CHECK(has(out, "indirect call to 0x00100200 (ARM state) is not the start of a recompiled function"));
         }
     }
-    if (!std::getenv("ARM11_KEEP_E2E")) e2e::sh("rm -rf " + dir);
+    if (!std::getenv("ARM11_KEEP_E2E")) e2e::remove_all(dir);
     return check_result();
 }

@@ -57,13 +57,18 @@ set(E2E_DEFS
   ARM11_TEST_RUNNER="${CMAKE_CURRENT_SOURCE_DIR}/e2e_runner.cpp"
   ARM11_TEST_RT_LIB="$<TARGET_FILE:arm11rt>"
   ARM11_TEST_DATA="${CMAKE_CURRENT_SOURCE_DIR}")
-foreach(t e2e_flow e2e_cases)
-  add_executable(test_${t} test_${t}.cpp)
-  target_link_libraries(test_${t} PRIVATE arm11_testlib)
-  target_compile_definitions(test_${t} PRIVATE ${E2E_DEFS})
-  add_dependencies(test_${t} arm11rt)
-  add_test(NAME arm11_${t} COMMAND test_${t})
-endforeach()
+# The tests below compile the generated code with the compiler's command line, fork the result and talk to it over pipes: POSIX only.
+# (On Windows test_gen_cli does the same through CMake, with the compiler CMake chose.)
+if(NOT WIN32)
+  foreach(t e2e_flow e2e_cases)
+    add_executable(test_${t} test_${t}.cpp)
+    target_link_libraries(test_${t} PRIVATE arm11_testlib)
+    target_compile_definitions(test_${t} PRIVATE ${E2E_DEFS})
+    add_dependencies(test_${t} arm11rt)
+    add_test(NAME arm11_${t} COMMAND test_${t})
+  endforeach()
+
+endif()
 
 # The front end model (scripted input, screen layout, controller state) and, with SDL3, the window with synthetic events on the dummy video driver.
 add_executable(test_frontend test_frontend.cpp)
@@ -90,18 +95,20 @@ if(TARGET SDL3::SDL3)
   set_tests_properties(arm11_audio PROPERTIES ENVIRONMENT "SDL_AUDIODRIVER=dummy")
 endif()
 
-# 3ds-run end to end: arm11-gen on a synthetic NCCH, the generated sources built with the host library.
-foreach(t basic threads syscore mutex_exit arbiter hle_srv hle_gsp hle_errf unimplemented_svc spin bad_call timer thread_gone wake_order)
-  add_executable(test_host_${t} test_host.cpp)
-  target_link_libraries(test_host_${t} PRIVATE arm11_testlib)
-  target_compile_definitions(test_host_${t} PRIVATE ${E2E_DEFS}
-    ARM11_TEST_GEN="$<TARGET_FILE:arm11-gen>"
-    ARM11_TEST_HOST_INCLUDE="${CMAKE_CURRENT_SOURCE_DIR}/../host/include"
-    ARM11_TEST_HOST_LIBS="$<TARGET_FILE:arm11host> $<TARGET_FILE:ctrhle> $<TARGET_FILE:arm11rt> $<TARGET_FILE:arm11>${SDL_TEST_LIBS}")
-  add_dependencies(test_host_${t} arm11-gen arm11host ctrhle)
-  add_test(NAME arm11_host_${t} COMMAND test_host_${t} ${t})
-  set_tests_properties(arm11_host_${t} PROPERTIES ENVIRONMENT "SDL_VIDEODRIVER=offscreen;SDL_AUDIODRIVER=dummy")
-endforeach()
+if(NOT WIN32)
+  # 3ds-run end to end: arm11-gen on a synthetic NCCH, the generated sources built with the host library.
+  foreach(t basic threads syscore mutex_exit arbiter hle_srv hle_gsp hle_errf unimplemented_svc spin bad_call timer thread_gone wake_order)
+    add_executable(test_host_${t} test_host.cpp)
+    target_link_libraries(test_host_${t} PRIVATE arm11_testlib)
+    target_compile_definitions(test_host_${t} PRIVATE ${E2E_DEFS}
+      ARM11_TEST_GEN="$<TARGET_FILE:arm11-gen>"
+      ARM11_TEST_HOST_INCLUDE="${CMAKE_CURRENT_SOURCE_DIR}/../host/include"
+      ARM11_TEST_HOST_LIBS="$<TARGET_FILE:arm11host> $<TARGET_FILE:ctrhle> $<TARGET_FILE:arm11rt> $<TARGET_FILE:arm11>${SDL_TEST_LIBS}")
+    add_dependencies(test_host_${t} arm11-gen arm11host ctrhle)
+    add_test(NAME arm11_host_${t} COMMAND test_host_${t} ${t})
+    set_tests_properties(arm11_host_${t} PROPERTIES ENVIRONMENT "SDL_VIDEODRIVER=offscreen;SDL_AUDIODRIVER=dummy")
+  endforeach()
+endif()
 
 # arm11-gen command line, and the CMake project it writes
 add_executable(test_gen_cli test_gen_cli.cpp)

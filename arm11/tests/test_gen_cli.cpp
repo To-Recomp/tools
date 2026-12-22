@@ -5,7 +5,7 @@
 #include <sstream>
 
 #include "check.hpp"
-#include "e2e.hpp"
+#include "e2e_util.hpp"
 #include "synth.hpp"
 
 namespace {
@@ -78,12 +78,16 @@ int main(int argc, char** argv) {
     if (rc != 0) std::fprintf(stderr, "%s\n", out.c_str());
     CHECK_EQ(rc, 0);
     out.clear();
-    rc = e2e::sh(cmake + " --build " + dir + "/b -j2 --target 3ds-run", &out);
+    rc = e2e::sh(cmake + " --build " + dir + "/b --config Release -j2 --target 3ds-run", &out);
     if (rc != 0) std::fprintf(stderr, "%s\n", out.c_str());
     CHECK_EQ(rc, 0);
     out.clear();
-    rc = e2e::sh(dir + "/b/3ds-run " + dir + "/ok.cxi", &out);
+    std::string exe;  // single-configuration generators write it in b/, Visual Studio in b/Release/
+    for (const char* cand : {"/b/3ds-run", "/b/3ds-run.exe", "/b/Release/3ds-run.exe"})
+        if (std::ifstream(dir + cand).good()) exe = dir + cand;
+    CHECK(!exe.empty());
+    rc = e2e::sh(exe + " " + dir + "/ok.cxi", &out);
     CHECK_EQ(rc, 7);  // mov r0, #7; svc 3: ExitProcess(7)
-    if (!std::getenv("ARM11_KEEP_E2E")) e2e::sh("rm -rf " + dir);
+    if (!std::getenv("ARM11_KEEP_E2E")) e2e::remove_all(dir);
     return check_result();
 }

@@ -2,6 +2,7 @@
 // PICA200 to GLSL translation: see ctrhle/pica_glsl.hpp.
 #include "ctrhle/pica_glsl.hpp"
 
+#include "ctrhle/compat.hpp"
 #include "pica_regs.hpp"
 
 #include <algorithm>
@@ -17,7 +18,7 @@ namespace ctrhle::pica::glsl {
 
 namespace {
 
-std::string fmt(const char* f, ...) __attribute__((format(printf, 1, 2)));
+std::string fmt(const char* f, ...) CTRHLE_PRINTF_LIKE(1, 2);
 std::string fmt(const char* f, ...) {
     char b[512];
     va_list ap;

@@ -976,7 +976,13 @@ GenResult generate(const Image& img, const Analysis& an, const GenOptions& opt, 
         "target_link_libraries(3ds-run PRIVATE arm11host arm11rt arm11)\n"
         "set(ARM11_GEN_OPT \"-O1\" CACHE STRING \"optimization level of the generated code (large functions: -O1 compiles much faster than -O2)\")\n"
         "# The VFP semantics need IEEE single/double arithmetic without fused multiply-add.\n"
-        "target_compile_options(3ds-run PRIVATE -Wall -ffp-contract=off ${ARM11_GEN_OPT})\n";
+        "if(MSVC)\n"
+        "  # /bigobj: large units; the default /fp:precise does not fuse multiply-adds.\n"
+        "  target_compile_options(3ds-run PRIVATE /W3 /utf-8 /bigobj /fp:precise ${ARM11_GEN_OPT})\n"
+        "  target_compile_definitions(3ds-run PRIVATE _CRT_SECURE_NO_WARNINGS NOMINMAX)\n"
+        "else()\n"
+        "  target_compile_options(3ds-run PRIVATE -Wall -ffp-contract=off ${ARM11_GEN_OPT})\n"
+        "endif()\n";
 
     res.files.insert(res.files.begin(), GenFile{"arm11_decls.hpp", decls});
     res.files.push_back(GenFile{"arm11_program.cpp", tab});

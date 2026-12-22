@@ -204,6 +204,14 @@ std::vector<uint8_t> cpe_frame(const Ch& l, const Ch& r, int sf_index, int ms, c
 
 // ---- reference ------------------------------------------------------------------------------------------------------------------------------
 
+// Modified Bessel function of the first kind, order 0 (std::cyl_bessel_i is missing from libc++): its power series.
+double bessel_i0(double x) {
+    const double q = x * x / 4;
+    double term = 1, sum = 1;
+    for (int k = 1; k < 200 && term > sum * 1e-17; k++) sum += term *= q / (double(k) * k);
+    return sum;
+}
+
 std::vector<double> window_def(int shape, int n) {  // the full window of 2n samples
     std::vector<double> w(size_t(2 * n));
     if (shape == 0) {
@@ -211,7 +219,7 @@ std::vector<double> window_def(int shape, int n) {  // the full window of 2n sam
     } else {
         const double alpha = n == 1024 ? 4 : 6;
         std::vector<double> k(size_t(n + 1));
-        for (int i = 0; i <= n; i++) k[size_t(i)] = std::cyl_bessel_i(0.0, kPi * alpha * std::sqrt(1.0 - std::pow(2.0 * i / n - 1, 2)));
+        for (int i = 0; i <= n; i++) k[size_t(i)] = bessel_i0(kPi * alpha * std::sqrt(1.0 - std::pow(2.0 * i / n - 1, 2)));
         double total = 0;
         for (double v : k) total += v;
         double acc = 0;

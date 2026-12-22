@@ -22,7 +22,13 @@ class SaveFileBacking : public Backing {
 public:
     SaveFileBacking(std::shared_ptr<SaveArchive> a, fs::path p, uint32_t flags) : a_(std::move(a)), path_(std::move(p)), flags_(flags) {
         f_.open(path_, std::ios::binary | std::ios::in | ((flags & kOpenWrite) ? std::ios::out : std::ios::openmode{}));
+        a_->track(this, true);
     }
+    ~SaveFileBacking() override { a_->track(this, false); }
+    // Windows cannot delete, rename or remove a file or directory that a stream of this process still has open (POSIX unlinks it and the
+    // stream goes on): the archive closes the streams under the path first, and a later access to that handle fails.
+    void close_stream() { f_.close(); }
+    const fs::path& path() const { return path_; }
     bool ok() const { return f_.is_open(); }
     uint64_t size() override {
         std::error_code ec;
@@ -88,7 +94,10 @@ bool SaveArchive::resolve(const std::string& p, fs::path& out) const {
         if (j == std::string::npos) j = p.size();
         const std::string comp = p.substr(i, j - i);
         if (comp == "..") return false;
-        if (!comp.empty() && comp != ".") r /= comp;
+#ifdef _WIN32
+        if (comp.find_first_of("\\:") != std::string::npos) return false;  // a drive or a root in a component would replace the archive's root
+#endif
+        if (!comp.empty() && comp != ".") r /= fs::u8path(comp);  // the guest's names are UTF-8
         i = j + 1;
     }
     out = r;
@@ -100,9 +109,26 @@ bool SaveArchive::formatted() const {
     return !dir_.empty() && fs::exists(fs::path(dir_) / "formatted", ec) && fs::is_directory(root(), ec);
 }
 
+void SaveArchive::track(SaveFileBacking* b, bool open) {
+    std::lock_guard<std::mutex> g(open_mu_);
+    if (open) open_.push_back(b);
+    else open_.erase(std::remove(open_.begin(), open_.end(), b), open_.end());
+}
+
+void SaveArchive::close_under([[maybe_unused]] const fs::path& p) {
+#ifdef _WIN32
+    std::lock_guard<std::mutex> g(open_mu_);
+    for (SaveFileBacking* b : open_) {
+        const fs::path rel = b->path().lexically_relative(p);
+        if (rel.empty() || *rel.begin() != "..") b->close_stream();  // the path itself or something below it
+    }
+#endif
+}
+
 uint32_t SaveArchive::format(const SaveFormat& f) {
     if (dir_.empty()) return res::FsArchiveNotMounted;
     std::error_code ec;
+    close_under(root());
     fs::remove_all(root(), ec);
     fs::create_directories(root(), ec);
     if (ec) return res::FsAccessDenied;
@@ -179,6 +205,7 @@ uint32_t SaveArchive::delete_file(const std::string& path) {
     if (!resolve(path, hp)) return res::FsInvalidPath;
     std::error_code ec;
     if (!fs::is_regular_file(hp, ec)) return res::FsNotFound;
+    close_under(hp);
     fs::remove(hp, ec);
     return ec ? res::FsAccessDenied : res::Success;
 }
@@ -190,6 +217,7 @@ uint32_t SaveArchive::rename_file(const std::string& from, const std::string& to
     if (!fs::is_regular_file(a, ec)) return res::FsNotFound;
     if (fs::exists(b, ec)) return fs::is_directory(b, ec) ? res::FsDirAlreadyExists : res::FsFileAlreadyExists;
     if (!fs::is_directory(b.parent_path(), ec)) return res::FsNotFound;
+    close_under(a);
     fs::rename(a, b, ec);
     return ec ? res::FsAccessDenied : res::Success;
 }
@@ -221,6 +249,7 @@ uint32_t SaveArchive::delete_dir_recursive(const std::string& path) {
     if (hp == root()) return res::FsAccessDenied;
     std::error_code ec;
     if (!fs::is_directory(hp, ec)) return res::FsNotFound;
+    close_under(hp);
     fs::remove_all(hp, ec);
     return ec ? res::FsAccessDenied : res::Success;
 }
@@ -235,6 +264,7 @@ uint32_t SaveArchive::rename_dir(const std::string& from, const std::string& to)
     // a directory cannot move into itself
     const std::string as = a.string() + "/", bs = b.string() + "/";
     if (bs.compare(0, as.size(), as) == 0) return res::FsAccessDenied;
+    close_under(a);
     fs::rename(a, b, ec);
     return ec ? res::FsAccessDenied : res::Success;
 }
@@ -265,7 +295,8 @@ uint32_t SaveArchive::list_dir(const std::string& path, std::vector<DirEntry>& o
     out.clear();
     for (fs::directory_iterator it(hp, ec), end; !ec && it != end; it.increment(ec)) {
         DirEntry e;
-        e.name = it->path().filename().string();
+        const auto n8 = it->path().filename().u8string();  // C++17: std::string; C++20: char8_t
+        e.name.assign(n8.begin(), n8.end());
         std::error_code e2;
         e.is_dir = it->is_directory(e2);
         e.size = e.is_dir ? 0 : it->file_size(e2);

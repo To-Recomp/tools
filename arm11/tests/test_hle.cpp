@@ -8,7 +8,6 @@
 #include <map>
 
 #include "check.hpp"
-#include <unistd.h>
 
 #include "ctrhle/hle.hpp"
 #include "internal.hpp"  // Apt::post_notification, Gsp::gx_commands
@@ -660,7 +659,7 @@ struct FsRig {
     std::shared_ptr<Session> srv_s, fs;
     std::vector<uint8_t> image;
     explicit FsRig(uint64_t save_size = 0) {
-        dir = (fsys::temp_directory_path() / ("ctrhle-fs-" + std::to_string(::getpid()))).string();
+        dir = (fsys::temp_directory_path() / ("ctrhle-fs-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()))).string();
         fsys::remove_all(dir);
         // image: NCCH at 0x100, RomFS at +0x2000 (0x1800 bytes), ExeFS at +0x1000 (header 0x200, `.code` at +0x0, 0x40 bytes)
         image.assign(0x8000, 0);
@@ -687,7 +686,11 @@ struct FsRig {
         srv_s = rig->srv();
         fs = rig->service(*srv_s, "fs:USER");
     }
-    ~FsRig() { fsys::remove_all(dir); }
+    ~FsRig() {
+        fs.reset(), srv_s.reset(), owned.reset();  // the open file streams first: Windows cannot remove a directory with open files
+        std::error_code ec;
+        fsys::remove_all(dir, ec);
+    }
     std::vector<uint32_t> call(Session& s, std::vector<uint32_t> w, size_t n = 16) { return rig->call(s, std::move(w), n); }
     // path bytes placed at kScratch + off; returns the address
     uint32_t put(const void* p, uint32_t n, uint32_t off) {
