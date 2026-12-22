@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <vector>
 
@@ -505,6 +506,80 @@ void test_png() {
     CHECK_EQ(p[i + 7], 0);  // filter byte of row 0
     CHECK(std::memcmp(&p[i + 8], img, 8) == 0);
 }
+
+// ---- where draws, triangles and fragments go (the exit summary's `gpu fate`) -------------------------------------------------------------
+
+// One draw of the triangle (a, b, c) on the 16x16 target of `Scene`, after `setup` wrote more registers; returns the statistics.
+template <class F>
+Stats fate_of(const std::array<float, 8>& a, const std::array<float, 8>& b, const std::array<float, 8>& c, F setup) {
+    Scene s({a, b, c});
+    setup(s.w);
+    s.draw(3);
+    return s.g.stats();
+}
+void none(std::vector<uint32_t>&) {}
+void check_partition(const Stats& st) {  // (no triangle here is split by clipping, which would count one triangle in as several)
+    CHECK_EQ(st.triangles_in, st.tri_nonfinite + st.tri_clip_dropped + st.tri_degenerate + st.tri_culled + st.triangles);
+    CHECK_EQ(st.fragments, st.frag_scissor + st.frag_alpha + st.frag_stencil + st.frag_depth + st.frag_no_color_write + st.frag_written);
+}
+
+void test_fate_counters() {
+    const auto a = red_at(-1, -1), b = red_at(1, -1), c = red_at(-1, 1);  // the lower-left half of the target
+    // drawn: every covered pixel is written, none black or transparent
+    Stats st = fate_of(a, b, c, none);
+    CHECK_EQ(st.draws_assembled, uint64_t(1));
+    CHECK_EQ(st.triangles_in, uint64_t(1));
+    CHECK(st.fragments > 100);
+    CHECK_EQ(st.frag_written, st.fragments);
+    CHECK_EQ(st.frag_written_black, uint64_t(0));
+    check_partition(st);
+    // the same triangle wound the other way: with one cull mode it is drawn, with the other it is culled (and the other way round for the swapped one)
+    const uint64_t kept1 = fate_of(a, b, c, [](auto& w) { cl(w, 0x40, {1}); }).triangles, kept2 = fate_of(a, b, c, [](auto& w) { cl(w, 0x40, {2}); }).triangles;
+    CHECK_EQ(kept1 + kept2, uint64_t(1));
+    const Stats culled = fate_of(a, b, c, [&](auto& w) { cl(w, 0x40, {kept1 ? 2u : 1u}); });
+    CHECK_EQ(culled.tri_culled, uint64_t(1));
+    CHECK_EQ(culled.fragments, uint64_t(0));
+    check_partition(culled);
+    // a NaN coordinate
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    st = fate_of(a, b, {nan, 1, -0.5f, 1, 1, 0, 0, 1}, none);
+    CHECK_EQ(st.tri_nonfinite, uint64_t(1));
+    CHECK_EQ(st.fragments, uint64_t(0));
+    // three points on a line
+    st = fate_of(red_at(-1, -1), red_at(0, 0), red_at(1, 1), none);
+    CHECK_EQ(st.tri_degenerate, uint64_t(1));
+    // wholly outside the screen (x beyond +1)
+    st = fate_of(red_at(2, -1), red_at(3, -1), red_at(2, 1), none);
+    CHECK_EQ(st.tri_outside, uint64_t(1));
+    // wholly behind the near plane (z + w < 0)
+    st = fate_of({-1, -1, -3, 1, 1, 0, 0, 1}, {1, -1, -3, 1, 1, 0, 0, 1}, {-1, 1, -3, 1, 1, 0, 0, 1}, none);
+    CHECK_EQ(st.tri_clip_dropped, uint64_t(1));
+    CHECK_EQ(st.triangles_clipped, uint64_t(1));
+    // inside a point-sized sliver between pixel centres: covers no pixel
+    st = fate_of(red_at(-1, -1), red_at(-1 + 1.0f / 64, -1), red_at(-1, -1 + 1.0f / 64), none);
+    CHECK_EQ(st.tri_no_coverage, uint64_t(1));
+    check_partition(st);
+    // alpha test that never passes (func 0 = never)
+    st = fate_of(a, b, c, [](auto& w) { cl(w, 0x104, {1}); });
+    CHECK(st.frag_alpha > 100);
+    CHECK_EQ(st.frag_alpha, st.fragments);
+    CHECK_EQ(st.frag_written, uint64_t(0));
+    // colour writes masked off
+    st = fate_of(a, b, c, [](auto& w) { cl(w, 0x113, {0}); });
+    CHECK_EQ(st.frag_no_color_write, st.fragments);
+    CHECK(st.fragments > 100);
+    // scissor excluding the whole target
+    st = fate_of(a, b, c, [](auto& w) { cl(w, 0x65, {1}); cl(w, 0x66, {0}); cl(w, 0x67, {15u | 15u << 16}); });
+    CHECK_EQ(st.frag_scissor, st.fragments);
+    CHECK(st.fragments > 100);
+    check_partition(st);
+    // output written black (a colour of 0 blended in): counted as written and as black
+    st = fate_of(red_at(-1, -1), red_at(1, -1), red_at(-1, 1), none);
+    CHECK_EQ(st.frag_written_black, uint64_t(0));
+    st = fate_of({-1, -1, -0.5f, 1, 0, 0, 0, 1}, {1, -1, -0.5f, 1, 0, 0, 0, 1}, {-1, 1, -0.5f, 1, 0, 0, 0, 1}, none);
+    CHECK_EQ(st.frag_written_black, st.frag_written);
+    CHECK(st.frag_written > 100);
+}
 }  // namespace
 
 int main() {
@@ -522,5 +597,6 @@ int main() {
     test_texture_mipmaps();
     test_texture_through_gpu();
     test_png();
+    test_fate_counters();
     return check_result();
 }

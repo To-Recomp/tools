@@ -3,11 +3,13 @@
 
 #include <unistd.h>
 
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <algorithm>
 #include <chrono>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <utility>
@@ -31,7 +33,9 @@ void usage() {
         "  --timeout S  stop the process after S seconds (exit status 124)\n"
         "  --screenshot N FILE  N seconds after the start write both LCD framebuffers as FILE-top.png and FILE-bottom.png (repeatable)\n"
         "  --press KEY AT DURATION  hold a key (A B X Y L R ZL ZR START SELECT UP DOWN LEFT RIGHT) from AT seconds for DURATION seconds (repeatable)\n"
-        "  --peek ADDR N        with every screenshot (and at the end) log N guest words from ADDR (debugging aid; repeatable)\n"
+        "  --gpu-draws AT N     AT seconds after the start log the next N GPU draws in detail (target, viewport, state, first vertices; debugging aid; repeatable)\n"
+        "  --trap-invalid AT N  from AT seconds on log the next N invalid VFP operations (a NaN made from numbers: 0/0, 0*inf, inf-inf, sqrt(-x)) with the thread, operands and guest call chain (debugging aid)\n"
+        "  --peek ADDR N        with every screenshot (and at the end) log N guest words from ADDR; *ADDR+OFF reads from the pointer stored at ADDR (debugging aid; repeatable)\n"
         "  --parallel   run guest threads truly in parallel (default: one at a time on the one application core, switching when a thread blocks or is preempted)\n"
         "  --save-dir D host directory of the title's save-data archive (created on demand; without it the archive does not exist)\n"
         "exit status: svcExitProcess code; 124 timeout; 70 guest fault; 71 err:f ThrowFatalError; 2 usage or load error\n",
@@ -53,7 +57,14 @@ int run(int argc, char** argv, const arm11rt::Program& program) {
     std::vector<Dump> dumps;
     double timeout = 0;
     std::vector<std::pair<double, std::string>> shots;
-    std::vector<std::pair<uint32_t, uint32_t>> peeks;
+    struct Peek {
+        uint32_t addr, words, offset;
+        bool deref;
+    };
+    std::vector<Peek> peeks;
+    std::vector<std::pair<double, uint32_t>> draw_logs;
+    static std::atomic<int> trap_invalid{0};
+    std::vector<std::pair<double, int>> trap_logs;
     struct Press {
         double at, duration;
         uint32_t bit;
@@ -72,7 +83,12 @@ int run(int argc, char** argv, const arm11rt::Program& program) {
             dumps.push_back({uint32_t(std::strtoul(argv[i + 1], nullptr, 0)), uint32_t(std::strtoul(argv[i + 2], nullptr, 0)), argv[i + 3]});
             i += 3;
         } else if (a == "--peek" && i + 2 < argc) {
-            peeks.emplace_back(uint32_t(std::strtoul(argv[i + 1], nullptr, 0)), uint32_t(std::atoi(argv[i + 2])));
+            const char* t = argv[i + 1];
+            const bool deref = *t == '*';  // *ADDR+OFF: the words at (the word at ADDR) + OFF
+            char* end = nullptr;
+            const uint32_t addr = uint32_t(std::strtoul(deref ? t + 1 : t, &end, 0));
+            const uint32_t off = deref && *end == '+' ? uint32_t(std::strtoul(end + 1, nullptr, 0)) : 0;
+            peeks.push_back(Peek{addr, uint32_t(std::atoi(argv[i + 2])), off, deref});
             i += 2;
         } else if (a == "--press" && i + 3 < argc) {
             const uint32_t bit = ctrhle::key_bit(argv[i + 1]);
@@ -82,6 +98,12 @@ int run(int argc, char** argv, const arm11rt::Program& program) {
             }
             presses.push_back(Press{std::atof(argv[i + 2]), std::atof(argv[i + 3]), bit});
             i += 3;
+        } else if (a == "--trap-invalid" && i + 2 < argc) {
+            trap_logs.emplace_back(std::atof(argv[i + 1]), std::atoi(argv[i + 2]));
+            i += 2;
+        } else if (a == "--gpu-draws" && i + 2 < argc) {
+            draw_logs.emplace_back(std::atof(argv[i + 1]), uint32_t(std::atoi(argv[i + 2])));
+            i += 2;
         } else if (a == "--screenshot" && i + 2 < argc) {
             shots.emplace_back(std::atof(argv[i + 1]), argv[i + 2]);
             i += 2;
@@ -124,6 +146,15 @@ int run(int argc, char** argv, const arm11rt::Program& program) {
     sys.trace = trace;
     sys.watch = watch;
     sys.load_program(program);
+    if (!trap_logs.empty()) {
+        static arm11rt::System* trap_sys = &sys;
+        arm11rt::invalid_op_hook = [](arm11rt::Cpu& c, double x, double y) {
+            if (trap_invalid.fetch_sub(1) <= 0) return;
+            std::lock_guard<std::mutex> g(trap_sys->log_mu);
+            std::fprintf(stderr, "3ds-run: invalid VFP operation on %g and %g in thread %u (pc 0x%08x if tracked; lr 0x%08x)%s\n", x, y, c.thread_id, c.pc, c.r[14],
+                         arm11rt::guest_backtrace(c).c_str());
+        };
+    }
     Options opt;
     opt.lenient = lenient;
     opt.parallel = parallel;
@@ -163,10 +194,30 @@ int run(int argc, char** argv, const arm11rt::Program& program) {
             for (const auto& s : shots) {
                 std::this_thread::sleep_until(t0 + std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double>(s.first)));
                 if (!s.second.empty()) kernel.screenshot(s.second);
-                for (const auto& p : peeks) kernel.peek(p.first, p.second);
+                for (const auto& p : peeks) kernel.peek(p.addr, p.words, p.deref, p.offset);
             }
         });
         shooter.detach();
+    }
+    if (!trap_logs.empty()) {
+        std::sort(trap_logs.begin(), trap_logs.end());
+        std::thread([&trap_logs] {
+            const auto t0 = std::chrono::steady_clock::now();
+            for (const auto& d : trap_logs) {
+                std::this_thread::sleep_until(t0 + std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double>(d.first)));
+                trap_invalid.store(d.second);
+            }
+        }).detach();
+    }
+    if (!draw_logs.empty()) {
+        std::sort(draw_logs.begin(), draw_logs.end());
+        std::thread([&draw_logs] {
+            const auto t0 = std::chrono::steady_clock::now();
+            for (const auto& d : draw_logs) {
+                std::this_thread::sleep_until(t0 + std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double>(d.first)));
+                kernel.log_draws(d.second);
+            }
+        }).detach();
     }
     const int code = kernel.wait(timeout);
     for (const Dump& d : dumps) kernel.dump(d.addr, d.len, d.file);

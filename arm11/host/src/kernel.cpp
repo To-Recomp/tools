@@ -260,10 +260,20 @@ bool Kernel::screenshot(const std::string& file) {
                 100.0 * double(lit) / double(img.width * img.height));
         any = true;
     }
+    if (any) hostlog(sys_, "%s", hle_->gpu_summary().c_str());
     return any;
 }
 
-void Kernel::peek(uint32_t addr, uint32_t words) {
+void Kernel::peek(uint32_t addr, uint32_t words, bool deref, uint32_t offset) {
+    if (deref) {
+        uint32_t p = 0;
+        if (!sys_.mem.read(addr, &p, 4)) {
+            hostlog(sys_, "peek *0x%08x: unmapped", addr);
+            return;
+        }
+        hostlog(sys_, "peek *0x%08x = 0x%08x", addr, p);
+        addr = p + offset;
+    }
     std::string line;
     char b[16];
     for (uint32_t i = 0; i < words; i++) {

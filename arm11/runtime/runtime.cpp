@@ -178,7 +178,11 @@ void call_slow(Cpu& c, uint32_t key, bool push_frame) {
     }
 }
 
+void (*invalid_op_hook)(Cpu&, double, double) = nullptr;
+thread_local Cpu* current_cpu = nullptr;
+
 void run_function(Cpu& c, uint32_t key) {
+    current_cpu = &c;
     GuestFn f = c.sys->find(key);
     if (!f) fault(c, "entry 0x%08x is not a recompiled function", key & ~1u);
     call(c, f);  // the frame's return address is LR, so that a return through a copy of LR works in the outermost function too

@@ -372,7 +372,10 @@ inline float nan_pick(float r, float a, float b) {
     else if (sb) ur = ub | 0x400000u;
     else if (a != a) ur = ua;
     else if (b != b) ur = ub;
-    else ur = 0x7FC00000u;
+    else {
+        ur = 0x7FC00000u;
+        if (ARM11_UNLIKELY(invalid_op_hook != nullptr) && current_cpu) invalid_op_hook(*current_cpu, double(a), double(b));
+    }
     std::memcpy(&r, &ur, 4);
     return r;
 }
@@ -386,7 +389,10 @@ inline double nan_pick(double r, double a, double b) {
     else if (sb) ur = ub | quiet;
     else if (a != a) ur = ua;
     else if (b != b) ur = ub;
-    else ur = 0x7FF8000000000000ull;
+    else {
+        ur = 0x7FF8000000000000ull;
+        if (ARM11_UNLIKELY(invalid_op_hook != nullptr) && current_cpu) invalid_op_hook(*current_cpu, a, b);
+    }
     std::memcpy(&r, &ur, 8);
     return r;
 }

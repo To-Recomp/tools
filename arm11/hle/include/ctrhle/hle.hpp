@@ -205,6 +205,8 @@ public:
     bool screenshot(uint32_t screen, pica::Image& img);
     // The keys held from the next input sample on (3dbrew HID key bits: A 0, B 1, Select 2, Start 3, Right 4, Left 5, Up 6, Down 7, R 8, L 9, X 10, Y 11, ZL 14, ZR 15).
     void set_buttons(uint32_t held);
+    // Logs the next `n` GPU draws in detail (target, viewport, state, the first vertices).
+    void log_draws(uint32_t n);
     // One line of GPU statistics, with the features a draw asked for that the model does not implement.
     std::string gpu_summary();
     std::string dsp_summary();

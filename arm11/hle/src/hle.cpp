@@ -143,6 +143,11 @@ bool Hle::screenshot(uint32_t screen, pica::Image& img) {
     return gsp_->read_screen(screen, img);
 }
 
+void Hle::log_draws(uint32_t n) {
+    std::lock_guard<std::mutex> g(mu_);
+    gsp_->log_draws(n);
+}
+
 std::string Hle::gpu_summary() {
     std::lock_guard<std::mutex> g(mu_);
     return gsp_->gpu_summary();
