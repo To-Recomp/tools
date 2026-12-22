@@ -20,6 +20,15 @@ foreach(t dsp aac y2r pica_shader pica_gpu pica_scenes)
   add_test(NAME arm11_${t} COMMAND test_${t})
 endforeach()
 
+# The host GPU backend against the software model, on a real or offscreen OpenGL 3.3 core context (skipped, exit code 77, when none can be made).
+if(TARGET SDL3::SDL3)
+  add_executable(test_pica_gl test_pica_gl.cpp)
+  target_link_libraries(test_pica_gl PRIVATE arm11_testlib ctrhle SDL3::SDL3)
+  target_include_directories(test_pica_gl PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../hle/src)
+  add_test(NAME arm11_pica_gl COMMAND test_pica_gl)
+  set_tests_properties(arm11_pica_gl PROPERTIES ENVIRONMENT "SDL_VIDEODRIVER=offscreen" SKIP_RETURN_CODE 77)
+endif()
+
 # Rasterizer benchmark (not a test, not built by default): cmake --build . --target bench_pica
 add_executable(bench_pica EXCLUDE_FROM_ALL bench_pica.cpp)
 target_link_libraries(bench_pica PRIVATE ctrhle)
