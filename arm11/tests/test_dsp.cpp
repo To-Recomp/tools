@@ -162,7 +162,7 @@ void test_source_bookkeeping() {
     CHECK_EQ(r.mem.u32(c), 0u);
     const uint32_t s = r.mem.sts(1, 3);
     CHECK_EQ(r.mem.m[s], 1);                    // enabled
-    CHECK_EQ(r.mem.m[s + 1], 1);                // current buffer id changed
+    CHECK_EQ(r.mem.m[s + 1], 0);                // an embedded buffer does not raise "current buffer id changed"
     CHECK_EQ(r.mem.u16(s + 2), 5);              // sync count echoed
     CHECK_EQ(r.mem.u32dsp(s + 4), 80u);         // one frame at rate 0.5: 160 * 0.5 samples
     CHECK_EQ(r.mem.u16(s + 8), 7);              // playing buffer 7
@@ -173,10 +173,17 @@ void test_source_bookkeeping() {
         r.dsp.tick();
     }
     const uint32_t s0 = r.mem.sts(0, 3);
-    CHECK_EQ(r.mem.u16(s0 + 10), 7);            // finished: last buffer id
-    CHECK_EQ(r.mem.u32dsp(s0 + 4), 0u);
-    CHECK_EQ(r.mem.u16(s0 + 8), 7);
+    CHECK_EQ(r.mem.u16(s0 + 10), 0);            // the 400th sample was the last of the frame: the DSP finds the queue empty one frame later
+    CHECK_EQ(r.mem.m[s0 + 1], 0);               // nothing new started
     CHECK(r.dsp.source(3).queue.empty());
+    present(r, 0, 3);
+    r.dsp.tick();                               // nothing left to play: the source switches itself off
+    const uint32_t s1 = r.mem.sts(1, 3);
+    CHECK_EQ(r.mem.m[s1], 0);                   // disabled
+    CHECK_EQ(r.mem.m[s1 + 1], 1);               // current buffer id changed (to 0)
+    CHECK_EQ(r.mem.u16(s1 + 8), 0);             // no current buffer
+    CHECK_EQ(r.mem.u16(s1 + 10), 7);            // the one that finished
+    CHECK_EQ(r.mem.u32dsp(s1 + 4), 0u);
     // a source that was never enabled stays idle
     CHECK_EQ(r.mem.m[r.mem.sts(0, 4)], 0);
 }
@@ -209,17 +216,86 @@ void test_queue_and_loop() {
     CHECK(!r.dsp.source(0).enabled);
 }
 
+// The play position that comes with an embedded buffer is where that buffer starts: it must not rewind the buffer that is playing.
+void test_embedded_buffer_position_keeps_queue() {
+    Rig r;
+    r.start();
+    const uint32_t c = r.mem.cfg(0, 0);
+    r.mem.p32(c, 1u << 16 | 1u << 19);  // enable, buffer queue: one buffer of 1000 samples
+    r.mem.m[c + 0xA0] = 1;
+    r.mem.p16(c + 0x4A, 1);
+    r.mem.p32dsp(c + 0x4C, 0x1000), r.mem.p32dsp(c + 0x4C + 4, 1000), r.mem.p16(c + 0x4C + 0x10, 1);
+    present(r, 0, 1);
+    r.dsp.tick();  // announced as a queue buffer
+    CHECK_EQ(r.mem.m[r.mem.sts(1, 0) + 1], 1);
+    r.dsp.tick();  // 320 samples in
+    CHECK_EQ(r.dsp.source(0).position, 320u);
+    // an embedded buffer of 500 samples with play position 0 arrives while buffer 1 is playing
+    const uint32_t c1 = r.mem.cfg(1, 0);
+    r.mem.p32(c1, 1u << 30 | 1u << 21);
+    r.mem.p32dsp(c1 + 0xA4, 0);
+    r.mem.p32dsp(c1 + 0xAC, 0x2000), r.mem.p32dsp(c1 + 0xB0, 500), r.mem.p16(c1 + 0xBE, 2);
+    present(r, 1, 2);
+    r.dsp.tick();
+    CHECK_EQ(r.dsp.source(0).position, 480u);  // buffer 1 went on from 320, it was not replayed
+    CHECK_EQ(r.dsp.source(0).queue.size(), size_t(2));
+    CHECK_EQ(r.mem.u16(r.mem.sts(0, 0) + 8), 1);
+    // 1020 samples are left (520 of buffer 1, 500 of the embedded one), 160 per frame: seven frames
+    int frames = 0;
+    while (r.dsp.source(0).finished < 2 && frames < 100) r.dsp.tick(), frames++;
+    CHECK_EQ(frames, 7);
+    CHECK_EQ(r.dsp.source(0).consumed, uint64_t(1500));
+}
+
+// The source consumes one buffer per (length / rate) of audio, in every format: 160 output samples take rate * 160 input samples.
+void test_consumption_rate() {
+    Rig r;
+    r.start();
+    const float rate = 1.467f;  // 48 000 Hz in a 32 728 Hz frame clock
+    uint32_t rb;
+    std::memcpy(&rb, &rate, 4);
+    uint32_t counter = 0, id = 1;
+    uint64_t handed = 0;
+    int region = 0;
+    for (int frame = 0; frame < 2000; frame++) {
+        const uint32_t c = r.mem.cfg(region, 0);
+        if (frame == 0) {
+            r.mem.p32(c, 1u << 16 | 1u << 18);
+            r.mem.m[c + 0xA0] = 1;
+            r.mem.p32(c + 0x34, rb);
+        }
+        // keep two buffers of 1536 samples queued, as an application that watches the status would
+        if (r.dsp.source(0).queue.size() < 2 || frame == 0) {
+            uint32_t d = r.mem.u32(c) | 1u << 19;
+            r.mem.p32(c, d);
+            r.mem.p16(c + 0x4A, 1);
+            r.mem.p32dsp(c + 0x4C, 0x1000), r.mem.p32dsp(c + 0x4C + 4, 1536), r.mem.p16(c + 0x4C + 0x10, uint16_t(id++));
+            handed += 1536;
+        }
+        present(r, uint32_t(region), uint16_t(++counter));
+        r.dsp.tick();
+        region ^= 1;
+    }
+    // 2000 frames at 1.467 * 160 samples: what the DSP played, give or take the buffer in flight
+    const double played = double(r.dsp.source(0).consumed);
+    CHECK(played > 2000 * 1.467 * 160 - 2.0);
+    CHECK(played < 2000 * 1.467 * 160 + 2.0);
+    CHECK(handed >= r.dsp.source(0).consumed);
+    CHECK(r.dsp.source(0).queue.size() <= 3);
+    CHECK(r.dsp.source(0).enabled);
+}
+
 void test_region_choice_wraps() {
     Rig r;
     r.start();
     // 0xFFFF in one region and a small counter in the other: the small one is newer (wraparound)
     const uint32_t c = r.mem.cfg(1, 2);
-    r.mem.p32(c, 1u << 16);
-    r.mem.m[c + 0xA0] = 1;
+    r.mem.p32(c, 1u << 28);
+    r.mem.p16(c + 0xA2, 9);
     present(r, 0, 0xFFFF);
     present(r, 1, 0);
     r.dsp.tick();
-    CHECK(r.dsp.source(2).enabled);  // region 1 was read
+    CHECK_EQ(r.dsp.source(2).sync_count, 9);  // region 1 was read
     CHECK_EQ(r.mem.u32(c), 0u);
 }
 
@@ -232,6 +308,8 @@ int main() {
     test_binary_pipe();
     test_source_bookkeeping();
     test_queue_and_loop();
+    test_embedded_buffer_position_keeps_queue();
+    test_consumption_rate();
     test_region_choice_wraps();
     return check_result();
 }
