@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cmath>
@@ -313,8 +314,7 @@ public:
     std::unique_ptr<GpuBackend> take_software() { return std::move(sw_); }
 
     void command_list(bool begin) override {
-        if (!begin) return;
-        th_.call([this] { epoch_++; });
+        if (begin) epoch_++;  // atomic: no round trip to the GL thread for it
     }
     void draw(bool indexed, bool verbose) override { th_.call([&] { do_draw(indexed, verbose); }); }
     void memory_fill(const MemoryFill& f) override { th_.call([&] { do_fill(f); }); }
@@ -921,7 +921,7 @@ private:
         if (!c_.mem.read(u.addr, raw.data(), bytes)) std::fill(raw.begin(), raw.end(), 0);
         const uint64_t h = hash_bytes(raw.data(), raw.size());
         if (e.tex && e.hash == h) {
-            e.epoch = epoch_, e.used = ++tick_;
+            e.epoch = epoch_.load(), e.used = ++tick_;
             return e.tex;
         }
         if (e.tex) {
@@ -952,7 +952,7 @@ private:
             }
             off += texture_bytes(u.fmt, lw, lh);
         }
-        e.addr = u.addr, e.fmt = u.fmt, e.w = u.w, e.h = u.h, e.levels = u.levels, e.bytes = bytes, e.hash = h, e.epoch = epoch_, e.used = ++tick_, e.gpu_bytes = gpu_bytes;
+        e.addr = u.addr, e.fmt = u.fmt, e.w = u.w, e.h = u.h, e.levels = u.levels, e.bytes = bytes, e.hash = h, e.epoch = epoch_.load(), e.used = ++tick_, e.gpu_bytes = gpu_bytes;
         texture_bytes_total_ += gpu_bytes;
         n_texture_uploads_++;
         texture_upload_bytes_ += gpu_bytes;
@@ -1320,7 +1320,8 @@ private:
     std::map<std::pair<GLuint, GLuint>, GLuint> fbos_;
     std::map<std::array<uint32_t, 5>, TexEntry> textures_;
     std::unordered_map<std::string, Program> programs_;
-    uint64_t epoch_ = 1, tick_ = 0, texture_bytes_total_ = 0;
+    std::atomic<uint64_t> epoch_{1};
+    uint64_t tick_ = 0, texture_bytes_total_ = 0;
     std::map<std::string, uint64_t> readbacks_by_, features_;
     uint64_t n_draws_ = 0, n_fallbacks_ = 0, n_readbacks_ = 0, readback_bytes_ = 0, n_surface_loads_ = 0, n_texture_uploads_ = 0, texture_upload_bytes_ = 0, n_programs_ = 0;
 };

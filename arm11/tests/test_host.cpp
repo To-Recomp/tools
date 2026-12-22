@@ -146,6 +146,22 @@ int main(int argc, char** argv) {
             CHECK_EQ(rc, 0);
             CHECK(has(out, "hle: gx DisplayTransfer src 0x14000000 dst 0x1f000000 in dim 0x01e00190 out dim 0x01e00190 flags 0x00001000"));
             CHECK(has(out, "hle: first request gsp::Gpu 0x0013 RegisterInterruptRelayQueue"));
+            CHECK(has(out, "hle: gpu: "));
+            CHECK(!has(out, "hle: gl: "));  // the software model is the default: no backend line
+            // --gpu: the software model by name, the OpenGL backend where a context can be had (else it says so and the run is refused), nothing else
+            rc = run("--timeout 20 --gpu software", out);
+            CHECK_EQ(rc, 0);
+            rc = run("--gpu bogus", out);
+            CHECK_EQ(rc, 2);
+            CHECK(has(out, "usage:"));
+            rc = run("--timeout 20 --gpu gl", out);
+            if (rc == 2 && (has(out, "no OpenGL 3.3 core context") || has(out, "no OpenGL backend"))) {
+                std::fprintf(stderr, "test_host hle_gsp: --gpu gl not available here: skipped\n");
+            } else {
+                CHECK_EQ(rc, 0);
+                CHECK(has(out, "hle: gx DisplayTransfer src 0x14000000 dst 0x1f000000"));
+                CHECK(has(out, "hle: gl: "));
+            }
         } else if (name == "hle_errf") {
             rc = run("--timeout 20", out);
             CHECK_EQ(rc, 71);

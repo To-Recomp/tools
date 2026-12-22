@@ -100,6 +100,7 @@ foreach(t basic threads syscore mutex_exit arbiter hle_srv hle_gsp hle_errf unim
     ARM11_TEST_HOST_LIBS="$<TARGET_FILE:arm11host> $<TARGET_FILE:ctrhle> $<TARGET_FILE:arm11rt> $<TARGET_FILE:arm11>${SDL_TEST_LIBS}")
   add_dependencies(test_host_${t} arm11-gen arm11host ctrhle)
   add_test(NAME arm11_host_${t} COMMAND test_host_${t} ${t})
+  set_tests_properties(arm11_host_${t} PROPERTIES ENVIRONMENT "SDL_VIDEODRIVER=offscreen;SDL_AUDIODRIVER=dummy")
 endforeach()
 
 # arm11-gen command line, and the CMake project it writes

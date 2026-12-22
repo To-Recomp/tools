@@ -231,10 +231,10 @@ int run(int argc, char** argv, const arm11rt::Program& program) {
         };
     }
     Options opt;
+    static std::string gl_error;  // why the OpenGL backend could not be made
 #ifdef ARM11_HAVE_SDL
     // the window of the OpenGL backend exists before the GPU does
     static std::unique_ptr<Window> win;
-    static std::string gl_error;
     if (gpu_gl) {
         ctrhle::pica::GlBackendConfig gc;
         if (use_window) {
