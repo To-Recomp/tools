@@ -25,6 +25,7 @@ uint32_t rd32(const uint8_t* p) { return p[0] | p[1] << 8 | p[2] << 16 | uint32_
 // 32-bit values the DSP side owns are stored with the 16-bit halves swapped ("middle endian").
 uint32_t rd32_dsp(const uint8_t* p) { const uint32_t v = rd32(p); return v << 16 | v >> 16; }
 void wr16(uint8_t* p, uint16_t v) { p[0] = uint8_t(v), p[1] = uint8_t(v >> 8); }
+void wr32(uint8_t* p, uint32_t v) { wr16(p, uint16_t(v)), wr16(p + 2, uint16_t(v >> 16)); }
 void wr32_dsp(uint8_t* p, uint32_t v) {
     v = v << 16 | v >> 16;
     p[0] = uint8_t(v), p[1] = uint8_t(v >> 8), p[2] = uint8_t(v >> 16), p[3] = uint8_t(v >> 24);
@@ -167,6 +168,7 @@ void DspModel::reset() {
     pending_ = Pending::None;
     reply_frames_ = 0;
     app_counter_known_ = false;
+    aac_.reset();
 }
 
 void DspModel::write_struct_addresses() {
@@ -208,22 +210,71 @@ void DspModel::pipe_write(PipeId pipe, const uint8_t* data, uint32_t n) {
     }
 }
 
-// The binary pipe carries 32-byte codec messages: codec u16 (1 decode AAC, 2 encode AAC), command u16 (0 init, 1 decode/encode, 2 shutdown, 3 load
-// state, 4 save state), result u32 (0 success, 1 error), 24 bytes of parameters. The DSP answers with a message of the same layout on the same pipe
-// and raises the pipe interrupt. Init, shutdown and the state commands are answered with the request echoed and result 0 (what the firmware does
-// for a valid request). Decoding or encoding AAC is not implemented: those requests are answered with result 1 (error) and counted.
+// The binary pipe carries 32-byte codec messages (3dbrew "DSP AAC Decoder"): codec u16 (1 decode AAC, 2 encode AAC), command u16 (0 init, 1 decode or
+// encode, 2 shutdown, 3 load state, 4 save state), result u32 (0 success, 1 error), 24 bytes of parameters. The DSP answers with a message of the same
+// layout on the same pipe and raises the pipe interrupt. Init, shutdown and the state commands are answered with the request echoed and result 0 (what
+// the firmware does for a valid request); init also forgets the decoder's history. A decode request is
+//   +8 u32 physical address of the ADTS data, +12 u32 its size, +16 u32 physical address for the PCM16 of channel 0 (left), +20 u32 for channel 1
+// and its response carries at +8 the sampling rate as an enum (0 48000, 1 44100, 2 32000, 3 24000, 4 22050, 5 16000, 6 12000, 7 11025, 8 8000),
+// +12 the channel count, +16 the request's size, +28 the samples decoded per channel. All ADTS frames in the data are decoded in order, the decoder
+// keeps its overlap between requests. AAC encoding is not implemented: those requests are answered with result 1 and counted.
 void DspModel::binary_request(const uint8_t* data, uint32_t n) {
     if (n != 32) return;
     std::vector<uint8_t> r(data, data + n);
     const uint16_t codec = rd16(data), cmd = rd16(data + 2);
     uint32_t result = 0;
     if (codec != 1 && codec != 2) result = 1;
-    else if (cmd == 1) result = 1, codec_requests_++;
     else if (cmd > 4) result = 1;
+    else if (cmd == 1) {
+        if (codec == 2) result = 1, codec_requests_++;
+        else if (!aac_decode(data, r.data())) result = 1;
+    } else if (cmd == 0 && codec == 1) {
+        aac_.reset();
+    }
     r[4] = uint8_t(result), r[5] = r[6] = r[7] = 0;
     auto& p = pipe_[uint32_t(PipeId::Binary)];
     p.insert(p.end(), r.begin(), r.end());
     if (on_interrupt) on_interrupt(InterruptType::Pipe, PipeId::Binary);
+}
+
+bool DspModel::aac_decode(const uint8_t* req, uint8_t* resp) {
+    static const uint32_t kRates[9] = {48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000};
+    auto fail = [this, resp](const std::string& why) {
+        std::memset(resp + 8, 0, 24);
+        aac_errors_++, codec_requests_++;
+        aac_last_error_ = why;
+        return false;
+    };
+    const uint32_t src = rd32(req + 8), size = rd32(req + 12), dst[2] = {rd32(req + 16), rd32(req + 20)};
+    if (!read_physical || !write_physical) return fail("no physical memory access");
+    if (size == 0 || size > (1u << 20)) return fail("bad request size");
+    std::vector<uint8_t> in(size);
+    if (!read_physical(src, in.data(), size)) return fail("source address outside memory");
+    if (on_aac_request) on_aac_request(in.data(), size);
+    std::vector<int16_t> pcm[2];
+    uint32_t rate = 0, channels = 0, samples = 0;
+    for (size_t pos = 0; pos + 7 <= in.size();) {
+        aac::Frame f;
+        if (!aac_.decode(in.data() + pos, in.size() - pos, f)) {
+            if (samples == 0) return fail(aac_.error());
+            aac_last_error_ = aac_.error();  // later frames of the request fail: the request keeps what was decoded
+            aac_errors_++;
+            break;
+        }
+        if (channels && f.channels != channels) return fail("channel count changed inside a request");
+        rate = f.sample_rate, channels = f.channels, pos += f.consumed, samples += f.samples, aac_frames_++;
+        for (uint32_t c = 0; c < channels; c++)
+            for (uint32_t i = 0; i < f.samples; i++) pcm[c].push_back(f.pcm[i * channels + c]);
+    }
+    uint32_t rate_enum = 9;
+    for (uint32_t i = 0; i < 9; i++)
+        if (kRates[i] == rate) rate_enum = i;
+    if (rate_enum == 9) return fail("sampling rate the DSP does not have");
+    for (uint32_t c = 0; c < channels; c++)
+        if (!write_physical(dst[c], pcm[c].data(), uint32_t(pcm[c].size() * 2))) return fail("destination address outside memory");
+    std::memset(resp + 8, 0, 24);
+    wr32(resp + 8, rate_enum), wr32(resp + 12, channels), wr32(resp + 16, size), wr32(resp + 28, samples);
+    return true;
 }
 
 std::vector<uint8_t> DspModel::pipe_read(uint32_t pipe, uint32_t n) {
@@ -403,6 +454,11 @@ std::string DspModel::describe() const {
     std::snprintf(b, sizeof b, "dsp: %s, %llu frames (the application finished a frame after %llu, %llu notifications kept for it)", state_ == dsp::State::On ? "on" : state_ == dsp::State::Sleeping ? "asleep" : "off",
                   static_cast<unsigned long long>(frames_), static_cast<unsigned long long>(flips_), static_cast<unsigned long long>(held_));
     std::string out = b;
+    if (aac_frames_ || aac_errors_) {
+        std::snprintf(b, sizeof b, "; AAC: %llu frames decoded, %llu requests failed%s%s", static_cast<unsigned long long>(aac_frames_), static_cast<unsigned long long>(aac_errors_),
+                      aac_errors_ ? ", last: " : "", aac_errors_ ? aac_last_error_.c_str() : "");
+        out += b;
+    }
     for (uint32_t i = 0; i < dsp::kNumSources; i++) {
         const dsp::Source& s = sources_[i];
         if (!s.queued) continue;

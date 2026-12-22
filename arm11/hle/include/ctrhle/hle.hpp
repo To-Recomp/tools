@@ -206,6 +206,8 @@ public:
     // Audio: the DSP's final mix, 160 stereo pairs (interleaved s16 at 32 728.5 Hz) per call, once per audio frame while the DSP runs, on the frame thread.
     // Without a sink nothing is decoded or mixed. See DspModel for what is modelled.
     void set_audio_sink(std::function<void(const int16_t* stereo, uint32_t frames)> sink);
+    // Debugging aid: `tap` gets the ADTS data of every AAC decode request the title makes on the DSP binary pipe (see DspModel).
+    void set_aac_tap(std::function<void(const uint8_t* data, uint32_t size)> tap);
     // Logs the next `n` GPU draws in detail (target, viewport, state, the first vertices).
     void log_draws(uint32_t n);
     // Saves the render target as a PNG after every logged draw that wrote pixels (set before the run).

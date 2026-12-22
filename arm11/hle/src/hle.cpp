@@ -144,6 +144,11 @@ void Hle::set_audio_sink(std::function<void(const int16_t*, uint32_t)> sink) {
     dsp_->set_audio_sink(std::move(sink));
 }
 
+void Hle::set_aac_tap(std::function<void(const uint8_t*, uint32_t)> tap) {
+    std::lock_guard<std::mutex> g(dsp_mu_);
+    dsp_->model_mut().on_aac_request = std::move(tap);
+}
+
 void Hle::set_input(const Input& in) {
     std::lock_guard<std::mutex> g(mu_);
     hid_->set_input(in);

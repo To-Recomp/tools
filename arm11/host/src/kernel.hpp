@@ -154,6 +154,7 @@ public:
     void set_input(const ctrhle::Input& in) { hle_->set_input(in); }
     // The DSP's final mix (see Hle::set_audio_sink).
     void set_audio_sink(std::function<void(const int16_t*, uint32_t)> sink) { hle_->set_audio_sink(std::move(sink)); }
+    void set_aac_tap(std::function<void(const uint8_t*, uint32_t)> tap) { hle_->set_aac_tap(std::move(tap)); }
     void log_draws(uint32_t n) { hle_->log_draws(n); }
     void set_gpu_dump_dir(const std::string& d) { hle_->set_gpu_dump_dir(d); }
 

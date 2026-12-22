@@ -19,6 +19,8 @@
 #include <string>
 #include <vector>
 
+#include "ctrhle/aac.hpp"
+
 namespace ctrhle {
 
 // Access to the DSP memory by byte offset from 0x1FF00000.
@@ -121,16 +123,25 @@ public:
     // and 2 (reverb and delay), the rear channels, the master volume, the compressor and the surround filters.
     std::function<void(const int16_t* stereo, uint32_t frames)> on_audio;
     std::function<bool(uint32_t paddr, void* dst, uint32_t n)> read_physical;
+    // Physical memory the AAC decoder writes its PCM to (the binary pipe's decode request, see "binary pipe" in dsp_model.cpp). With `read_physical`
+    // and this, AAC decode requests are served whether or not an audio sink is attached.
+    std::function<bool(uint32_t paddr, const void* src, uint32_t n)> write_physical;
     // Called from within the model when the DSP raises an interrupt (a pipe has data, a frame was produced, a stop was answered).
     std::function<void(dsp::InterruptType, dsp::PipeId)> on_interrupt;
+
+    // Debugging aid: every AAC decode request's ADTS data, as the application sent it, before it is decoded.
+    std::function<void(const uint8_t* data, uint32_t size)> on_aac_request;
 
     dsp::State state() const { return state_; }
     uint64_t frames() const { return frames_; }  // audio frames the DSP produced
     uint64_t flips() const { return flips_; }    // frames after which the application had finished a region of its own (its frame counter moved)
     uint64_t held() const { return held_; }      // source notifications kept for a frame because the application had not flipped yet
-    uint64_t codec_requests() const { return codec_requests_; }
+    uint64_t codec_requests() const { return codec_requests_; }      // requests the model cannot serve (AAC encoding) or failed
+    uint64_t aac_frames() const { return aac_frames_; }              // ADTS frames decoded
+    uint64_t aac_errors() const { return aac_errors_; }              // decode requests that produced nothing
+    const std::string& aac_last_error() const { return aac_last_error_; }
     // One line: state, frames, and for every source that ever got a buffer: enabled, buffers waiting, handed over, finished.
-    std::string describe() const;  // AAC decode/encode requests received (answered with an error)
+    std::string describe() const;  // state, frames, sources, AAC decode counters
     const dsp::Source& source(uint32_t i) const { return sources_[i]; }
 
     // The pipes (3dbrew "DSP Services"). The audio pipe takes 4-byte state changes: 0 initialize, 1 shutdown, 2 wake up, 3 sleep.
@@ -151,7 +162,9 @@ private:
     dsp::State state_ = dsp::State::Off;
     Pending pending_ = Pending::None;
     uint32_t reply_frames_ = 0;
-    uint64_t frames_ = 0, codec_requests_ = 0, flips_ = 0, held_ = 0;
+    uint64_t frames_ = 0, codec_requests_ = 0, flips_ = 0, held_ = 0, aac_frames_ = 0, aac_errors_ = 0;
+    std::string aac_last_error_;
+    aac::Decoder aac_;
     uint16_t app_counter_ = 0;  // the application's frame counter at the last frame
     bool app_counter_known_ = false;
     std::vector<uint8_t> pipe_[4];
@@ -159,6 +172,7 @@ private:
 
     void write_struct_addresses();
     void binary_request(const uint8_t* data, uint32_t n);
+    bool aac_decode(const uint8_t* req, uint8_t* resp);  // fills the response body; false: nothing decoded (result 1)
     void finish_pending();
     void reset();
     uint32_t read_region() const;  // index of the region the DSP reads now
