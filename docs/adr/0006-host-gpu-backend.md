@@ -1,10 +1,10 @@
-# 0005: A host GPU backend for the PICA200 (proposal; not implemented)
+# 0006: A host GPU backend for the PICA200 (proposal; not implemented)
 
 Status: proposed
 
 ## Context
 
-The PICA200 model in `ctrhle` (`pica_gpu.cpp`, `pica_shader.cpp`, `pica_texture.cpp`, `pica_blit.cpp`) is a software renderer: a shader interpreter, a scan-line rasterizer, a fragment pipeline in integers and a display transfer that converts tiled surfaces in memory. It runs a game's field scene at 7 to 10 frames per second on one machine with several threads, and the games are paced by it (their timers are driven by frames, `docs/platforms.md` M10 has the measurements). A faster model of the same hardware has to use the host GPU: the rasterizer and the fragment stage are the part that scales with pixels, the shader interpreter the part that scales with vertices, and both are what a GPU does.
+The PICA200 model in `ctrhle` (`pica_gpu.cpp`, `pica_shader.cpp`, `pica_texture.cpp`, `pica_blit.cpp`) is a software renderer: a shader interpreter, a scan-line rasterizer, a fragment pipeline in integers and a display transfer that converts tiled surfaces in memory. It runs a game's field scene at 7 to 10 frames per second on one machine with several threads, and the games are paced by it (their timers are driven by frames; the measurements are in toa-recomp's `docs/platforms.md`, M10). A faster model of the same hardware has to use the host GPU: the rasterizer and the fragment stage are the part that scales with pixels, the shader interpreter the part that scales with vertices, and both are what a GPU does.
 
 The decision recorded here is the *shape* of that backend, so that the software model can keep what it is good at while the backend is written. Nothing here is implemented. Nothing here depends on a game.
 
