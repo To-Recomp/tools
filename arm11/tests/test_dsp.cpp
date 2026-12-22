@@ -218,6 +218,50 @@ void test_queue_and_loop() {
     CHECK(!r.dsp.source(0).enabled);
 }
 
+// "Current buffer id changed" is a notification the application acts on once (it frees the buffers before the one now playing). The DSP runs in
+// step with an application that keeps up; one that is late must not find the notification overwritten by the next frame's status, so it stays until
+// the application has finished a frame of its own, and it then names the buffer that plays at that moment.
+void test_buffer_change_notification_waits_for_the_application() {
+    Rig r;
+    r.start();
+    const uint32_t c = r.mem.cfg(0, 0);
+    r.mem.p32(c, 1u << 16 | 1u << 19);  // enable, buffer queue: buffers of 100, 100 and 1000 samples, ids 11, 12, 13
+    r.mem.m[c + 0xA0] = 1;
+    r.mem.p16(c + 0x4A, 0b111);
+    const uint32_t len[3] = {100, 100, 1000};
+    for (uint32_t b = 0; b < 3; b++) {
+        const uint32_t q = c + 0x4C + b * 20;
+        r.mem.p32dsp(q, 0x1000 + 0x100 * b), r.mem.p32dsp(q + 4, len[b]), r.mem.p16(q + 0x10, uint16_t(11 + b));
+    }
+    present(r, 0, 1);
+    const uint32_t st = r.mem.sts(1, 0);
+    r.dsp.tick();                       // 160 samples: buffer 11 done, buffer 12 started 60 samples ago
+    CHECK_EQ(r.mem.m[st + 1], 1);
+    CHECK_EQ(r.mem.u16(st + 8), 12);
+    r.dsp.tick();                       // the application did not look: buffer 12 ended, buffer 13 plays
+    CHECK_EQ(r.mem.m[st + 1], 1);       // still announced
+    CHECK_EQ(r.mem.u16(st + 8), 13);    // and it names what plays now
+    r.dsp.tick();                       // no new buffer started, the application is still late
+    CHECK_EQ(r.mem.m[st + 1], 1);
+    CHECK(r.dsp.held() >= 2);
+    present(r, 1, 2);                   // the application finished a frame: the notification was seen
+    r.dsp.tick();
+    const uint32_t st2 = r.mem.sts(0, 0);
+    CHECK_EQ(r.mem.m[st2 + 1], 0);
+    CHECK_EQ(r.mem.u16(st2 + 8), 13);
+    // the notification that the queue ran dry (current buffer 0) is kept the same way
+    for (int i = 0; i < 5; i++) r.dsp.tick();  // 1000 samples of buffer 13 are over after seven frames in all
+    CHECK(r.dsp.source(0).queue.empty());
+    CHECK_EQ(r.mem.m[st2 + 1], 1);
+    CHECK_EQ(r.mem.u16(st2 + 8), 0);
+    r.dsp.tick(), r.dsp.tick();
+    CHECK_EQ(r.mem.m[st2 + 1], 1);
+    CHECK_EQ(r.mem.u16(st2 + 10), 13);
+    present(r, 0, 3);
+    r.dsp.tick();
+    CHECK_EQ(r.mem.m[r.mem.sts(1, 0) + 1], 0);
+}
+
 // The play position that comes with an embedded buffer is where that buffer starts: it must not rewind the buffer that is playing.
 void test_embedded_buffer_position_keeps_queue() {
     Rig r;
@@ -557,6 +601,7 @@ int main() {
     test_binary_pipe();
     test_source_bookkeeping();
     test_queue_and_loop();
+    test_buffer_change_notification_waits_for_the_application();
     test_embedded_buffer_position_keeps_queue();
     test_consumption_rate();
     test_buffers_play_in_id_order();

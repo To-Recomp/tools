@@ -99,22 +99,27 @@ Hle::Hle(Env& env, Config cfg) : env_(env), cfg_(std::move(cfg)) {
     services_["ndm:u"] = make_ndm(*this);
     services_["y2r:u"] = make_y2r(*this);
     if (cfg_.vblank_thread) {
-        // One host thread keeps both clocks: the display interrupts at 60 Hz and the DSP audio frames (160 samples at 32 728.5 Hz).
-        frame_thread_ = std::thread([this] {
-            using clock = std::chrono::steady_clock;
-            constexpr auto kVblank = std::chrono::nanoseconds(16666667);
-            constexpr auto kAudio = std::chrono::nanoseconds(uint64_t(dsp::kFrameTicks) * 1000000000ull / 268111856ull);
+        // Two host threads, one per clock: the display interrupts at 60 Hz (vblank takes the lock the GPU model holds for a whole command list, a
+        // tenth of a second) and the DSP audio frames (160 samples at 32 728.5 Hz, which the DSP's own lock keeps independent of the GPU). One
+        // thread for both made the audio frames late by every draw and then run in a burst.
+        using clock = std::chrono::steady_clock;
+        auto run_clock = [this](std::chrono::nanoseconds period, std::chrono::nanoseconds max_behind, void (Hle::*tick)()) {
             std::unique_lock<std::mutex> lk(stop_mu_);
-            auto next_v = clock::now() + kVblank, next_a = clock::now() + kAudio;
+            auto next = clock::now() + period;
             while (!stop_) {
-                if (stop_cv_.wait_until(lk, std::min(next_v, next_a), [this] { return stop_; })) break;
+                if (stop_cv_.wait_until(lk, next, [this] { return stop_; })) break;
                 lk.unlock();
-                const auto now = clock::now();
-                if (now >= next_v) vblank(), next_v += kVblank;
-                if (now >= next_a) audio_frame(), next_a += kAudio;
+                (this->*tick)();
                 lk.lock();
+                next += period;
+                // a clock that fell further behind than `max_behind` (the host did not schedule it) goes on from now
+                if (clock::now() - next > max_behind) next = clock::now();
             }
-        });
+        };
+        constexpr auto kVblank = std::chrono::nanoseconds(16666667);
+        constexpr auto kAudio = std::chrono::nanoseconds(uint64_t(dsp::kFrameTicks) * 1000000000ull / 268111856ull);
+        frame_thread_ = std::thread(run_clock, kVblank, std::chrono::nanoseconds::max(), &Hle::vblank);
+        audio_thread_ = std::thread(run_clock, kAudio, 8 * kAudio, &Hle::audio_frame);
     }
 }
 
@@ -125,6 +130,7 @@ Hle::~Hle() {
     }
     stop_cv_.notify_all();
     if (frame_thread_.joinable()) frame_thread_.join();
+    if (audio_thread_.joinable()) audio_thread_.join();
 }
 
 void Hle::vblank() {

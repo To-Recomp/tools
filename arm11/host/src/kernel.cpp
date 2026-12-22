@@ -340,6 +340,30 @@ bool Kernel::signaled(const KObject& o, uint32_t tid, uint64_t snapshot) const {
     return false;
 }
 
+bool Kernel::first_in_line(const KObject::SyncWaiter& me, const KObject& o) const {
+    // what a wait does not use up is everybody's at once: sticky and pulse events and timers, a finished thread
+    const bool takes = o.type == KObject::Mutex || o.type == KObject::Semaphore || ((o.type == KObject::Event || o.type == KObject::Timer) && o.reset == 0);
+    if (!takes) return true;
+    if (o.type == KObject::Mutex && o.lock_count != 0 && o.owner == me.thread) return true;  // a mutex the thread holds is taken again by it alone
+    const uint32_t mine = me.thread < kMaxThreads ? tinfo_[me.thread].priority.load() : 0x30;
+    bool before_me = true;
+    for (const KObject::SyncWaiter* w : o.sync_waiters) {
+        if (w == &me) {
+            before_me = false;
+            continue;
+        }
+        bool can = true;  // could w take `o` now?
+        for (size_t i = 0; i < w->objs.size() && can; i++) {
+            if (w->all || w->objs[i] == &o) can = signaled(*w->objs[i], w->thread, w->snap[i]);
+            if (!w->all && w->objs[i] == &o) break;
+        }
+        if (!can) continue;
+        const uint32_t theirs = w->thread < kMaxThreads ? tinfo_[w->thread].priority.load() : 0x30;
+        if (theirs < mine || (theirs == mine && before_me)) return false;
+    }
+    return true;
+}
+
 void Kernel::update_timer(KObject& o) {
     if (o.type != KObject::Timer || !o.timer_active) return;
     const auto now = std::chrono::steady_clock::now();
@@ -382,12 +406,23 @@ uint32_t Kernel::wait_objects(Cpu& c, const std::vector<std::shared_ptr<KObject>
         std::lock_guard<std::mutex> g(sys_.log_mu);
         std::fprintf(sys_.trace_out, "[t%u] wait%s on %s (timeout %lld ns)\n", c.thread_id, all ? " all" : "", what.c_str(), static_cast<long long>(timeout_ns));
     }
+    // The thread is on the waiting list of every object until the wait ends (the kernel hands an object to the waiter of the highest priority).
+    KObject::SyncWaiter me{c.thread_id, all, {}, snap};
+    for (auto& o : objs) me.objs.push_back(o.get());
+    for (auto& o : objs) o->sync_waiters.push_back(&me);
+    struct Listed {
+        const std::vector<std::shared_ptr<KObject>>& objs;
+        KObject::SyncWaiter* w;
+        ~Listed() {
+            for (auto& o : objs) o->sync_waiters.erase(std::remove(o->sync_waiters.begin(), o->sync_waiters.end(), w), o->sync_waiters.end());
+        }
+    } listed{objs, &me};
     for (;;) {
         if (sys_.stop) throw rt::ProcessExit{124};
         for (auto& o : objs) update_timer(*o);
         if (all) {
             bool ok = true;
-            for (size_t i = 0; i < objs.size(); i++) ok = ok && signaled(*objs[i], c.thread_id, snap[i]);
+            for (size_t i = 0; i < objs.size() && ok; i++) ok = signaled(*objs[i], c.thread_id, snap[i]) && first_in_line(me, *objs[i]);
             if (ok) {
                 for (auto& o : objs) acquire(*o, c.thread_id);
                 index = int32_t(objs.size()) - 1;
@@ -395,7 +430,7 @@ uint32_t Kernel::wait_objects(Cpu& c, const std::vector<std::shared_ptr<KObject>
             }
         } else {
             for (size_t i = 0; i < objs.size(); i++)
-                if (signaled(*objs[i], c.thread_id, snap[i])) {
+                if (signaled(*objs[i], c.thread_id, snap[i]) && first_in_line(me, *objs[i])) {
                     acquire(*objs[i], c.thread_id);
                     index = int32_t(i);
                     return kResultSuccess;
@@ -537,12 +572,19 @@ void Kernel::svc_arbitrate_address(Cpu& c) {
         std::fprintf(sys_.trace_out, "[t%u] arbitrate 0x%08x type %u value %d (word %d, %zu waiting)\n", c.thread_id, addr, type, value, int32_t(w), arb->waiters.size());
     }
     if (type == 0) {
-        int32_t n = value;
+        // the kernel wakes the waiters of the highest priority first, equal priorities in the order they began to wait (3dbrew SVC 0x22)
+        std::vector<KObject::Waiter*> order;
         for (auto& w : arb->waiters)
-            if (w->addr == addr && !w->woken && n != 0) {
-                w->woken = true;
-                n--;
-            }
+            if (w->addr == addr && !w->woken) order.push_back(w.get());
+        std::stable_sort(order.begin(), order.end(), [&](const KObject::Waiter* a, const KObject::Waiter* b) {
+            return (a->thread < kMaxThreads ? tinfo_[a->thread].priority.load() : 0x30) < (b->thread < kMaxThreads ? tinfo_[b->thread].priority.load() : 0x30);
+        });
+        int32_t n = value;
+        for (KObject::Waiter* w : order) {
+            if (n == 0) break;
+            w->woken = true;
+            n--;
+        }
         cv_.notify_all();
         c.r[0] = kResultSuccess;
         return;
@@ -796,7 +838,7 @@ void Kernel::install() {
         if (!o || o->type != KObject::Semaphore) { c.r[0] = kResultBadHandle; return; }
         std::lock_guard<std::mutex> g(mu_);
         const int32_t n = int32_t(c.r[2]);
-        if (n < 0 || o->count + n > o->max) { c.r[0] = kResultBadEnum; return; }
+        if (n < 0 || o->count + n > o->max) { c.r[0] = kResultOutOfRange; return; }
         c.r[1] = uint32_t(o->count);
         o->count += n;
         cv_.notify_all();

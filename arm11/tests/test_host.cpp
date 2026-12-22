@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // 3ds-run end to end: a program assembled from host_programs/<name>.s is wrapped in a synthetic NCCH, arm11-gen turns it into C++,
 // the host compiler builds it with the 3ds-run host library, and the resulting 3ds-run is started on the image.
-// Usage: test_host <basic|threads|syscore|mutex_exit|arbiter|hle_srv|hle_gsp|hle_errf|unimplemented_svc|spin|bad_call|timer|thread_gone>
+// Usage: test_host <basic|threads|syscore|mutex_exit|arbiter|hle_srv|hle_gsp|hle_errf|unimplemented_svc|spin|bad_call|timer|thread_gone|wake_order>
 #include <cstring>
 #include <fstream>
 
@@ -20,6 +20,7 @@
 #include "host_programs/thread_gone.inc"
 #include "host_programs/threads.inc"
 #include "host_programs/unimplemented_svc.inc"
+#include "host_programs/wake_order.inc"
 #include "synth.hpp"
 
 namespace {
@@ -60,6 +61,7 @@ int main(int argc, char** argv) {
     else if (name == "timer") text = bytes_of(kHostTimerWords, sizeof kHostTimerWords / 4);
     else if (name == "thread_gone") text = bytes_of(kHostThreadGoneWords, sizeof kHostThreadGoneWords / 4);
     else if (name == "arbiter") text = bytes_of(kHostArbiterWords, sizeof kHostArbiterWords / 4);
+    else if (name == "wake_order") text = bytes_of(kHostWakeOrderWords, sizeof kHostWakeOrderWords / 4);
     else if (name == "bad_call") text = bytes_of(kHostBadCallWords, sizeof kHostBadCallWords / 4);
     else return 2;
 
@@ -148,6 +150,10 @@ int main(int argc, char** argv) {
         } else if (name == "arbiter") {
             rc = run("--timeout 30", out);
             if (rc != 0) std::fprintf(stderr, "%s\n", out.c_str());
+            CHECK_EQ(rc, 0);
+        } else if (name == "wake_order") {
+            rc = run("--timeout 30", out);
+            if (rc != 0) std::fprintf(stderr, "exit %d\n%s\n", rc, out.c_str());
             CHECK_EQ(rc, 0);
         } else if (name == "timer") {
             rc = run("--timeout 20", out);
