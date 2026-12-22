@@ -141,6 +141,7 @@ public:
     // The keys the title sees held (3dbrew HID bits).
     void set_buttons(uint32_t held) { hle_->set_buttons(held); }
     void log_draws(uint32_t n) { hle_->log_draws(n); }
+    void set_gpu_dump_dir(const std::string& d) { hle_->set_gpu_dump_dir(d); }
 
 private:
     arm11rt::System& sys_;

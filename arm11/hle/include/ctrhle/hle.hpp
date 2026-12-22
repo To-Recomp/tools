@@ -207,6 +207,8 @@ public:
     void set_buttons(uint32_t held);
     // Logs the next `n` GPU draws in detail (target, viewport, state, the first vertices).
     void log_draws(uint32_t n);
+    // Saves the render target as a PNG after every logged draw that wrote pixels (set before the run).
+    void set_gpu_dump_dir(const std::string& dir);
     // One line of GPU statistics, with the features a draw asked for that the model does not implement.
     std::string gpu_summary();
     std::string dsp_summary();

@@ -160,6 +160,7 @@ void Gsp::gx_command(uint32_t client, const uint32_t* w) {
             if (log) hle_->logf("hle: gx RequestDma src 0x%08x dst 0x%08x size 0x%x flush %u", w[1], w[2], w[3], w[7]);
             std::vector<uint8_t> buf(w[3]);
             if (!hle_->env().read(w[1], buf.data(), w[3]) || !hle_->env().write(w[2], buf.data(), w[3])) hle_->logf("hle: gx RequestDma outside mapped memory ignored");
+            else if (v2p(w[2], a)) gpu_->memory_changed(a, w[3]);
             queue_interrupt(client, DMA);
             break;
         }

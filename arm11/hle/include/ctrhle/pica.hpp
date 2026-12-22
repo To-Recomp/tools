@@ -89,6 +89,9 @@ public:
     Gpu(const Gpu&) = delete;
     Gpu& operator=(const Gpu&) = delete;
 
+    // Something other than the GPU wrote `bytes` bytes at `paddr` (a DMA, a fill, a transfer): a render target held in the model that overlaps is
+    // read again from memory at the next draw.
+    void memory_changed(uint32_t paddr, uint32_t bytes);
     void memory_fill(const MemoryFill& f);
     void display_transfer(const DisplayTransfer& t);
     void texture_copy(const TextureCopy& t);
@@ -101,6 +104,9 @@ public:
     void set_verbose(bool v) { verbose_ = v; }
     // Log the next `n` draws like set_verbose does (callable from any thread: the run is a few seconds long, the log is not).
     void log_draws(uint32_t n) { log_draws_ = n; }
+    // With a directory set, every logged draw that wrote pixels also saves the render target as `DIR/draw-NNNNNN.png` (the target as the
+    // GPU holds it: width x height of the framebuffer registers, columns of the LCD as rows).
+    void set_dump_dir(const std::string& dir) { dump_dir_ = dir; }
     uint32_t reg(uint32_t index) const { return index < kNumRegs ? regs_[index] : 0; }
     const Stats& stats() const { return stats_; }
     const ShaderSetup& vertex_shader() const { return vs_.setup; }
@@ -127,6 +133,8 @@ private:
     uint32_t depth_ = 0;
     bool verbose_ = false;
     std::atomic<uint32_t> log_draws_{0};
+    std::string dump_dir_;
+    uint32_t dump_seq_ = 0;
     std::map<std::string, bool> reported_;
 
     void on_write(uint32_t index, uint32_t value);

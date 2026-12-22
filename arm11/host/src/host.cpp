@@ -35,6 +35,7 @@ void usage() {
         "  --press KEY AT DURATION  hold a key (A B X Y L R ZL ZR START SELECT UP DOWN LEFT RIGHT) from AT seconds for DURATION seconds (repeatable)\n"
         "  --gpu-draws AT N     AT seconds after the start log the next N GPU draws in detail (target, viewport, state, first vertices; debugging aid; repeatable)\n"
         "  --trap-invalid AT N  from AT seconds on log the next N invalid VFP operations (a NaN made from numbers: 0/0, 0*inf, inf-inf, sqrt(-x)) with the thread, operands and guest call chain (debugging aid)\n"
+        "  --gpu-dump-dir DIR   with --gpu-draws, also save the render target as DIR/draw-NNNNNN.png after every logged draw that wrote pixels\n"
         "  --peek ADDR N        with every screenshot (and at the end) log N guest words from ADDR; *ADDR+OFF reads from the pointer stored at ADDR (debugging aid; repeatable)\n"
         "  --parallel   run guest threads truly in parallel (default: one at a time on the one application core, switching when a thread blocks or is preempted)\n"
         "  --save-dir D host directory of the title's save-data archive (created on demand; without it the archive does not exist)\n"
@@ -65,6 +66,7 @@ int run(int argc, char** argv, const arm11rt::Program& program) {
     std::vector<std::pair<double, uint32_t>> draw_logs;
     static std::atomic<int> trap_invalid{0};
     std::vector<std::pair<double, int>> trap_logs;
+    std::string gpu_dump_dir;
     struct Press {
         double at, duration;
         uint32_t bit;
@@ -101,6 +103,8 @@ int run(int argc, char** argv, const arm11rt::Program& program) {
         } else if (a == "--trap-invalid" && i + 2 < argc) {
             trap_logs.emplace_back(std::atof(argv[i + 1]), std::atoi(argv[i + 2]));
             i += 2;
+        } else if (a == "--gpu-dump-dir" && i + 1 < argc) {
+            gpu_dump_dir = argv[++i];
         } else if (a == "--gpu-draws" && i + 2 < argc) {
             draw_logs.emplace_back(std::atof(argv[i + 1]), uint32_t(std::atoi(argv[i + 2])));
             i += 2;
@@ -166,6 +170,7 @@ int run(int argc, char** argv, const arm11rt::Program& program) {
         std::fprintf(stderr, "3ds-run: %s\n", err.c_str());
         return 2;
     }
+    if (!gpu_dump_dir.empty()) kernel.set_gpu_dump_dir(gpu_dump_dir);
     kernel.start_main();
     if (!presses.empty()) {
         // key events in time order: the held mask after each one

@@ -12,6 +12,7 @@
 #include <thread>
 
 #include "ctrhle/pica.hpp"
+#include "ctrhle/png.hpp"
 #include "pica_texture.hpp"
 
 namespace ctrhle::pica {
@@ -188,6 +189,25 @@ struct Gpu::Impl {
             g.mem_.write(t.depth_addr, dr.data(), uint32_t(dr.size()));
         }
         t.dirty = false;
+    }
+
+    // debugging aid: the render target as a PNG (see Gpu::set_dump_dir)
+    void dump_target(const std::string& dir, uint32_t seq) {
+        if (!t.valid) return;
+        std::vector<uint8_t> rgba(size_t(t.w) * t.h * 4);
+        for (size_t i = 0; i < size_t(t.w) * t.h; i++) rgba[4 * i] = t.color[i].r, rgba[4 * i + 1] = t.color[i].g, rgba[4 * i + 2] = t.color[i].b, rgba[4 * i + 3] = 255;
+        char name[64];
+        std::snprintf(name, sizeof name, "/draw-%06u.png", seq);
+        write_png(dir + name, t.w, t.h, rgba.data());
+    }
+
+    // the cached render target is stale when memory under it was written by something else (the title clears its depth buffer with a GX fill)
+    void invalidate(uint32_t start, uint32_t bytes) {
+        if (!t.valid) return;
+        auto overlaps = [&](uint32_t a, uint64_t n) { return a < uint64_t(start) + bytes && start < uint64_t(a) + n; };
+        const uint64_t cb = uint64_t(t.w) * t.h * bytes_per_pixel(color_format(t.cfmt));
+        const uint64_t db = t.depth_addr ? uint64_t(t.w) * t.h * depth_bytes(t.dfmt) : 0;
+        if (overlaps(t.color_addr, cb) || (db && overlaps(t.depth_addr, db))) t = Target{};
     }
 
     bool bind() {
@@ -1029,7 +1049,7 @@ struct Gpu::Impl {
     }
 
     // drawing -----------------------------------------------------------------------------------------------------------------------------
-    void draw(bool indexed) {
+    void draw(bool indexed, bool verbose) {
         Stats& st = g.stats_;
         st.draws++;
         const bool use_gs = bits(g.regs_[R_USE_GS], 0, 2) == 2;
@@ -1048,8 +1068,6 @@ struct Gpu::Impl {
             st.draws_no_target++;
             return;
         }
-        bool verbose = g.verbose_;
-        for (uint32_t n = g.log_draws_; !verbose && n > 0;) verbose = g.log_draws_.compare_exchange_weak(n, n - 1);
         if (verbose) {
             char b[600];
             const uint32_t main = g.regs_[R_TEX_MAIN];
@@ -1133,7 +1151,31 @@ void Gpu::note_unsupported(const char* what, uint64_t times) {
     }
 }
 
-void Gpu::draw(bool indexed) { impl_->draw(indexed); }
+void Gpu::memory_changed(uint32_t paddr, uint32_t bytes) { impl_->invalidate(paddr, bytes); }
+
+void Gpu::draw(bool indexed) {
+    bool verbose = verbose_;
+    for (uint32_t n = log_draws_; !verbose && n > 0;) verbose = log_draws_.compare_exchange_weak(n, n - 1);
+    Stats before;
+    if (verbose) before = stats_;
+    impl_->draw(indexed, verbose);
+    if (!verbose) return;
+    if (!dump_dir_.empty() && stats_.frag_written != before.frag_written) impl_->dump_target(dump_dir_, dump_seq_);
+    dump_seq_++;
+    char b[400];
+    std::snprintf(b, sizeof b,
+                  "gpu:   -> triangles %llu: %llu non-finite, %llu clipped away, %llu degenerate, %llu culled, %llu outside, %llu without pixel; fragments %llu: %llu scissor, %llu alpha test, "
+                  "%llu stencil, %llu depth, %llu colour mask, %llu written (%llu black)",
+                  (unsigned long long)(stats_.triangles_in - before.triangles_in), (unsigned long long)(stats_.tri_nonfinite - before.tri_nonfinite),
+                  (unsigned long long)(stats_.tri_clip_dropped - before.tri_clip_dropped), (unsigned long long)(stats_.tri_degenerate - before.tri_degenerate),
+                  (unsigned long long)(stats_.tri_culled - before.tri_culled), (unsigned long long)(stats_.tri_outside - before.tri_outside),
+                  (unsigned long long)(stats_.tri_no_coverage - before.tri_no_coverage), (unsigned long long)(stats_.fragments - before.fragments),
+                  (unsigned long long)(stats_.frag_scissor - before.frag_scissor), (unsigned long long)(stats_.frag_alpha - before.frag_alpha),
+                  (unsigned long long)(stats_.frag_stencil - before.frag_stencil), (unsigned long long)(stats_.frag_depth - before.frag_depth),
+                  (unsigned long long)(stats_.frag_no_color_write - before.frag_no_color_write), (unsigned long long)(stats_.frag_written - before.frag_written),
+                  (unsigned long long)(stats_.frag_written_black - before.frag_written_black));
+    log_(b);
+}
 
 void Gpu::write_register(uint32_t index, uint32_t value, uint32_t byte_mask) {
     if (index >= kNumRegs) return;

@@ -580,6 +580,42 @@ void test_fate_counters() {
     CHECK_EQ(st.frag_written_black, st.frag_written);
     CHECK(st.frag_written > 100);
 }
+
+// A GX memory fill that clears the buffers a draw has just used: the model must not paint its cached copy of them back (the title clears its depth
+// buffer with a fill between two draws of the same scene; the second draw showed only where it was nearer than the first)
+void test_fill_between_draws() {
+    constexpr uint32_t depth_at = B + 0x10000;
+    auto setup = [](std::vector<uint32_t>& w) {
+        cl(w, 0x116, {3});                   // D24S8
+        cl(w, 0x11C, {depth_at >> 3});
+        cl(w, 0x115, {3});                   // depth writes allowed
+        cl(w, 0x107, {1 | 5 << 4 | 1 << 12 | 0xF << 8});  // depth test on, LEQUAL, write, colour channels
+    };
+    const auto tri = [](float z, float r, float g) {
+        return std::vector<std::array<float, 8>>{{-1, -1, z, 1, r, g, 0, 1}, {1, -1, z, 1, r, g, 0, 1}, {-1, 1, z, 1, r, g, 0, 1}};
+    };
+    Scene s(tri(0.2f, 1, 0));
+    s.g.memory_fill({depth_at, depth_at + 1024, 0x00FFFFFF, false, true});
+    setup(s.w);
+    s.draw(3);
+    CHECK(s.px(2, 2).r == 255 && s.px(2, 2).g == 0);  // the first draw: red
+    s.g.memory_fill({B, B + 1024, 0, false, true});
+    s.g.memory_fill({depth_at, depth_at + 1024, 0x00FFFFFF, false, true});
+    CHECK_EQ(s.px(2, 2).a, 0);                          // memory is clear now
+    const auto green = tri(0.8f, 0, 1);                  // farther than the first draw: only visible when the depth buffer was cleared
+    std::memcpy(&s.m.vram[0x4000], green.data(), green.size() * 32);
+    s.draw(3);
+    CHECK(s.px(2, 2).r == 0 && s.px(2, 2).g == 255 && s.px(2, 2).a == 255);
+    // a display transfer into the colour buffer is picked up too
+    for (uint32_t i = 0; i < 16 * 16; i++) encode_pixel(PixelFormat::RGBA8, Rgba{0, 0, 255, 255}, &s.m.vram[0x20000 + i * 4]);
+    s.g.display_transfer({B + 0x20000, B, 16, 16, 16, 16, 1u << 1 | 1u << 5});  // linear in, no swizzle: a plain copy
+    const auto red = tri(0.9f, 1, 0);
+    std::memcpy(&s.m.vram[0x4000], red.data(), red.size() * 32);
+    s.g.memory_fill({depth_at, depth_at + 1024, 0x00FFFFFF, false, true});
+    s.draw(3);
+    CHECK(s.px(2, 2).r == 255 && s.px(2, 2).g == 0);
+    CHECK(s.px(14, 2).b == 255);  // outside the triangle the blue the transfer wrote is still there
+}
 }  // namespace
 
 int main() {
@@ -598,5 +634,6 @@ int main() {
     test_texture_through_gpu();
     test_png();
     test_fate_counters();
+    test_fill_between_draws();
     return check_result();
 }
