@@ -11,6 +11,7 @@
 #include <sstream>
 #include <algorithm>
 #include <chrono>
+#include <deque>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -43,6 +44,7 @@ void usage() {
         "  --timeout S  stop the process after S seconds (exit status 124)\n"
         "  --screenshot N FILE  N seconds after the start write both LCD framebuffers as FILE-top.png and FILE-bottom.png (repeatable)\n"
         "  --press KEY AT DURATION  hold a key (A B X Y L R ZL ZR START SELECT UP DOWN LEFT RIGHT) from AT seconds for DURATION seconds (repeatable)\n"
+        "  --control FILE  live input: lines appended to FILE while the run goes (`press KEY DURATION`, `stick X Y DURATION`, `touch X Y DURATION` from now, `shot FILE` a window screenshot of the next frame); for driving a title by hand\n"
         "  --script FILE  input script: lines `press KEY AT DURATION`, `stick X Y AT DURATION`, `touch X Y AT DURATION`, each optionally `every PERIOD until END`; times in seconds or frames (300f = the title's 300th GX display transfer); `#` comments (repeatable, merged with the options above)\n"
         "  --stick X Y AT DURATION  hold the circle pad at X Y (-156..156, y up) from AT seconds for DURATION seconds (repeatable)\n"
         "  --touch X Y AT DURATION  touch the bottom screen at pixel X Y (0..319, 0..239) from AT seconds for DURATION seconds (repeatable)\n"
@@ -53,7 +55,7 @@ void usage() {
         "  --mute               no audio device, even with --window\n"
         "  --gpu-draws AT N     AT seconds after the start log the next N GPU draws in detail (target, viewport, state, first vertices; debugging aid; repeatable)\n"
         "  --trap-invalid AT N  from AT seconds on log the next N invalid VFP operations (a NaN made from numbers: 0/0, 0*inf, inf-inf, sqrt(-x)) with the thread, operands and guest call chain (debugging aid)\n"
-        "  --gpu software|gl    the GPU backend: software (the reference model, default) or gl (OpenGL 3.3 core through SDL3: the PICA200 on the host GPU, see ADR 0006; with --window it draws into the window, else into a hidden one)\n"
+        "  --gpu auto|software|gl  the GPU backend: auto (default: gl when there is a --window and an OpenGL 3.3 context can be made, else software; logged once), software (the reference model) or gl (OpenGL 3.3 core through SDL3: the PICA200 on the host GPU, see ADR 0006; with --window it draws into the window, else into a hidden one; no context is an error)\n"
         "  --gpu-compare DIR    verification mode: the software model draws as usual and the OpenGL backend (hidden window) draws every command beside it; after each display transfer the two LCD images are compared and the totals logged at the end (frames that differ most go to DIR as PNGs; `-`: none)\n"
         "  --window-screenshot N FILE  with --window, N seconds after the start write what the window shows (both screens as laid out in it) as FILE (PNG; repeatable)\n"
         "  --gpu-threads N      worker threads of the GPU model besides the calling one (default: the host's cores up to 8, less one; 0 = single thread; the image does not depend on it)\n"
@@ -91,9 +93,11 @@ int run(int argc, char** argv, const arm11rt::Program& program) {
     std::string gpu_dump_dir;
     int gpu_threads = -1;
     InputScript script;
+    std::string control_path;
     bool use_window = false, want_audio = false, mute = false;
     std::string wav_path, aac_dump_path;
     int window_scale = 2;
+    GpuMode gpu_mode = GpuMode::Auto;
     bool gpu_gl = false, gpu_compare = false;
     std::string gpu_compare_dir;
     std::vector<std::pair<double, std::string>> window_shots;
@@ -125,6 +129,8 @@ int run(int argc, char** argv, const arm11rt::Program& program) {
             }
             script.add_key(bit, std::atof(argv[i + 2]), std::atof(argv[i + 3]));
             i += 3;
+        } else if (a == "--control" && i + 1 < argc) {
+            control_path = argv[++i];
         } else if (a == "--script" && i + 1 < argc) {
             std::ifstream f(argv[i + 1]);
             if (!f) {
@@ -166,12 +172,10 @@ int run(int argc, char** argv, const arm11rt::Program& program) {
             window_shots.emplace_back(std::atof(argv[i + 1]), argv[i + 2]);
             i += 2;
         } else if (a == "--gpu" && i + 1 < argc) {
-            const std::string v = argv[++i];
-            if (v != "software" && v != "gl") {
+            if (!parse_gpu_mode(argv[++i], gpu_mode)) {
                 usage();
                 return 2;
             }
-            gpu_gl = v == "gl";
         } else if (a == "--gpu-threads" && i + 1 < argc) {
             gpu_threads = std::atoi(argv[++i]);
         } else if (a == "--gpu-dump-dir" && i + 1 < argc) {
@@ -193,6 +197,16 @@ int run(int argc, char** argv, const arm11rt::Program& program) {
         usage();
         return 2;
     }
+
+#ifdef ARM11_HAVE_SDL
+    const bool have_sdl = true;
+#else
+    const bool have_sdl = false;
+#endif
+    if (gpu_compare && gpu_mode == GpuMode::Auto) gpu_mode = GpuMode::Software;  // the shadow is the OpenGL one: the reference draws
+    const GpuPlan gpu_plan = plan_gpu(gpu_mode, use_window, have_sdl);
+    gpu_gl = gpu_plan.try_gl;
+    std::string software_reason = gpu_plan.software_reason;  // why `--gpu auto` ended on the software model (logged once)
 
     arm11::Executable exe;
     std::shared_ptr<const arm11::Source> source;
@@ -240,13 +254,18 @@ int run(int argc, char** argv, const arm11rt::Program& program) {
         if (use_window) {
             std::string werr;
             win = Window::create(window_scale, "3ds-run", werr, true);
-            if (!win) {
+            if (!win && gpu_mode == GpuMode::Gl) {
                 std::fprintf(stderr, "3ds-run: window: %s\n", werr.c_str());
                 return 2;
             }
-            gc.sdl_window = win->native_window();
+            if (!win) {  // auto: a window for the software model is made below
+                gpu_gl = false;
+                software_reason = "no OpenGL window: " + werr;
+            } else {
+                gc.sdl_window = win->native_window();
+            }
         }
-        opt.gpu_backend = ctrhle::pica::gl_backend_factory(gc, [](const std::string& e) { gl_error = e; });
+        if (gpu_gl) opt.gpu_backend = ctrhle::pica::gl_backend_factory(gc, [](const std::string& e) { gl_error = e; });
     }
     if (gpu_compare) {
         opt.gpu_shadow = ctrhle::pica::gl_backend_factory(ctrhle::pica::GlBackendConfig{}, [](const std::string& e) { std::fprintf(stderr, "3ds-run: --gpu-compare: %s\n", e.c_str()); });
@@ -269,8 +288,20 @@ int run(int argc, char** argv, const arm11rt::Program& program) {
         return 2;
     }
     if (gpu_gl && std::strcmp(kernel.gpu_backend_name(), "gl") != 0) {
-        std::fprintf(stderr, "3ds-run: --gpu gl: no OpenGL 3.3 core context (%s)\n", gl_error.c_str());
-        return 2;
+        if (gpu_mode == GpuMode::Gl) {
+            std::fprintf(stderr, "3ds-run: --gpu gl: no OpenGL 3.3 core context (%s)\n", gl_error.c_str());
+            return 2;
+        }
+        // auto: the model went on with the software renderer; the window made for OpenGL cannot show it, so it is made again without
+        gpu_gl = false;
+        software_reason = "no OpenGL 3.3 core context (" + gl_error + ")";
+#ifdef ARM11_HAVE_SDL
+        win.reset();
+#endif
+    }
+    if (gpu_mode == GpuMode::Auto) {
+        if (gpu_gl) std::fprintf(stderr, "3ds-run: --gpu auto: using the OpenGL backend\n");
+        else std::fprintf(stderr, "3ds-run: --gpu auto: using the software renderer: %s\n", software_reason.c_str());
     }
     if (!gpu_dump_dir.empty()) kernel.set_gpu_dump_dir(gpu_dump_dir);
     if (!aac_dump_path.empty()) {
@@ -331,6 +362,47 @@ int run(int argc, char** argv, const arm11rt::Program& program) {
             }
         }).detach();
     }
+    // live input: a file read as it grows (source 2 of the mixer); `shot` lines are served by the window loop
+    static std::mutex ctl_mu;
+    static InputScript ctl_script;
+    static std::deque<std::string> ctl_shots;
+    if (!control_path.empty()) {
+        const auto t0 = std::chrono::steady_clock::now();
+        const auto now = [t0] { return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(); };
+        std::thread([control_path, now] {
+            std::ifstream in(control_path);
+            std::string line;
+            for (;;) {
+                while (std::getline(in, line)) {
+                    ControlCommand cmd;
+                    std::string cerr;
+                    if (!parse_control_line(line, now(), cmd, cerr)) {
+                        std::fprintf(stderr, "3ds-run: --control: %s: %s\n", line.c_str(), cerr.c_str());
+                        continue;
+                    }
+                    std::lock_guard<std::mutex> g(ctl_mu);
+                    if (cmd.kind == ControlCommand::Kind::Input) ctl_script.parse(cmd.script_text, cerr);
+                    else if (cmd.kind == ControlCommand::Kind::Shot) ctl_shots.push_back(cmd.file);
+                }
+                in.clear();
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            }
+        }).detach();
+        std::thread([t0] {
+            ctrhle::Input last;
+            for (;;) {
+                const double t = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+                ctrhle::Input cur;
+                {
+                    std::lock_guard<std::mutex> g(ctl_mu);
+                    cur = ctl_script.at(t, 0);
+                }
+                if (cur != last) mixer.set(2, cur);
+                last = cur;
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+        }).detach();
+    }
     std::thread shooter;
     if (!shots.empty() || !peeks.empty()) {
         if (shots.empty()) shots.emplace_back(5.0, "");
@@ -388,8 +460,17 @@ int run(int argc, char** argv, const arm11rt::Program& program) {
         const auto t_start = std::chrono::steady_clock::now();
         auto next = std::chrono::steady_clock::now();
         while (!finished) {
-            const bool want_shot = next_shot < window_shots.size() &&
-                                   std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count() >= window_shots[next_shot].first;
+            std::string ctl_file;
+            {
+                std::lock_guard<std::mutex> g(ctl_mu);
+                if (!ctl_shots.empty()) {
+                    ctl_file = ctl_shots.front();
+                    ctl_shots.pop_front();
+                }
+            }
+            const bool timed_shot = next_shot < window_shots.size() &&
+                                    std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count() >= window_shots[next_shot].first;
+            const bool want_shot = timed_shot || !ctl_file.empty();
             if (!win->pump()) break;
             mixer.set(1, win->input());
             if (win->uses_opengl()) {
@@ -403,7 +484,7 @@ int run(int argc, char** argv, const arm11rt::Program& program) {
                 win->present(have_top ? &top : nullptr, have_bottom ? &bottom : nullptr, want_shot ? &shot : nullptr);
             }
             if (want_shot) {
-                const std::string& f = window_shots[next_shot++].second;
+                const std::string f = !ctl_file.empty() ? ctl_file : window_shots[next_shot++].second;
                 if (!shot.rgba.empty() && ctrhle::write_png(f, shot.width, shot.height, shot.rgba.data()))
                     std::fprintf(stderr, "3ds-run: window screenshot %s %ux%u\n", f.c_str(), shot.width, shot.height);
                 else

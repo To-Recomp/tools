@@ -49,7 +49,10 @@ constexpr uint32_t FsArchiveNotMounted = mk_result(25, 4, 17, 101);  // 0xC88044
 constexpr uint32_t FsNotFormatted = mk_result(25, 5, 17, 340);       // 0xC8A04554 "not formatted": the title formats the archive and opens it again
 constexpr uint32_t FsMediaNotFound = mk_result(25, 4, 17, 130);      // range 130-179 "Media not found": no SD card
 constexpr uint32_t FsNotFound = mk_result(25, 4, 17, 120);           // 0xC8804478 "Title/object not found"
-constexpr uint32_t FsAlreadyExists = mk_result(25, 3, 17, 180);      // range 180-199 "Exists already"
+constexpr uint32_t FsFileAlreadyExists = mk_result(25, 1, 17, 180);  // 0xC82044B4, range 180-199 "Exists already" (Citra's values)
+constexpr uint32_t FsDirAlreadyExists = mk_result(25, 1, 17, 190);   // 0xC82044BE
+constexpr uint32_t FsNotEnoughSpace = mk_result(25, 3, 17, 210);     // 0xC86044D2, range 200-219 "Not enough space"
+constexpr uint32_t FsDirNotEmpty = mk_result(25, 7, 17, 240);        // [INFERENCE] 3dbrew lists no description for it; inside "Unacceptable" 230-339
 constexpr uint32_t FsInvalidPath = mk_result(25, 7, 17, 702);
 constexpr uint32_t FsInvalidOpenFlags = mk_result(25, 7, 17, 230);   // 230 "Invalid open-flags / permissions"
 constexpr uint32_t FsNotSupported = mk_result(25, 6, 17, 760);       // range 760-779 "Not supported"
@@ -167,6 +170,7 @@ struct Title {
     std::shared_ptr<const arm11::Source> source;        // the plain NCSD or NCCH
     arm11::NcchInfo ncch;                               // of the executable NCCH inside `source`
     std::vector<arm11::ExeFsFile> exefs;
+    uint64_t save_data_size = 0;                        // ExHeader save data size: the capacity of the save archive (0: 1 MiB)
     std::string save_dir;                               // host directory of the save-data archive (created on demand); empty: no save data
     std::vector<std::string> allowed_services;          // empty: all that exist; otherwise the ExHeader service access list
 };

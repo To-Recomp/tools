@@ -61,6 +61,7 @@ ExHeader parse_exheader(const uint8_t* p, size_t n) {
     e.ro = code_set(p + 0x20);
     e.data = code_set(p + 0x30);
     e.bss_size = le32(p + 0x3C);
+    e.save_data_size = le64(p + 0x1C0);
     e.program_id = le64(p + 0x200);  // ACI: ARM11 local system capabilities, program id
     return e;
 }

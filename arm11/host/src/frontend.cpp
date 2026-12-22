@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <sstream>
 
@@ -166,6 +167,69 @@ ctrhle::Input ControllerState::input() const {
     in.circle_y = int16_t(std::lround(y * ctrhle::kCirclePadMax));
     in.touching = touching_, in.touch_x = touch_x_, in.touch_y = touch_y_;
     return in;
+}
+
+bool parse_control_line(const std::string& line_in, double now, ControlCommand& cmd, std::string& error) {
+    cmd = ControlCommand{};
+    std::string line = line_in.substr(0, line_in.find('#'));
+    std::istringstream in(line);
+    std::string verb;
+    if (!(in >> verb)) return true;  // blank or comment
+    constexpr double kLead = 0.05;   // seconds: the line is read, then the input starts
+    char at[32];
+    std::snprintf(at, sizeof at, "%.3f", now + kLead);
+    std::string a, b, c, extra;
+    if (verb == "shot") {
+        if (!(in >> a) || (in >> extra)) {
+            error = "shot FILE";
+            return false;
+        }
+        cmd.kind = ControlCommand::Kind::Shot;
+        cmd.file = a;
+        return true;
+    }
+    if (verb == "press") {
+        if (!(in >> a >> b) || (in >> extra)) {
+            error = "press KEY DURATION";
+            return false;
+        }
+        cmd.script_text = "press " + a + " " + at + " " + b;
+    } else if (verb == "stick" || verb == "touch") {
+        if (!(in >> a >> b >> c) || (in >> extra)) {
+            error = verb + " X Y DURATION";
+            return false;
+        }
+        cmd.script_text = verb + " " + a + " " + b + " " + at + " " + c;
+    } else {
+        error = "unknown command '" + verb + "' (press, stick, touch, shot)";
+        return false;
+    }
+    // the same checks as a script line: key names, numbers
+    InputScript probe;
+    if (!probe.parse(cmd.script_text, error)) return false;
+    cmd.kind = ControlCommand::Kind::Input;
+    return true;
+}
+
+bool parse_gpu_mode(const std::string& text, GpuMode& mode) {
+    if (text == "auto") mode = GpuMode::Auto;
+    else if (text == "software") mode = GpuMode::Software;
+    else if (text == "gl") mode = GpuMode::Gl;
+    else return false;
+    return true;
+}
+
+GpuPlan plan_gpu(GpuMode mode, bool window, bool sdl) {
+    GpuPlan p;
+    if (mode == GpuMode::Software) return p;
+    if (mode == GpuMode::Gl) {
+        p.try_gl = true;
+        return p;
+    }
+    if (!sdl) p.software_reason = "this build has no OpenGL backend (SDL3 was not found when it was configured)";
+    else if (!window) p.software_reason = "no window (--window)";
+    else p.try_gl = true;
+    return p;
 }
 
 }  // namespace arm11host

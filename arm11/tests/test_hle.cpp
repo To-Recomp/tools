@@ -659,7 +659,7 @@ struct FsRig {
     std::unique_ptr<Rig> owned;
     std::shared_ptr<Session> srv_s, fs;
     std::vector<uint8_t> image;
-    FsRig() {
+    explicit FsRig(uint64_t save_size = 0) {
         dir = (fsys::temp_directory_path() / ("ctrhle-fs-" + std::to_string(::getpid()))).string();
         fsys::remove_all(dir);
         // image: NCCH at 0x100, RomFS at +0x2000 (0x1800 bytes), ExeFS at +0x1000 (header 0x200, `.code` at +0x0, 0x40 bytes)
@@ -681,6 +681,7 @@ struct FsRig {
         t.ncch.exefs_size = 0x400;
         t.exefs = {{".code", 0x20, 0x40, true}, {"icon", 0x100, 0x10, true}};
         t.save_dir = dir;
+        t.save_data_size = save_size;
         owned = std::make_unique<Rig>(t);
         rig = owned.get();
         srv_s = rig->srv();
@@ -792,7 +793,7 @@ void test_fs_save() {
     CHECK_EQ(f.call(*f.fs, {0x080201C2, 0, ah, al, 4, bytes, 1, 0, desc_static_buffer(bytes, 0), p1})[1], res::FsNotFound);
     // CreateFile with a size, then it exists
     CHECK_EQ(f.call(*f.fs, {0x08080202, 0, ah, al, 4, bytes, 0, 16, 0, desc_static_buffer(bytes, 0), p1})[1], 0u);
-    CHECK_EQ(f.call(*f.fs, {0x08080202, 0, ah, al, 4, bytes, 0, 16, 0, desc_static_buffer(bytes, 0), p1})[1], res::FsAlreadyExists);
+    CHECK_EQ(f.call(*f.fs, {0x08080202, 0, ah, al, 4, bytes, 0, 16, 0, desc_static_buffer(bytes, 0), p1})[1], res::FsFileAlreadyExists);
     CHECK_EQ(fsys::file_size(fsys::path(f.dir) / "files" / "data.sav"), 16u);
     auto of = f.call(*f.fs, {0x080201C2, 0, ah, al, 4, bytes, 3 /* read|write */, 0, desc_static_buffer(bytes, 0), p1});
     CHECK_EQ(of[1], 0u);
@@ -831,7 +832,7 @@ void test_fs_save() {
     CHECK(fsys::exists(fsys::path(f.dir) / "files" / "new.bin"));
     const uint32_t pd = f.put_utf16("/sub", 0x200, bytes);
     CHECK_EQ(f.call(*f.fs, {0x08090182, 0, ah, al, 4, bytes, 0, desc_static_buffer(bytes, 0), pd})[1], 0u);
-    CHECK_EQ(f.call(*f.fs, {0x08090182, 0, ah, al, 4, bytes, 0, desc_static_buffer(bytes, 0), pd})[1], res::FsAlreadyExists);
+    CHECK_EQ(f.call(*f.fs, {0x08090182, 0, ah, al, 4, bytes, 0, desc_static_buffer(bytes, 0), pd})[1], res::FsDirAlreadyExists);
     const uint32_t pf = f.put_utf16("/sub/x", 0x300, bytes);
     CHECK_EQ(f.call(*f.fs, {0x080201C2, 0, ah, al, 4, bytes, 4 | 1, 0, desc_static_buffer(bytes, 0), pf})[1], 0u);
     const uint32_t px = f.put_utf16("/../escape", 0x400, bytes);
@@ -844,13 +845,177 @@ void test_fs_save() {
     CHECK_EQ(f.call(*f.fs, {0x08040142, 0, ah, al, 3, 9, desc_static_buffer(9, 0), pa})[1], 0u);
     CHECK(!fsys::exists(fsys::path(f.dir) / "files" / "new.bin"));
     CHECK_EQ(f.call(*f.fs, {0x08040142, 0, ah, al, 3, 9, desc_static_buffer(9, 0), pa})[1], res::FsNotFound);
-    // directories cannot be enumerated: not claimed
-    CHECK_EQ(f.call(*f.fs, {0x080B0102, ah, al, 4, bytes, desc_static_buffer(bytes, 0), pd})[1], res::FsNotSupported);
     // other archives
     CHECK_EQ(f.call(*f.fs, {0x080C00C2, 6 /* ExtSaveData */, 2, 12, desc_static_buffer(12, 0), kScratch})[1], res::FsArchiveNotMounted);
     // formatting again erases the files
     f.call(*f.fs, {0x084C0242, 4, 1, 0, 0x200, 10, 10, 11, 11, 1, desc_static_buffer(0, 0), 0});
     CHECK(!fsys::exists(fsys::path(f.dir) / "files" / "data.sav"));
+}
+
+// The whole archive: formats, directories, entries, renames, quota, flags, commit (3dbrew "Savegames", "FS:*").
+void test_fs_save_archive() {
+    FsRig f;
+    f.call(*f.fs, {0x08010002, 0x20, 0});
+    {  // the capacity is the ExHeader's save data size
+        FsRig small(0x4000);
+        small.call(*small.fs, {0x08010002, 0x20, 0});
+        small.call(*small.fs, {0x080F0180, 0x200, 4, 8, 5, 9, 1});
+        CHECK_EQ(small.call(*small.fs, {0x084500C2, 4, 1, 0, desc_static_buffer(0, 0), 0})[2], 0x4000u);
+        auto sa = small.call(*small.fs, {0x080C00C2, 4, 1, 0, desc_static_buffer(0, 0), 0});
+        CHECK_EQ(small.call(*small.fs, {0x08120080, sa[2], sa[3]})[2], 0x4000u);
+    }
+    // FormatThisUserSaveData (block size 0x200, 4 directories, 8 files, buckets 5 and 9, duplicate data) creates the archive as well
+    CHECK_EQ(f.call(*f.fs, {0x084500C2, 4, 1, 0, desc_static_buffer(0, 0), 0})[1], res::FsNotFormatted);
+    CHECK_EQ(f.call(*f.fs, {0x080F0180, 0x200, 4, 8, 5, 9, 1})[1], 0u);
+    auto gi = f.call(*f.fs, {0x084500C2, 4, 1, 0, desc_static_buffer(0, 0), 0});
+    CHECK_EQ(gi[0], 0x08450140u);
+    CHECK_EQ(gi[1], 0u);
+    CHECK_EQ(gi[2], 1u << 20);  // the archive's size
+    CHECK_EQ(gi[3], 4u);
+    CHECK_EQ(gi[4], 8u);
+    CHECK_EQ(gi[5], 1u);
+    CHECK_EQ(f.call(*f.fs, {0x084500C2, 6, 1, 0, desc_static_buffer(0, 0), 0})[1], res::FsNotSupported);
+    auto oa = f.call(*f.fs, {0x080C00C2, 4, 1, 0, desc_static_buffer(0, 0), 0});
+    const uint32_t ah = oa[2], al = oa[3];
+    uint32_t bytes;
+    // the format survives a new service object (a restart of the process): same directory, same archive
+    {
+        Title t = f.rig->hle->config().title;
+        Rig r2(t);
+        auto s2 = r2.srv();
+        auto fs2 = r2.service(*s2, "fs:USER");
+        r2.call(*fs2, {0x08010002, 0x20, 0});
+        auto gi2 = r2.call(*fs2, {0x084500C2, 4, 1, 0, desc_static_buffer(0, 0), 0});
+        CHECK_EQ(gi2[1], 0u);
+        CHECK_EQ(gi2[3], 4u);
+        CHECK_EQ(gi2[4], 8u);
+    }
+    // files: free bytes shrink by whole blocks, a file that does not fit is refused, space comes back on delete
+    uint32_t bbig;
+    const uint32_t pbig = f.put_utf16("/big", 0, bbig);
+    CHECK_EQ(f.call(*f.fs, {0x08080202, 0, ah, al, 4, bbig, 0, 0xF0000, 0, desc_static_buffer(bbig, 0), pbig})[1], 0u);
+    CHECK_EQ(f.call(*f.fs, {0x08120080, ah, al})[2], (1u << 20) - 0xF0000);
+    const uint32_t pmed = f.put_utf16("/med", 0x100, bytes);
+    CHECK_EQ(f.call(*f.fs, {0x08080202, 0, ah, al, 4, bytes, 0, 0x10001, 0, desc_static_buffer(bytes, 0), pmed})[1], res::FsNotEnoughSpace);
+    CHECK(!fsys::exists(fsys::path(f.dir) / "files" / "med"));
+    CHECK_EQ(f.call(*f.fs, {0x08080202, 0, ah, al, 4, bytes, 0, 0x10000, 0, desc_static_buffer(bytes, 0), pmed})[1], 0u);
+    CHECK_EQ(f.call(*f.fs, {0x08120080, ah, al})[2], 0u);
+    // growing a file by a write or SetSize is refused the same way, within the last block it is not
+    auto om = f.call(*f.fs, {0x080201C2, 0, ah, al, 4, bytes, 2 /* write */, 0, desc_static_buffer(bytes, 0), pmed});
+    auto med = f.sess(om[3]);
+    const uint8_t b8[8] = {9, 9, 9, 9, 9, 9, 9, 9};
+    f.rig->env.write(kScratch + 0x800, b8, 8);
+    CHECK_EQ(f.call(*med, {0x08030102, 0x10000, 0, 8, 1, desc_buffer_read(8), kScratch + 0x800})[1], res::FsNotEnoughSpace);
+    CHECK_EQ(f.call(*med, {0x08050080, 0x20000, 0})[1], res::FsNotEnoughSpace);
+    CHECK_EQ(f.call(*med, {0x08030102, 0x8000, 0, 8, 1, desc_buffer_read(8), kScratch + 0x800})[1], 0u);
+    // read needs the read flag (this one is write only)
+    CHECK_EQ(f.call(*med, {0x080200C2, 0, 0, 8, desc_buffer_write(8), kScratch + 0x900})[1], res::FsAccessDenied);
+    CHECK_EQ(f.call(*f.fs, {0x08040142, 0, ah, al, 4, bytes, desc_static_buffer(bytes, 0), pmed})[1], 0u);
+    CHECK_EQ(f.call(*f.fs, {0x08120080, ah, al})[2], 0x10000u);
+    CHECK_EQ(f.call(*f.fs, {0x08040142, 0, ah, al, 4, 0, desc_static_buffer(0, 0), 0})[1], res::FsNotFound);  // the empty path is the root, not a file
+    // open flags: none of read/write is refused and creates nothing
+    const uint32_t pnf = f.put_utf16("/flags", 0x200, bytes);
+    CHECK_EQ(f.call(*f.fs, {0x080201C2, 0, ah, al, 4, bytes, 4 /* create only */, 0, desc_static_buffer(bytes, 0), pnf})[1], res::FsInvalidOpenFlags);
+    CHECK(!fsys::exists(fsys::path(f.dir) / "files" / "flags"));
+    CHECK_EQ(f.call(*f.fs, {0x08040142, 0, ah, al, 4, bbig, desc_static_buffer(bbig, 0), pbig})[1], 0u);
+    // directories, entries
+    uint32_t bd;
+    const uint32_t pd = f.put_utf16("/dir", 0x300, bd);
+    CHECK_EQ(f.call(*f.fs, {0x08090182, 0, ah, al, 4, bd, 0, desc_static_buffer(bd, 0), pd})[1], 0u);
+    const uint32_t pd2 = f.put_utf16("/dir/slot0.bin", 0x400, bytes);
+    CHECK_EQ(f.call(*f.fs, {0x08080202, 0, ah, al, 4, bytes, 0, 40, 0, desc_static_buffer(bytes, 0), pd2})[1], 0u);
+    const uint32_t pd3 = f.put_utf16("/dir/sub", 0x500, bytes);
+    CHECK_EQ(f.call(*f.fs, {0x08090182, 0, ah, al, 4, bytes, 0, desc_static_buffer(bytes, 0), pd3})[1], 0u);
+    auto od = f.call(*f.fs, {0x080B0102, ah, al, 4, bd, desc_static_buffer(bd, 0), pd});
+    CHECK_EQ(od[0], 0x080B0042u);
+    CHECK_EQ(od[1], 0u);
+    auto dir = f.sess(od[3]);
+    auto rd = f.call(*dir, {0x08010042, 8, desc_buffer_write(8 * 0x228), kScratch + 0x2000});
+    CHECK_EQ(rd[0], 0x08010082u);
+    CHECK_EQ(rd[1], 0u);
+    CHECK_EQ(rd[2], 2u);  // slot0.bin, sub (sorted by name)
+    uint8_t e[2 * 0x228];
+    f.rig->env.read(kScratch + 0x2000, e, sizeof e);
+    auto name_of = [&](const uint8_t* p) {
+        std::string n;
+        for (int i = 0; i < 0x106 && (p[2 * i] | p[2 * i + 1]); i++) n.push_back(char(p[2 * i]));
+        return n;
+    };
+    CHECK(name_of(e) == "slot0.bin");
+    CHECK(std::memcmp(e + 0x20C, "SLOT0   ", 8) == 0);
+    CHECK(std::memcmp(e + 0x216, "BIN", 3) == 0);
+    CHECK_EQ(e[0x21C], 0u);
+    CHECK_EQ(rd32(e + 0x220), 40u);
+    CHECK(name_of(e + 0x228) == "sub");
+    CHECK_EQ(e[0x228 + 0x21C], 1u);
+    CHECK_EQ(f.call(*dir, {0x08010042, 8, desc_buffer_write(8 * 0x228), kScratch + 0x2000})[2], 0u);  // the end
+    CHECK_EQ(f.call(*dir, {0x08020000})[1], 0u);
+    CHECK_EQ(f.call(*dir, {0x08010042, 8, desc_buffer_write(8 * 0x228), kScratch + 0x2000})[1], res::InvalidHandle);
+    uint32_t bm;
+    const uint32_t pmissing = f.put_utf16("/nodir", 0x600, bm);
+    CHECK_EQ(f.call(*f.fs, {0x080B0102, ah, al, 4, bm, desc_static_buffer(bm, 0), pmissing})[1], res::FsNotFound);
+    // DeleteDirectory refuses a directory with content; DeleteDirectoryRecursively does not
+    CHECK_EQ(f.call(*f.fs, {0x08060142, 0, ah, al, 4, bd, desc_static_buffer(bd, 0), pd})[1], res::FsDirNotEmpty);
+    CHECK(fsys::exists(fsys::path(f.dir) / "files" / "dir" / "slot0.bin"));
+    // renames: a file, a directory (with its content); an existing target and a missing source are refused
+    uint32_t b1, b2;
+    const uint32_t from = f.put_utf16("/dir/slot0.bin", 0x700, b1), to = f.put_utf16("/dir/slot1.bin", 0x800, b2);
+    auto ren = [&](uint32_t cmd, uint32_t pf, uint32_t nf, uint32_t pt, uint32_t nt) {
+        return f.call(*f.fs, {cmd, 0, ah, al, 4, nf, ah, al, 4, nt, desc_static_buffer(nf, 0), pf, desc_static_buffer(nt, 1), pt})[1];
+    };
+    CHECK_EQ(ren(0x08050244, from, b1, to, b2), 0u);
+    CHECK(fsys::exists(fsys::path(f.dir) / "files" / "dir" / "slot1.bin") && !fsys::exists(fsys::path(f.dir) / "files" / "dir" / "slot0.bin"));
+    CHECK_EQ(ren(0x08050244, from, b1, to, b2), res::FsNotFound);
+    uint32_t b3;
+    const uint32_t onto = f.put_utf16("/dir/sub", 0x900, b3);
+    CHECK_EQ(ren(0x08050244, to, b2, onto, b3), res::FsDirAlreadyExists);
+    uint32_t bn;
+    const uint32_t dn = f.put_utf16("/renamed", 0xA00, bn);
+    CHECK_EQ(ren(0x080A0244, pd, bd, dn, bn), 0u);
+    CHECK(fsys::exists(fsys::path(f.dir) / "files" / "renamed" / "slot1.bin") && !fsys::exists(fsys::path(f.dir) / "files" / "dir"));
+    uint32_t bi;
+    const uint32_t inside = f.put_utf16("/renamed/sub/inner", 0xB00, bi);
+    CHECK_EQ(ren(0x080A0244, dn, bn, inside, bi), res::FsAccessDenied);  // not into itself
+    CHECK_EQ(f.call(*f.fs, {0x08070142, 0, ah, al, 4, bn, desc_static_buffer(bn, 0), dn})[1], 0u);
+    CHECK(!fsys::exists(fsys::path(f.dir) / "files" / "renamed"));
+    CHECK_EQ(f.call(*f.fs, {0x08070142, 0, ah, al, 4, bn, desc_static_buffer(bn, 0), dn})[1], res::FsNotFound);
+    // ControlArchive: commit (action 0) works, other actions and other archives are not claimed
+    CHECK_EQ(f.call(*f.fs, {0x080D0144, ah, al, 0, 0, 0, desc_static_buffer(0, 0), 0, desc_static_buffer(0, 1), 0})[1], 0u);
+    CHECK_EQ(f.call(*f.fs, {0x080D0144, ah, al, 7, 0, 0, desc_static_buffer(0, 0), 0, desc_static_buffer(0, 1), 0})[1], res::FsNotSupported);
+    CHECK_EQ(f.call(*f.fs, {0x080D0144, ah + 99, al, 0, 0, 0, desc_static_buffer(0, 0), 0, desc_static_buffer(0, 1), 0})[1], res::InvalidHandle);
+    auto self = f.call(*f.fs, {0x080C00C2, 3, 1, 0, desc_static_buffer(0, 0), 0});
+    CHECK_EQ(f.call(*f.fs, {0x080D0144, self[2], self[3], 0, 0, 0, desc_static_buffer(0, 0), 0, desc_static_buffer(0, 1), 0})[1], res::FsNotSupported);
+    // the files are plain host files: what a game wrote before a restart is read after it
+    const uint32_t ps = f.put_utf16("/slot.sav", 0xC00, bytes);
+    auto cr = f.call(*f.fs, {0x080201C2, 0, ah, al, 4, bytes, 7, 0, desc_static_buffer(bytes, 0), ps});
+    CHECK_EQ(cr[1], 0u);
+    const uint8_t save[5] = {'S', 'A', 'V', 'E', '!'};
+    f.rig->env.write(kScratch + 0x800, save, 5);
+    CHECK_EQ(f.call(*f.sess(cr[3]), {0x08030102, 0, 0, 5, 1, desc_buffer_read(5), kScratch + 0x800})[1], 0u);
+    CHECK_EQ(f.call(*f.sess(cr[3]), {0x08090000})[1], 0u);  // Flush
+    CHECK_EQ(f.call(*f.sess(cr[3]), {0x08080000})[1], 0u);  // Close
+    {
+        Title t = f.rig->hle->config().title;
+        Rig r2(t);
+        auto s2 = r2.srv();
+        auto fs2 = r2.service(*s2, "fs:USER");
+        r2.call(*fs2, {0x08010002, 0x20, 0});
+        auto oa2 = r2.call(*fs2, {0x080C00C2, 4, 1, 0, desc_static_buffer(0, 0), 0});
+        CHECK_EQ(oa2[1], 0u);  // formatted: the title is not asked to format again
+        std::vector<uint8_t> v;
+        for (const char* q = "/slot.sav"; *q; q++) v.push_back(uint8_t(*q)), v.push_back(0);
+        v.push_back(0), v.push_back(0);
+        const uint32_t pb = uint32_t(v.size());
+        r2.env.write(kScratch + 0xC00, v.data(), pb);
+        auto of2 = r2.call(*fs2, {0x080201C2, 0, oa2[2], oa2[3], 4, pb, 1, 0, desc_static_buffer(pb, 0), kScratch + 0xC00});
+        CHECK_EQ(of2[1], 0u);
+        auto file2 = r2.env.objs.at(of2[3]).session;
+        CHECK_EQ(r2.call(*file2, {0x08040000})[2], 5u);
+        r2.call(*file2, {0x080200C2, 0, 0, 5, desc_buffer_write(5), kScratch + 0x900});
+        uint8_t got[5];
+        r2.env.read(kScratch + 0x900, got, 5);
+        CHECK(std::memcmp(got, save, 5) == 0);
+    }
 }
 
 void test_fs_without_save_dir() {
@@ -1056,6 +1221,7 @@ int main() {
     test_gsp_without_right();
     test_fs_self_ncch();
     test_fs_save();
+    test_fs_save_archive();
     test_fs_without_save_dir();
     test_cfg();
     test_ptm_ac_ndm();

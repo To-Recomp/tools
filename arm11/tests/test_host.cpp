@@ -147,7 +147,22 @@ int main(int argc, char** argv) {
             CHECK(has(out, "hle: gx DisplayTransfer src 0x14000000 dst 0x1f000000 in dim 0x01e00190 out dim 0x01e00190 flags 0x00001000"));
             CHECK(has(out, "hle: first request gsp::Gpu 0x0013 RegisterInterruptRelayQueue"));
             CHECK(has(out, "hle: gpu: "));
-            CHECK(!has(out, "hle: gl: "));  // the software model is the default: no backend line
+            CHECK(!has(out, "hle: gl: "));  // without a window the default (auto) is the software model: no backend line
+            CHECK(has(out, "--gpu auto: using the software renderer: "));
+            CHECK(has(out, "no window") || has(out, "no OpenGL backend"));
+            // --gpu auto with a window: the OpenGL backend where a context can be had (the test environment offers an offscreen one), else the software
+            // renderer with the reason, in a window made for it; never an error. The dummy video driver has no OpenGL: always the fallback.
+            rc = run("--timeout 20 --window --gpu auto", out);
+            if (!has(out, "this build has no window")) {  // a build with SDL3
+                CHECK_EQ(rc, 0);
+                CHECK(has(out, "--gpu auto: using the OpenGL backend") || has(out, "--gpu auto: using the software renderer: no OpenGL"));
+                rc = e2e::sh("SDL_VIDEODRIVER=dummy " + exe + " " + image + " --timeout 20 --window", &out);
+                CHECK_EQ(rc, 0);
+                CHECK(has(out, "--gpu auto: using the software renderer: no OpenGL"));
+                CHECK(has(out, "hle: gx DisplayTransfer src 0x14000000 dst 0x1f000000"));
+                rc = e2e::sh("SDL_VIDEODRIVER=dummy " + exe + " " + image + " --timeout 20 --window --gpu gl", &out);
+                CHECK_EQ(rc, 2);  // explicit gl without a context stays an error
+            }
             // --gpu: the software model by name, the OpenGL backend where a context can be had (else it says so and the run is refused), nothing else
             rc = run("--timeout 20 --gpu software", out);
             CHECK_EQ(rc, 0);
