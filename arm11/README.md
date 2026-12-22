@@ -14,6 +14,16 @@ cmake --build /var/tmp/arm11-build -j4
 ctest --test-dir /var/tmp/arm11-build --output-on-failure
 ```
 
+Windows (Visual Studio 2022 or Build Tools, from a Developer prompt; `-DARM11_FETCH_SDL=ON` downloads and builds SDL3 when it is not installed):
+
+```
+cmake -S arm11 -B build
+cmake --build build --config Release -j 4
+ctest --test-dir build -C Release --output-on-failure
+```
+
+On Windows the tests that compile the generated code with the compiler's own command line and talk to the result over pipes (`arm11_e2e_*`, `arm11_host_*`) are not built (POSIX `fork`); `arm11_gen_cli` covers the same ground there: it generates a program, builds the CMake project `arm11-gen` writes with the compiler CMake chose, and runs it.
+
 Tests use synthetic images only; see [Tests](#tests). They need a C++17 compiler at run time (the generated code is compiled by the tests) and take under a minute. No game data is needed or stored.
 
 ## Command line
@@ -253,7 +263,7 @@ Code generation and runtime:
 - LDREX/STREX: host compare-and-swap on the loaded value; ABA goes unnoticed. Exclusive and SWP accesses must be aligned.
 - Privileged instructions (`cps`, `srs`, `rfe`, `msr`/`mrs` of SPSR, S-bit PC writes, CP15 forms other than the thread registers and barriers) are faults, not emulated. `LDRT`/`STRT` and `LDM ^` behave as the plain forms; there is one mode.
 - No flush of the instruction cache is needed or emulated (barriers and cache maintenance are a host memory fence).
-- The host is Linux/POSIX with GCC or Clang (uses `mmap`, `__atomic` builtins, `__int128`).
+- The host is Linux or Windows (x86-64) with GCC, Clang or MSVC. What differs between systems is in `include/arm11rt/platform.hpp` and `runtime/platform.cpp` (virtual memory, aligned blocks, the atomics on guest memory, branch hints); the rest is C++17 (`std::thread`, `std::atomic`, `std::filesystem`). Windows: the executables embed a manifest that makes the process code page UTF-8 (Windows 10 1903 or later), and the save archive closes a file stream before it deletes or moves the file (Windows cannot). Not tried: macOS, 32-bit hosts, big-endian hosts.
 
 3ds-run:
 

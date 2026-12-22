@@ -696,7 +696,7 @@ void test_fate_counters() {
 // A GX memory fill that clears the buffers a draw has just used: the model must not paint its cached copy of them back (the title clears its depth
 // buffer with a fill between two draws of the same scene; the second draw showed only where it was nearer than the first)
 void test_fill_between_draws() {
-    constexpr uint32_t depth_at = B + 0x10000;
+    static constexpr uint32_t depth_at = B + 0x10000;  // static: MSVC wants constexpr locals captured by the lambdas below
     auto setup = [](std::vector<uint32_t>& w) {
         cl(w, 0x116, {3});                   // D24S8
         cl(w, 0x11C, {depth_at >> 3});
