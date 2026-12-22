@@ -53,7 +53,7 @@ inline void cl(std::vector<uint32_t>& w, uint32_t id, std::initializer_list<uint
 }
 inline uint32_t mov(uint32_t d, uint32_t s) { return 0x13u << 26 | d << 21 | s << 12; }
 
-constexpr uint32_t kColor = 0x0, kDepth = 0x80000, kVerts = 0x100000, kIndices = 0x140000, kTex = 0x200000, kList = 0x3F0000;
+constexpr uint32_t kColor = 0x0, kDepth = 0x80000, kVerts = 0x100000, kIndices = 0x140000, kTex = 0x200000, kColorB = 0x300000, kList = 0x3F0000;
 
 struct SceneOptions {
     uint32_t width = 400, height = 240;
@@ -67,6 +67,7 @@ inline std::vector<uint32_t> build(Mem& m, uint64_t seed, const SceneOptions& o)
     Rng r(seed);
     for (size_t i = 0; i < 0x100000; i++) m.vram[kColor + i] = uint8_t(r.next());  // the target and its depth start as noise
     for (size_t i = 0; i < 0x80000; i++) m.vram[kTex + i] = uint8_t(r.next() >> 3);
+    for (size_t i = 0; i < 0x60000; i++) m.vram[kColorB + i] = uint8_t(r.next());  // a second target, which later draws may sample as a texture
     std::vector<uint32_t> w;
     const uint32_t cfmt = r.chance(70) ? 0 : r.chance(50) ? 2 : 3;      // RGBA8, RGB565 or RGB5A1 (numbering of the register)
     const uint32_t dfmt = r.chance(60) ? 2 : r.chance(50) ? 0 : 3;      // D24, D16, D24S8
@@ -87,7 +88,6 @@ inline std::vector<uint32_t> build(Mem& m, uint64_t seed, const SceneOptions& o)
     cl(w, 0x11E, {o.width | (o.height - 1) << 12});
     cl(w, 0x117, {cfmt << 16});
     cl(w, 0x116, {dfmt});
-    cl(w, 0x11D, {(B + kColor) >> 3});
     cl(w, 0x11C, {(B + kDepth) >> 3});
     cl(w, 0x113, {0xF});
     cl(w, 0x115, {3});
@@ -122,6 +122,7 @@ inline std::vector<uint32_t> build(Mem& m, uint64_t seed, const SceneOptions& o)
         std::memcpy(&m.vram[kIndices], ib.data(), ib.size());
         cl(w, 0x227, {(kIndices - kVerts) | 1u << 31});
 
+        cl(w, 0x11D, {(B + (r.chance(30) ? kColorB : kColor)) >> 3});  // some draws go to the second target: the first is stored, the second loaded
         cl(w, 0x6D, {r.chance(85) ? 1u : 0u});  // z-buffer or w-buffer depth map
         cl(w, 0x40, {r.chance(50) ? 0u : r.chance(50) ? 1u : 2u});  // culling
         // scissor
@@ -141,8 +142,9 @@ inline std::vector<uint32_t> build(Mem& m, uint64_t seed, const SceneOptions& o)
             const uint32_t levels = r.chance(40) ? 1 + r.below(3) : 0;  // extra mip levels
             const uint32_t params = (r.below(2) << 1) | (r.below(2) << 2) | (r.below(6) << 8) | (r.below(6) << 12) | (r.below(2) << 24);
             const uint32_t lod = (r.chance(30) ? r.below(0x300) : 0) | levels << 16 | (r.chance(20) ? r.below(2) << 24 : 0);
-            cl(w, unit_regs[u], {r.next() & 0x00FFFFFF | 0xFF000000u, tw << 16 | th, params, lod, (B + kTex + u * 0x20000 + r.below(4) * 0x1000) >> 3});
-            cl(w, fmt_regs[u], {fmt});
+            const bool from_target = r.chance(20);  // sample the second render target
+            cl(w, unit_regs[u], {r.next() & 0x00FFFFFF | 0xFF000000u, tw << 16 | th, params, lod, (B + (from_target ? kColorB : kTex + u * 0x20000 + r.below(4) * 0x1000)) >> 3});
+            cl(w, fmt_regs[u], {from_target ? 0u : fmt});
         }
         cl(w, 0x80, {main_reg | (r.chance(30) ? 1u << 13 : 0u)});
         // combiner stages
@@ -198,6 +200,7 @@ inline uint64_t hash_target(const Mem& m, const SceneOptions& o) {
     (void)o;
     uint64_t h = 1469598103934665603ull;
     for (size_t i = 0; i < 0x100000; i++) h = (h ^ m.vram[kColor + i]) * 1099511628211ull;
+    for (size_t i = 0; i < 0x60000; i++) h = (h ^ m.vram[kColorB + i]) * 1099511628211ull;
     return h;
 }
 

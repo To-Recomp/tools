@@ -89,8 +89,10 @@ std::string Gsp::gpu_summary() const {
                   (unsigned long long)s.frag_written_transparent);
     r += b;
     {
-        char t[96];
-        std::snprintf(t, sizeof t, "; time in draws %.1f s, in fills/transfers/copies %.1f s", double(s.draw_ns) / 1e9, double(s.blit_ns) / 1e9);
+        char t[320];
+        std::snprintf(t, sizeof t, "; time in draws %.1f s (render targets %.1f, vertex shading %.1f, pixels %.1f on several threads + %.1f on one, the rest %.1f), in fills/transfers/copies %.1f s",
+                      double(s.draw_ns) / 1e9, double(s.target_ns) / 1e9, double(s.vertex_ns) / 1e9, double(s.pixels_parallel_ns) / 1e9, double(s.pixels_serial_ns) / 1e9,
+                      double(s.draw_ns - std::min(s.draw_ns, s.target_ns + s.vertex_ns + s.pixels_parallel_ns + s.pixels_serial_ns)) / 1e9, double(s.blit_ns) / 1e9);
         r += t;
     }
     for (const auto& u : s.unsupported) r += "; not implemented: " + u.first + " x" + std::to_string(u.second);

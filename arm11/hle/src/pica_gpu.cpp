@@ -175,6 +175,7 @@ struct Gpu::Impl {
 
     // render target ---------------------------------------------------------------------------------------------------------------
     void store() {
+        flush_jobs();
         if (!t.valid || !t.dirty) return;
         const PixelFormat f = color_format(t.cfmt);
         const uint32_t bpp = bytes_per_pixel(f);
@@ -211,6 +212,7 @@ struct Gpu::Impl {
 
     // the cached render target is stale when memory under it was written by something else (the title clears its depth buffer with a GX fill)
     void invalidate(uint32_t start, uint32_t bytes) {
+        flush_jobs();
         if (!t.valid) return;
         auto overlaps = [&](uint32_t a, uint64_t n) { return a < uint64_t(start) + bytes && start < uint64_t(a) + n; };
         const uint64_t cb = uint64_t(t.w) * t.h * bytes_per_pixel(color_format(t.cfmt));
@@ -218,11 +220,21 @@ struct Gpu::Impl {
         if (overlaps(t.color_addr, cb) || (db && overlaps(t.depth_addr, db))) t = Target{};
     }
 
+    static uint64_t since(std::chrono::steady_clock::time_point t0) {
+        return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
+    }
+
     bool bind() {
         const uint32_t dim = g.regs_[R_FB_DIM];
         const uint32_t w = bits(dim, 0, 11), h = bits(dim, 12, 10) + 1, cfmt = bits(g.regs_[R_FB_COLOR_FMT], 16, 3), dfmt = bits(g.regs_[R_FB_DEPTH_FMT], 0, 2);
         const uint32_t caddr = bits(g.regs_[R_FB_COLOR_ADDR], 0, 28) * 8, daddr = bits(g.regs_[R_FB_DEPTH_ADDR], 0, 28) * 8;
         if (t.valid && t.color_addr == caddr && t.depth_addr == daddr && t.w == w && t.h == h && t.cfmt == cfmt && t.dfmt == dfmt) return true;
+        const auto t_start = std::chrono::steady_clock::now();
+        struct Timed {
+            uint64_t& sum;
+            std::chrono::steady_clock::time_point t0;
+            ~Timed() { sum += since(t0); }
+        } timed{g.stats_.target_ns, t_start};
         store();
         t = Target{};
         if (!w || !h || w > 1024 || h > 1024 || cfmt > 4 || !caddr) return false;
@@ -629,6 +641,72 @@ struct Gpu::Impl {
         }
     };
 
+    // The sampling state of a texture unit is the same for every fragment of a triangle: decoded once, by prepare_fragments().
+    struct UnitState {
+        bool constant = true;       // the unit reads nothing (no address, no size, unknown format): opaque black
+        bool note_type = false;     // texture type other than 2D: noted for every fragment of unit 0
+        uint32_t coord = 0;         // the coordinate set (0-2) the unit reads
+        TextureSampler s;
+    };
+
+    // One combiner stage, decoded.
+    struct TevStage {
+        uint32_t csrc[3], cmod[3], asrc[3], amod[3], cop, aop;
+        int cscale, ascale;
+        uint32_t cuse, ause;  // which of the three inputs the colour and alpha operations read (bit k = input k)
+        int constant[4];
+        bool pass;  // previous in, previous out: leaves the result unchanged (only the buffer bookkeeping runs)
+    };
+
+    // Fog (3dbrew "GPUREG_TEXENV_UPDATE_BUFFER", "GPUREG_FOG_*"): mode 1 linear, mode 5 look-up table; decoded once per triangle.
+    struct FogState {
+        int mode = 0;  // 0 off, 1 linear, 2 table
+        bool flip = false;
+        int color[3] = {};
+        float slope = 0, offset = 0;
+        float value[128], diff[128];  // table entry and its difference to the next one
+    };
+
+    // What every fragment of a draw reads from the registers, decoded once by prepare_fragments().
+    struct FragState {
+        uint32_t main = 0;
+        uint32_t units_needed = 0;  // texture units a combiner stage reads (bit n = unit n)
+        bool alpha_test = false;
+        uint32_t alpha_func = 0, alpha_ref = 0;
+        bool has_depth = false, depth_test = false, depth_write = false, has_stencil_buf = false, stencil_on = false;
+        uint32_t depth_func = 0, dmax = 0;
+        uint32_t stencil_func = 0, stencil_ref = 0, stencil_wmask = 0, stencil_in_mask = 0, stencil_fail = 0, stencil_zfail = 0, stencil_zpass = 0;
+        bool color_write = false, blend = false;
+        uint32_t logic_op = 0, color_mask = 0;  // colour mask: bit n = channel n (r, g, b, a)
+        uint32_t eq_rgb = 0, eq_a = 0, fsrc_rgb = 0, fdst_rgb = 0, fsrc_a = 0, fdst_a = 0;
+        int blend_color[4] = {};
+    };
+
+    // state of the draw every triangle shares, set by begin_triangles()
+    struct DrawRaster {
+        uint32_t smode = 0;
+        int64_t sx1 = 0, sy1 = 0, sx2 = 0, sy2 = 0;
+        float depth_scale = 0, depth_offset = 0;
+        bool wbuffer = false;
+    };
+
+    // Everything the pixel stage of one draw reads, decoded from the registers when the draw is queued (a copy goes with the draw until it is shaded).
+    struct PixelState {
+        DrawRaster dr;
+        bool lod_needed = false;
+        int attr_list[10] = {};  // the interpolated attributes the fragment stage reads: colour and the texture coordinates of the units in use
+        int attr_count = 0;
+        bool tc_used[3] = {};
+        UnitState units[3];
+        TevStage stages[6];
+        uint32_t tev_update = 0, tev_buf_color = 0, tev_count = 0;  // tev_count: stages up to the last one that changes the result
+        FogState fog;
+        FragState fs;
+        uint32_t fragment_mode = 0;                // the operation mode register: 0 normal, otherwise shadow or gas (not implemented)
+        std::vector<const char*> notes;            // what every fragment of the draw asks for and is not implemented
+    };
+    PixelState ps_;
+
     // What the pixel stage needs of a triangle that passed setup (a triangle that has pixels is shaded after the whole draw is assembled, see flush_triangles).
     struct Tri {
         ScreenVertex a, b, c;
@@ -637,27 +715,20 @@ struct Gpu::Impl {
         int64_t st0, st1, st2, rs0, rs1, rs2;    // edge function change per pixel to the right and per row down
     };
     std::vector<Tri> tris_;
-    // state of the draw every triangle shares, set by begin_triangles()
-    struct DrawRaster {
-        uint32_t smode = 0;
-        int64_t sx1 = 0, sy1 = 0, sx2 = 0, sy2 = 0;
-        float depth_scale = 0, depth_offset = 0;
-        bool wbuffer = false;
-    } dr_;
 
     void begin_triangles() {
         tris_.clear();
-        dr_.smode = bits(g.regs_[R_SCISSOR], 0, 2);
-        dr_.sx1 = bits(g.regs_[R_SCISSOR + 1], 0, 10), dr_.sy1 = bits(g.regs_[R_SCISSOR + 1], 16, 10);
-        dr_.sx2 = bits(g.regs_[R_SCISSOR + 2], 0, 10), dr_.sy2 = bits(g.regs_[R_SCISSOR + 2], 16, 10);
-        dr_.depth_scale = f24_to_f32(g.regs_[R_VP_DEPTH_RANGE]), dr_.depth_offset = f24_to_f32(g.regs_[R_VP_DEPTH_NEAR]);
-        dr_.wbuffer = bits(g.regs_[R_DEPTHMAP], 0, 1) == 0;
+        ps_.dr.smode = bits(g.regs_[R_SCISSOR], 0, 2);
+        ps_.dr.sx1 = bits(g.regs_[R_SCISSOR + 1], 0, 10), ps_.dr.sy1 = bits(g.regs_[R_SCISSOR + 1], 16, 10);
+        ps_.dr.sx2 = bits(g.regs_[R_SCISSOR + 2], 0, 10), ps_.dr.sy2 = bits(g.regs_[R_SCISSOR + 2], 16, 10);
+        ps_.dr.depth_scale = f24_to_f32(g.regs_[R_VP_DEPTH_RANGE]), ps_.dr.depth_offset = f24_to_f32(g.regs_[R_VP_DEPTH_NEAR]);
+        ps_.dr.wbuffer = bits(g.regs_[R_DEPTHMAP], 0, 1) == 0;
         // the level of detail needs the coordinate gradients; they are worked out only when some enabled unit's result depends on it
-        lod_needed_ = false;
+        ps_.lod_needed = false;
         for (uint32_t i = 0; i < 3; i++) {
             if (!(g.regs_[R_TEX_MAIN] >> i & 1)) continue;
             const uint32_t cfg = i == 0 ? R_TEX0 : i == 1 ? R_TEX1 : R_TEX2;
-            lod_needed_ = lod_needed_ || bits(g.regs_[cfg + 2], 1, 1) != bits(g.regs_[cfg + 2], 2, 1) || bits(g.regs_[cfg + 3], 16, 4) != 0;
+            ps_.lod_needed = ps_.lod_needed || bits(g.regs_[cfg + 2], 1, 1) != bits(g.regs_[cfg + 2], 2, 1) || bits(g.regs_[cfg + 3], 16, 4) != 0;
         }
     }
 
@@ -687,7 +758,7 @@ struct Gpu::Impl {
         const int64_t minx = std::min({a.x, b.x, c.x}) >> 4, maxx = (std::max({a.x, b.x, c.x}) + 15) >> 4;
         const int64_t miny = std::min({a.y, b.y, c.y}) >> 4, maxy = (std::max({a.y, b.y, c.y}) + 15) >> 4;
         int64_t x0 = std::max<int64_t>(minx, 0), x1 = std::min<int64_t>(maxx, t.w), y0 = std::max<int64_t>(miny, 0), y1 = std::min<int64_t>(maxy, t.h);
-        if (dr_.smode == 3) x0 = std::max(x0, dr_.sx1), x1 = std::min(x1, dr_.sx2 + 1), y0 = std::max(y0, dr_.sy1), y1 = std::min(y1, dr_.sy2 + 1);
+        if (ps_.dr.smode == 3) x0 = std::max(x0, ps_.dr.sx1), x1 = std::min(x1, ps_.dr.sx2 + 1), y0 = std::max(y0, ps_.dr.sy1), y1 = std::min(y1, ps_.dr.sy2 + 1);
         if (x0 >= x1 || y0 >= y1) {
             g.stats_.tri_outside++;
             return;
@@ -702,11 +773,11 @@ struct Gpu::Impl {
     }
 
     // The interpolated attributes the fragment stage reads at the pixel centre whose edge function values are f0..f2.
-    void interpolate(const Tri& T, float f0, float f1, float f2, float* at) const {
+    void interpolate(const PixelState& P, const Tri& T, float f0, float f1, float f2, float* at) const {
         const float iw = f0 * T.a.inv_w + f1 * T.b.inv_w + f2 * T.c.inv_w;
         const float rw = iw == 0 ? 0.0f : 1.0f / iw;
-        for (int k = 0; k < attr_count_; k++) {
-            const int i = attr_list_[k];
+        for (int k = 0; k < P.attr_count; k++) {
+            const int i = P.attr_list[k];
             at[i] = (T.a.a[i] * f0 + T.b.a[i] * f1 + T.c.a[i] * f2) * rw;
         }
     }
@@ -726,12 +797,12 @@ struct Gpu::Impl {
 
     // The pixels [xa, xb) x [ya, yb) of one triangle; what the fragment stage needs per pixel is worked out here. Every pixel depends on the
     // triangle and the pixel alone, so the image does not depend on how the area is cut up.
-    void shade(const Tri& T, int64_t xa, int64_t xb, int64_t ya, int64_t yb, FragLocal& L) {
+    void shade(const PixelState& P, const Tri& T, int64_t xa, int64_t xb, int64_t ya, int64_t yb, FragLocal& L) {
         const ScreenVertex &a = T.a, &b = T.b, &c = T.c;
         const int64_t n = xb - xa, px0 = xa * 16 + 8;
         const int64_t st0 = T.st0, st1 = T.st1, st2 = T.st2, rs0 = T.rs0, rs1 = T.rs1, rs2 = T.rs2;
-        const uint32_t smode = dr_.smode;
-        const int64_t sx1 = dr_.sx1, sy1 = dr_.sy1, sx2 = dr_.sx2, sy2 = dr_.sy2;
+        const uint32_t smode = P.dr.smode;
+        const int64_t sx1 = P.dr.sx1, sy1 = P.dr.sy1, sx2 = P.dr.sx2, sy2 = P.dr.sy2;
         for (int64_t y = ya; y < yb; y++) {
             const int64_t py = y * 16 + 8;
             const int64_t e0 = edge(b, c, px0, py) + T.bias0, e1 = edge(c, a, px0, py) + T.bias1, e2 = edge(a, b, px0, py) + T.bias2;
@@ -749,79 +820,110 @@ struct Gpu::Impl {
                 const float iw = f0 * a.inv_w + f1 * b.inv_w + f2 * c.inv_w;
                 if (iw == 0) continue;
                 const float rw = 1.0f / iw;
-                float z = (a.z * f0 + b.z * f1 + c.z * f2) / sum * dr_.depth_scale + dr_.depth_offset;
-                if (dr_.wbuffer) z *= rw * sum;
+                float z = (a.z * f0 + b.z * f1 + c.z * f2) / sum * P.dr.depth_scale + P.dr.depth_offset;
+                if (P.dr.wbuffer) z *= rw * sum;
                 z = z < 0 ? 0 : z > 1 ? 1 : z;
                 float at[S_COUNT];
-                for (int k = 0; k < attr_count_; k++) {
-                    const int i = attr_list_[k];
+                for (int k = 0; k < P.attr_count; k++) {
+                    const int i = P.attr_list[k];
                     at[i] = (a.a[i] * f0 + b.a[i] * f1 + c.a[i] * f2) * rw;
                 }
-                if (lod_needed_) {
+                if (P.lod_needed) {
                     float ax[S_COUNT], ay[S_COUNT];
-                    interpolate(T, float(w0 + st0), float(w1 + st1), float(w2 + st2), ax);
-                    interpolate(T, float(w0 + rs0), float(w1 + rs1), float(w2 + rs2), ay);
+                    interpolate(P, T, float(w0 + st0), float(w1 + st1), float(w2 + st2), ax);
+                    interpolate(P, T, float(w0 + rs0), float(w1 + rs1), float(w2 + rs2), ay);
                     for (int k = 0; k < 3; k++) {
                         const int tc = k == 0 ? S_TC0 : k == 1 ? S_TC1 : S_TC2;
-                        if (!tc_used_[k]) continue;
+                        if (!P.tc_used[k]) continue;
                         L.lod_grad[k][0] = ax[tc] - at[tc], L.lod_grad[k][1] = ax[tc + 1] - at[tc + 1];
                         L.lod_grad[k][2] = ay[tc] - at[tc], L.lod_grad[k][3] = ay[tc + 1] - at[tc + 1];
                     }
                 }
                 L.covered++;
-                fragment(uint32_t(x), uint32_t(y), z, at, L);
+                fragment(P, uint32_t(x), uint32_t(y), z, at, L);
             }
         }
     }
 
     // Tiles of the target: the unit of parallel work. A pixel belongs to one tile and a tile is shaded by one thread, triangles in the order of
     // the draw, so the image is the one a single thread makes.
-    static constexpr int64_t kTile = 32, kParallelArea = 6000;
+    static constexpr int64_t kTile = 32, kParallelArea = 4000;
 
-    // Shades the triangles collected since begin_triangles().
-    void flush_triangles() {
+    // A draw whose triangles are set up waits here with its pixel state until the batch is shaded (flush_jobs): consecutive draws into one render target
+    // are shaded together, tile by tile, so that small draws share the parallelism of large ones and the pool is woken once per batch.
+    struct Job {
+        PixelState ps;
+        std::vector<Tri> tris;
+    };
+    std::vector<Job> jobs_;
+
+    void queue_draw(bool immediate) {
         if (tris_.empty()) return;
         prepare_fragments();
-        const size_t count = tris_.size();
-        std::unique_ptr<std::atomic<uint8_t>[]> hit(new std::atomic<uint8_t>[count]());
-        FragLocal total;
+        jobs_.push_back(Job{ps_, std::move(tris_)});
+        tris_.clear();
+        if (immediate) flush_jobs(false);
+    }
+
+    // Shades the queued draws into the render target. Needed before the target is stored, dropped or looked at.
+    void flush_jobs(bool count_as_draw_time = true) {
+        if (jobs_.empty()) return;
+        const auto t0 = std::chrono::steady_clock::now();
+        std::vector<Job> jobs = std::move(jobs_);
+        jobs_.clear();
+        const size_t njobs = jobs.size();
+        std::vector<size_t> first(njobs + 1, 0);  // index of each draw's first triangle among all of them
         int64_t area = 0;
-        for (const Tri& T : tris_) area += (T.x1 - T.x0) * (T.y1 - T.y0);
-        if (area >= kParallelArea && count >= 2 && workers() > 0) {
+        for (size_t j = 0; j < njobs; j++) {
+            first[j + 1] = first[j] + jobs[j].tris.size();
+            for (const Tri& T : jobs[j].tris) area += (T.x1 - T.x0) * (T.y1 - T.y0);
+        }
+        std::unique_ptr<std::atomic<uint8_t>[]> hit(new std::atomic<uint8_t>[first[njobs]]());
+        std::vector<FragLocal> totals(njobs);
+        const bool parallel = area >= kParallelArea && workers() > 0;
+        if (parallel) {
             const int64_t tiles_x = (t.w + kTile - 1) / kTile, tiles_y = (t.h + kTile - 1) / kTile;
-            std::vector<std::vector<uint32_t>> bins(size_t(tiles_x * tiles_y));
-            for (size_t i = 0; i < count; i++) {
-                const Tri& T = tris_[i];
-                for (int64_t ty = T.y0 / kTile; ty <= (T.y1 - 1) / kTile; ty++)
-                    for (int64_t tx = T.x0 / kTile; tx <= (T.x1 - 1) / kTile; tx++) bins[size_t(ty * tiles_x + tx)].push_back(uint32_t(i));
-            }
+            std::vector<std::vector<uint64_t>> bins(size_t(tiles_x * tiles_y));  // draw << 32 | triangle, in drawing order
+            for (size_t j = 0; j < njobs; j++)
+                for (size_t i = 0; i < jobs[j].tris.size(); i++) {
+                    const Tri& T = jobs[j].tris[i];
+                    for (int64_t ty = T.y0 / kTile; ty <= (T.y1 - 1) / kTile; ty++)
+                        for (int64_t tx = T.x0 / kTile; tx <= (T.x1 - 1) / kTile; tx++) bins[size_t(ty * tiles_x + tx)].push_back(uint64_t(j) << 32 | i);
+                }
             std::vector<uint32_t> work;
             for (size_t i = 0; i < bins.size(); i++)
                 if (!bins[i].empty()) work.push_back(uint32_t(i));
-            std::vector<FragLocal> locals(work.size());
+            std::mutex merge_mu;
             pool->run(work.size(), [&](size_t k) {
                 const int64_t tx = work[k] % tiles_x * kTile, ty = work[k] / tiles_x * kTile;
-                FragLocal& L = locals[k];
-                for (const uint32_t i : bins[work[k]]) {
-                    const Tri& T = tris_[i];
+                std::vector<FragLocal> locals(njobs);
+                for (const uint64_t ref : bins[work[k]]) {
+                    const size_t j = size_t(ref >> 32), i = size_t(ref & 0xFFFFFFFFu);
+                    const Tri& T = jobs[j].tris[i];
+                    FragLocal& L = locals[j];
                     const uint64_t before = L.covered;
-                    shade(T, std::max(T.x0, tx), std::min(T.x1, tx + kTile), std::max(T.y0, ty), std::min(T.y1, ty + kTile), L);
-                    if (L.covered != before) hit[i].store(1, std::memory_order_relaxed);
+                    shade(jobs[j].ps, T, std::max(T.x0, tx), std::min(T.x1, tx + kTile), std::max(T.y0, ty), std::min(T.y1, ty + kTile), L);
+                    if (L.covered != before) hit[first[j] + i].store(1, std::memory_order_relaxed);
                 }
+                std::lock_guard<std::mutex> lk(merge_mu);
+                for (size_t j = 0; j < njobs; j++) totals[j].merge(locals[j]);
             });
-            for (const FragLocal& L : locals) total.merge(L);
         } else {
-            for (size_t i = 0; i < count; i++) {
-                const Tri& T = tris_[i];
-                const uint64_t before = total.covered;
-                shade(T, T.x0, T.x1, T.y0, T.y1, total);
-                if (total.covered != before) hit[i].store(1, std::memory_order_relaxed);
-            }
+            for (size_t j = 0; j < njobs; j++)
+                for (size_t i = 0; i < jobs[j].tris.size(); i++) {
+                    const Tri& T = jobs[j].tris[i];
+                    const uint64_t before = totals[j].covered;
+                    shade(jobs[j].ps, T, T.x0, T.x1, T.y0, T.y1, totals[j]);
+                    if (totals[j].covered != before) hit[first[j] + i].store(1, std::memory_order_relaxed);
+                }
         }
-        for (size_t i = 0; i < count; i++)
-            if (!hit[i].load(std::memory_order_relaxed)) g.stats_.tri_no_coverage++;
-        if (total.covered) finish_fragments(total);
-        tris_.clear();
+        const uint64_t ns = since(t0);
+        (parallel ? g.stats_.pixels_parallel_ns : g.stats_.pixels_serial_ns) += ns;
+        if (count_as_draw_time) g.stats_.draw_ns += ns;
+        for (size_t k = 0; k < first[njobs]; k++)
+            if (!hit[k].load(std::memory_order_relaxed)) g.stats_.tri_no_coverage++;
+        for (size_t j = 0; j < njobs; j++)
+            if (totals[j].covered) finish_fragments(jobs[j].ps, totals[j]);
     }
 
     unsigned workers() {
@@ -834,8 +936,8 @@ struct Gpu::Impl {
         return hw > 2 ? std::min(hw, 8u) - 1 : 0;
     }
 
-    void finish_fragments(const FragLocal& L) {
-        if (fragment_mode_ != 0) {
+    void finish_fragments(const PixelState& P, const FragLocal& L) {
+        if (P.fragment_mode != 0) {
             g.note_unsupported("shadow/gas fragment operation mode", L.covered);
             return;
         }
@@ -843,7 +945,7 @@ struct Gpu::Impl {
         g.stats_.frag_scissor += L.fate.scissor, g.stats_.frag_alpha += L.fate.alpha, g.stats_.frag_stencil += L.fate.stencil, g.stats_.frag_depth += L.fate.depth;
         g.stats_.frag_no_color_write += L.fate.no_color_write, g.stats_.frag_written += L.fate.written, g.stats_.frag_written_black += L.fate.black;
         g.stats_.frag_written_transparent += L.fate.transparent;
-        for (const char* what : fragment_notes_) g.note_unsupported(what, L.covered);
+        for (const char* what : P.notes) g.note_unsupported(what, L.covered);
         if (L.dirty) t.dirty = true;
     }
 
@@ -862,40 +964,6 @@ struct Gpu::Impl {
         return v;
     }
 
-    bool lod_needed_ = false;
-    int attr_list_[10] = {};  // the interpolated attributes the fragment stage reads: colour and the texture coordinates of the units in use
-    int attr_count_ = 0;
-    bool tc_used_[3] = {};
-
-    // The sampling state of a texture unit is the same for every fragment of a triangle: decoded once, by prepare_fragments().
-    struct UnitState {
-        bool constant = true;       // the unit reads nothing (no address, no size, unknown format): opaque black
-        bool note_type = false;     // texture type other than 2D: noted for every fragment of unit 0
-        uint32_t coord = 0;         // the coordinate set (0-2) the unit reads
-        TextureSampler s;
-    };
-    UnitState units_[3];
-
-    // One combiner stage, decoded.
-    struct TevStage {
-        uint32_t csrc[3], cmod[3], asrc[3], amod[3], cop, aop;
-        int cscale, ascale;
-        uint32_t cuse, ause;  // which of the three inputs the colour and alpha operations read (bit k = input k)
-        int constant[4];
-        bool pass;  // previous in, previous out: leaves the result unchanged (only the buffer bookkeeping runs)
-    };
-    TevStage stages_[6];
-    uint32_t tev_update_ = 0, tev_buf_color_ = 0, tev_count_ = 0;  // tev_count_: stages up to the last one that changes the result
-    // Fog (3dbrew "GPUREG_TEXENV_UPDATE_BUFFER", "GPUREG_FOG_*"): mode 1 linear, mode 5 look-up table; decoded once per triangle.
-    struct FogState {
-        int mode = 0;  // 0 off, 1 linear, 2 table
-        bool flip = false;
-        int color[3] = {};
-        float slope = 0, offset = 0;
-        float value[128], diff[128];  // table entry and its difference to the next one
-    } fog_;
-    uint32_t fragment_mode_ = 0;                // the operation mode register: 0 normal, otherwise shadow or gas (not implemented)
-    std::vector<const char*> fragment_notes_;   // what every fragment of the triangle asks for and is not implemented
 
     // The inputs of a combiner operation (3dbrew "GPUREG_TEXENV_i_OPERATION"): replace reads A; modulate, add, add signed, subtract and the dot products A and B;
     // interpolate, multiply-add and add-multiply A, B and C.
@@ -909,43 +977,43 @@ struct Gpu::Impl {
 
     void decode_fog() {
         const uint32_t reg = g.regs_[R_FOG_MODE], mode = bits(reg, 0, 3);
-        fog_.mode = mode == 1 ? 1 : mode == 5 ? 2 : 0;
-        if (mode == 7) fragment_notes_.push_back("gas");
-        else if (mode != 0 && fog_.mode == 0) fragment_notes_.push_back("unknown fog mode");
-        if (!fog_.mode) return;
-        fog_.flip = bits(reg, 16, 1);
+        ps_.fog.mode = mode == 1 ? 1 : mode == 5 ? 2 : 0;
+        if (mode == 7) ps_.notes.push_back("gas");
+        else if (mode != 0 && ps_.fog.mode == 0) ps_.notes.push_back("unknown fog mode");
+        if (!ps_.fog.mode) return;
+        ps_.fog.flip = bits(reg, 16, 1);
         const uint32_t color = g.regs_[R_FOG_COLOR];
-        fog_.color[0] = int(bits(color, 0, 8)), fog_.color[1] = int(bits(color, 8, 8)), fog_.color[2] = int(bits(color, 16, 8));
+        ps_.fog.color[0] = int(bits(color, 0, 8)), ps_.fog.color[1] = int(bits(color, 8, 8)), ps_.fog.color[2] = int(bits(color, 16, 8));
         // fixed point 1.4.11, two's complement
-        fog_.slope = float(int16_t(g.regs_[R_FOG_SLOPE])) / 2048.0f, fog_.offset = float(int16_t(g.regs_[R_FOG_OFFSET])) / 2048.0f;
-        if (fog_.mode == 2)
+        ps_.fog.slope = float(int16_t(g.regs_[R_FOG_SLOPE])) / 2048.0f, ps_.fog.offset = float(int16_t(g.regs_[R_FOG_OFFSET])) / 2048.0f;
+        if (ps_.fog.mode == 2)
             for (int i = 0; i < 128; i++) {
                 const uint32_t e = g.fog_lut_[i];
-                fog_.value[i] = float(bits(e, 13, 11)) / 2048.0f;
-                fog_.diff[i] = float(int32_t(bits(e, 0, 13) << 19) >> 19) / 2048.0f;
+                ps_.fog.value[i] = float(bits(e, 13, 11)) / 2048.0f;
+                ps_.fog.diff[i] = float(int32_t(bits(e, 0, 13) << 19) >> 19) / 2048.0f;
             }
     }
 
     // The share of the fragment colour that stays (the rest is the fog colour); `depth` is the depth map's output in 0..1, as written to the depth buffer.
-    int fog_factor(float depth) const {
-        const float d = fog_.flip ? 1.0f - depth : depth;
+    int fog_factor(const PixelState& P, float depth) const {
+        const float d = P.fog.flip ? 1.0f - depth : depth;
         float f;
-        if (fog_.mode == 1) {
-            f = fog_.slope * d + fog_.offset;
+        if (P.fog.mode == 1) {
+            f = P.fog.slope * d + P.fog.offset;
         } else {
             const float index = d * 128.0f;
             const int i = index >= 127.0f ? 127 : index > 0 ? int(index) : 0;  // a NaN depth reads entry 0
-            f = fog_.value[i] + fog_.diff[i] * (index - float(i));
+            f = P.fog.value[i] + P.fog.diff[i] * (index - float(i));
         }
         return f == f ? to_byte(f) : 255;
     }
 
     void prepare_fragments() {
         const uint32_t main = g.regs_[R_TEX_MAIN];
-        fragment_mode_ = bits(g.regs_[R_OM], 0, 2);
-        fragment_notes_.clear();
+        ps_.fragment_mode = bits(g.regs_[R_OM], 0, 2);
+        ps_.notes.clear();
         for (uint32_t unit = 0; unit < 3; unit++) {
-            UnitState& u = units_[unit];
+            UnitState& u = ps_.units[unit];
             u = UnitState{};
             if (!(main >> unit & 1)) continue;
             u.coord = (unit == 2 && (main >> 13 & 1)) ? 1 : unit;
@@ -960,7 +1028,7 @@ struct Gpu::Impl {
             const uint32_t params = g.regs_[cfg + 2], lod = g.regs_[cfg + 3], type = bits(params, 28, 3);
             s.wrap_s = bits(params, 12, 3), s.wrap_t = bits(params, 8, 3);
             u.note_type = unit == 0 && type != 0;
-            if (u.note_type) fragment_notes_.push_back("texture type other than 2D (treated as 2D)");
+            if (u.note_type) ps_.notes.push_back("texture type other than 2D (treated as 2D)");
             const uint32_t border = g.regs_[cfg];
             s.border = Rgba{uint8_t(border), uint8_t(border >> 8), uint8_t(border >> 16), uint8_t(border >> 24)};
             s.mag_linear = bits(params, 1, 1), s.min_linear = bits(params, 2, 1), s.mip_linear = bits(params, 24, 1);
@@ -972,23 +1040,23 @@ struct Gpu::Impl {
             if (!dec) dec = std::make_unique<DecodedTexture>(s.fmt, s.w, s.h, s.max_level + 1, s.data, s.size);
             s.cache = dec.get();
         }
-        attr_count_ = 0;
-        for (int c = 0; c < 4; c++) attr_list_[attr_count_++] = S_COLOR + c;
-        tc_used_[0] = tc_used_[1] = tc_used_[2] = false;
+        ps_.attr_count = 0;
+        for (int c = 0; c < 4; c++) ps_.attr_list[ps_.attr_count++] = S_COLOR + c;
+        ps_.tc_used[0] = ps_.tc_used[1] = ps_.tc_used[2] = false;
         for (uint32_t unit = 0; unit < 3; unit++)
-            if ((main >> unit & 1) && !units_[unit].constant) tc_used_[units_[unit].coord] = true;
+            if ((main >> unit & 1) && !ps_.units[unit].constant) ps_.tc_used[ps_.units[unit].coord] = true;
         for (int k = 0; k < 3; k++)
-            if (tc_used_[k]) attr_list_[attr_count_++] = (k == 0 ? S_TC0 : k == 1 ? S_TC1 : S_TC2), attr_list_[attr_count_++] = (k == 0 ? S_TC0 : k == 1 ? S_TC1 : S_TC2) + 1;
-        if (main >> 10 & 1) fragment_notes_.push_back("procedural texture unit 3");
-        if (g.regs_[R_LIGHTING_ENABLE] & 1) fragment_notes_.push_back("fragment lighting");
+            if (ps_.tc_used[k]) ps_.attr_list[ps_.attr_count++] = (k == 0 ? S_TC0 : k == 1 ? S_TC1 : S_TC2), ps_.attr_list[ps_.attr_count++] = (k == 0 ? S_TC0 : k == 1 ? S_TC1 : S_TC2) + 1;
+        if (main >> 10 & 1) ps_.notes.push_back("procedural texture unit 3");
+        if (g.regs_[R_LIGHTING_ENABLE] & 1) ps_.notes.push_back("fragment lighting");
         decode_fog();
         static const uint32_t stage_reg[6] = {R_TEV0, R_TEV1, R_TEV2, R_TEV3, R_TEV4, R_TEV5};
-        tev_buf_color_ = g.regs_[R_TEV_BUF_COLOR], tev_update_ = g.regs_[R_FOG_MODE];
-        tev_count_ = 0;
+        ps_.tev_buf_color = g.regs_[R_TEV_BUF_COLOR], ps_.tev_update = g.regs_[R_FOG_MODE];
+        ps_.tev_count = 0;
         for (uint32_t i = 0; i < 6; i++) {
             const uint32_t* r = &g.regs_[stage_reg[i]];
             const uint32_t src = r[0], mod = r[1], ops = r[2], cst = r[3], scl = r[4];
-            TevStage& st = stages_[i];
+            TevStage& st = ps_.stages[i];
             for (int k = 0; k < 3; k++) {
                 st.csrc[k] = bits(src, 4 * k, 4), st.cmod[k] = bits(mod, 4 * k, 4);
                 st.asrc[k] = bits(src, 16 + 4 * k, 4), st.amod[k] = bits(mod, 12 + 4 * k, 3);
@@ -998,14 +1066,14 @@ struct Gpu::Impl {
             st.constant[0] = int(cst & 0xFF), st.constant[1] = int(cst >> 8 & 0xFF), st.constant[2] = int(cst >> 16 & 0xFF), st.constant[3] = int(cst >> 24);
             st.cuse = tev_inputs(st.cop), st.ause = st.cop == 7 ? 0 : tev_inputs(st.aop);
             st.pass = st.csrc[0] == 15 && st.cmod[0] == 0 && st.cop == 0 && st.asrc[0] == 15 && st.amod[0] == 0 && st.aop == 0 && st.cscale == 1 && st.ascale == 1;
-            if (!st.pass) tev_count_ = i + 1;
+            if (!st.pass) ps_.tev_count = i + 1;
         }
         decode_fragment_state();
     }
 
-    Color4 sample(const UnitState& u, float u_, float v_, const FragLocal& L) {
+    Color4 sample(const PixelState& P, const UnitState& u, float u_, float v_, const FragLocal& L) {
         if (u.constant) return {0, 0, 0, 255};
-        const Rgba c = sample_texture(u.s, u_, v_, lod_needed_ ? L.lod_grad[u.coord] : nullptr);
+        const Rgba c = sample_texture(u.s, u_, v_, P.lod_needed ? L.lod_grad[u.coord] : nullptr);
         return {c.r, c.g, c.b, c.a};
     }
 
@@ -1017,23 +1085,10 @@ struct Gpu::Impl {
         return i + (y - float(i) >= 0.5f);
     }
 
-    // What every fragment of a draw reads from the registers, decoded once by prepare_fragments().
-    struct FragState {
-        uint32_t main = 0;
-        uint32_t units_needed = 0;  // texture units a combiner stage reads (bit n = unit n)
-        bool alpha_test = false;
-        uint32_t alpha_func = 0, alpha_ref = 0;
-        bool has_depth = false, depth_test = false, depth_write = false, has_stencil_buf = false, stencil_on = false;
-        uint32_t depth_func = 0, dmax = 0;
-        uint32_t stencil_func = 0, stencil_ref = 0, stencil_wmask = 0, stencil_in_mask = 0, stencil_fail = 0, stencil_zfail = 0, stencil_zpass = 0;
-        bool color_write = false, blend = false;
-        uint32_t logic_op = 0, color_mask = 0;  // colour mask: bit n = channel n (r, g, b, a)
-        uint32_t eq_rgb = 0, eq_a = 0, fsrc_rgb = 0, fdst_rgb = 0, fsrc_a = 0, fdst_a = 0;
-        int blend_color[4] = {};
-    } fs_;
+
 
     void decode_fragment_state() {
-        FragState& f = fs_;
+        FragState& f = ps_.fs;
         f = FragState{};
         f.main = g.regs_[R_TEX_MAIN];
         const uint32_t at_reg = g.regs_[R_OM + 4];
@@ -1056,8 +1111,8 @@ struct Gpu::Impl {
         f.eq_rgb = bits(ab, 0, 3), f.eq_a = bits(ab, 8, 3), f.fsrc_rgb = bits(ab, 16, 4), f.fdst_rgb = bits(ab, 20, 4), f.fsrc_a = bits(ab, 24, 4), f.fdst_a = bits(ab, 28, 4);
         f.blend_color[0] = int(bc & 0xFF), f.blend_color[1] = int(bc >> 8 & 0xFF), f.blend_color[2] = int(bc >> 16 & 0xFF), f.blend_color[3] = int(bc >> 24);
         // the units the combiner stages read (a stage's colour and alpha inputs: selector 3, 4, 5 are the units)
-        for (uint32_t s = 0; s < tev_count_; s++) {
-            const TevStage& st = stages_[s];
+        for (uint32_t s = 0; s < ps_.tev_count; s++) {
+            const TevStage& st = ps_.stages[s];
             if (st.pass) continue;
             for (int k = 0; k < 3; k++) {
                 if ((st.cuse >> k & 1) && st.csrc[k] >= 3 && st.csrc[k] <= 5) f.units_needed |= 1u << (st.csrc[k] - 3);
@@ -1068,8 +1123,8 @@ struct Gpu::Impl {
     }
 
     // The stencil and depth tests of one fragment, with their effects on the buffers; false when the fragment is rejected (and counted).
-    bool depth_stencil(size_t i, uint32_t new_depth, FragLocal& L) {
-        const FragState& f = fs_;
+    bool depth_stencil(const PixelState& P, size_t i, uint32_t new_depth, FragLocal& L) {
+        const FragState& f = P.fs;
         uint8_t old_stencil = f.has_stencil_buf ? t.stencil[i] : 0;
         auto stencil_apply = [&](uint32_t action) {
             uint32_t r = old_stencil;
@@ -1108,13 +1163,13 @@ struct Gpu::Impl {
 
     // Alpha test, then stencil and depth, then the colour write. The depth and stencil tests do not read the fragment's colour, so without an alpha test
     // (which comes first and does) they run before the textures are sampled and the combiners run: a rejected fragment costs almost nothing.
-    void fragment(uint32_t x, uint32_t y, float depth, const float* at, FragLocal& L) {
-        if (fragment_mode_ != 0) return;  // counted as not implemented by finish_fragments
-        const FragState& f = fs_;
+    void fragment(const PixelState& P, uint32_t x, uint32_t y, float depth, const float* at, FragLocal& L) {
+        if (P.fragment_mode != 0) return;  // counted as not implemented by finish_fragments
+        const FragState& f = P.fs;
         const size_t i = size_t(y) * t.w + x;
         const uint32_t new_depth = uint32_t(depth * float(f.dmax));
         if (!f.alpha_test) {
-            if (!depth_stencil(i, new_depth, L)) return;
+            if (!depth_stencil(P, i, new_depth, L)) return;
             if (!f.color_write) {
                 L.fate.no_color_write++;
                 return;
@@ -1123,32 +1178,32 @@ struct Gpu::Impl {
         Color4 tex[4];
         for (uint32_t u = 0; u < 3; u++) {
             if (!(f.units_needed >> u & 1)) continue;
-            const uint32_t coord = units_[u].coord;
+            const uint32_t coord = P.units[u].coord;
             const float uu = coord == 0 ? at[S_TC0] : coord == 1 ? at[S_TC1] : at[S_TC2], vv = coord == 0 ? at[S_TC0 + 1] : coord == 1 ? at[S_TC1 + 1] : at[S_TC2 + 1];
-            tex[u] = sample(units_[u], uu, vv, L);
+            tex[u] = sample(P, P.units[u], uu, vv, L);
         }
         const Color4 primary{to_byte(at[S_COLOR]), to_byte(at[S_COLOR + 1]), to_byte(at[S_COLOR + 2]), to_byte(at[S_COLOR + 3])};
-        Color4 out = tev(tex, primary);
+        Color4 out = tev(P, tex, primary);
         if (f.alpha_test) {
             if (!compare(f.alpha_func, uint32_t(out.a), f.alpha_ref)) {
                 L.fate.alpha++;
                 return;
             }
-            if (!depth_stencil(i, new_depth, L)) return;
+            if (!depth_stencil(P, i, new_depth, L)) return;
             if (!f.color_write) {
                 L.fate.no_color_write++;
                 return;
             }
         }
-        if (fog_.mode) {  // after the alpha test, which only reads alpha: fog leaves alpha alone
-            const int fg = fog_factor(depth);
-            out.r = (out.r * fg + fog_.color[0] * (255 - fg) + 127) / 255;
-            out.g = (out.g * fg + fog_.color[1] * (255 - fg) + 127) / 255;
-            out.b = (out.b * fg + fog_.color[2] * (255 - fg) + 127) / 255;
+        if (P.fog.mode) {  // after the alpha test, which only reads alpha: fog leaves alpha alone
+            const int fg = fog_factor(P, depth);
+            out.r = (out.r * fg + P.fog.color[0] * (255 - fg) + 127) / 255;
+            out.g = (out.g * fg + P.fog.color[1] * (255 - fg) + 127) / 255;
+            out.b = (out.b * fg + P.fog.color[2] * (255 - fg) + 127) / 255;
         }
         const Rgba d = t.color[i];
         const Color4 dst{d.r, d.g, d.b, d.a};
-        const Color4 res = f.blend ? blend(out, dst) : logic_op(out, dst, f.logic_op);
+        const Color4 res = f.blend ? blend(P, out, dst) : logic_op(out, dst, f.logic_op);
         Rgba o = d;
         if (f.color_mask & 1) o.r = uint8_t(res.r);
         if (f.color_mask & 2) o.g = uint8_t(res.g);
@@ -1187,8 +1242,8 @@ struct Gpu::Impl {
 
     static int channel(const Color4& c, int ch) { return ch == 0 ? c.r : ch == 1 ? c.g : ch == 2 ? c.b : c.a; }
 
-    Color4 blend(const Color4& s, const Color4& d) const {
-        const FragState& f = fs_;
+    Color4 blend(const PixelState& P, const Color4& s, const Color4& d) const {
+        const FragState& f = P.fs;
         auto factor = [&](uint32_t fn, int ch) -> int {
             switch (fn) {
                 case 0: return 0;
@@ -1268,13 +1323,13 @@ struct Gpu::Impl {
         }
     }
 
-    Color4 tev(const Color4* tex, const Color4& primary) const {
-        const uint32_t bufc = tev_buf_color_, upd = tev_update_;
+    Color4 tev(const PixelState& P, const Color4* tex, const Color4& primary) const {
+        const uint32_t bufc = P.tev_buf_color, upd = P.tev_update;
         Color4 out{}, buffer{}, next{int(bufc & 0xFF), int(bufc >> 8 & 0xFF), int(bufc >> 16 & 0xFF), int(bufc >> 24)};
         Color4 sel[16] = {};  // the combiner sources by selector; the lighting colours and the unused numbers read as zero
         sel[0] = primary, sel[3] = tex[0], sel[4] = tex[1], sel[5] = tex[2], sel[6] = tex[3];
-        for (uint32_t s = 0; s < tev_count_; s++) {  // the stages after the last real one leave the result alone
-            const TevStage& st = stages_[s];
+        for (uint32_t s = 0; s < P.tev_count; s++) {  // the stages after the last real one leave the result alone
+            const TevStage& st = P.stages[s];
             if (!st.pass) {
                 sel[13] = buffer, sel[14] = Color4{st.constant[0], st.constant[1], st.constant[2], st.constant[3]}, sel[15] = out;
                 int cin[3][3] = {}, ain[3] = {};
@@ -1365,7 +1420,10 @@ struct Gpu::Impl {
         }
         std::vector<Attrs> uniq;
         std::vector<uint32_t> slot;
-        if (!run_vertices(idx, uniq, slot)) {
+        const auto t_vs = std::chrono::steady_clock::now();
+        const bool vs_ok = run_vertices(idx, uniq, slot);
+        st.vertex_ns += since(t_vs);
+        if (!vs_ok) {
             st.draws_bad_buffer++;
             return;
         }
@@ -1394,7 +1452,7 @@ struct Gpu::Impl {
             for (const Attrs& a : uniq) verts.push_back(to_vertex(a.data()));
             for (const uint32_t k : slot) submit(as, verts[k]);
         }
-        flush_triangles();
+        queue_draw(verbose);
     }
 };
 
