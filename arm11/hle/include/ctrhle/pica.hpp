@@ -64,6 +64,9 @@ struct Stats {
     uint64_t fills = 0, display_transfers = 0, texture_copies = 0;
     uint64_t texture_reads = 0;
     uint64_t draw_ns = 0, blit_ns = 0;  // wall time spent in draws (vertices to fragments) and in fills, transfers and copies
+    // where the time in draws went: loading and storing render targets, vertex shading, pixels shaded on several threads / on one (the rest of draw_ns is
+    // vertex input, primitive assembly, clipping and triangle setup, on the calling thread)
+    uint64_t target_ns = 0, vertex_ns = 0, pixels_parallel_ns = 0, pixels_serial_ns = 0;
     // Where draws, triangles and fragments went (a debugging aid: each draw, triangle and fragment is counted under exactly one reason).
     // draws = draws_empty + draws_no_target + draws_bad_buffer + draws_assembled; triangles_in = tri_nonfinite + tri_clip_dropped + tri_degenerate + tri_culled +
     // tri_outside + tri_no_coverage + triangles_with_pixels (= `triangles` minus the culled and degenerate ones); `fragments` = the pixels inside a drawn triangle.
@@ -96,6 +99,10 @@ public:
     void memory_fill(const MemoryFill& f);
     void display_transfer(const DisplayTransfer& t);
     void texture_copy(const TextureCopy& t);
+    // Threads besides the calling one that shade the pixels of a draw (tiles of the target); 0 shades on the calling thread. The image does not depend
+    // on the number. Default: the cores of the host up to 8, less one.
+    void set_worker_threads(unsigned n);
+    unsigned worker_threads() const;
     // Runs the command list at `paddr` of `bytes` bytes.
     void process_command_list(uint32_t paddr, uint32_t bytes);
 

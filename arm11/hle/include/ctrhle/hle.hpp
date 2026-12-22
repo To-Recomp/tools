@@ -212,6 +212,10 @@ public:
     void log_draws(uint32_t n);
     // Saves the render target as a PNG after every logged draw that wrote pixels (set before the run).
     void set_gpu_dump_dir(const std::string& dir);
+    // Worker threads of the GPU model besides the one that submits a command list (see pica::Gpu::set_worker_threads); set before the run.
+    void set_gpu_threads(unsigned n);
+    // How many GX display transfers the title has issued so far: its frames, whatever the speed of the model (a title sends one per screen it draws).
+    uint64_t display_transfers() const;
     // One line of GPU statistics, with the features a draw asked for that the model does not implement.
     std::string gpu_summary();
     std::string dsp_summary();

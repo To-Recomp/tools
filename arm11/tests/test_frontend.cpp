@@ -41,6 +41,50 @@ void test_script() {
     CHECK_EQ(big.at(0.5).circle_y, -ctrhle::kCirclePadMax);
 }
 
+void test_script_text() {
+    InputScript s;
+    std::string why;
+    CHECK(s.parse("# a walk\npress A 1 0.5   # tap\nstick 100 -50 2 1\n\ntouch 10 20 3 1\npress start 5 0.1 every 2 until 9\n", why));
+    CHECK_EQ(s.at(1.0).buttons, key_bit("A"));
+    CHECK_EQ(s.at(2.5).circle_x, 100);
+    CHECK_EQ(s.at(2.5).circle_y, -50);
+    CHECK(s.at(3.5).touching && s.at(3.5).touch_x == 10 && s.at(3.5).touch_y == 20);
+    // repeats at 5, 7, 9 (the start is before or at END), none at 11
+    CHECK_EQ(s.at(5.05).buttons, key_bit("START"));
+    CHECK_EQ(s.at(6.0).buttons, 0u);
+    CHECK_EQ(s.at(7.05).buttons, key_bit("START"));
+    CHECK_EQ(s.at(9.05).buttons, key_bit("START"));
+    CHECK_EQ(s.at(11.05).buttons, 0u);
+    CHECK_EQ(s.end(), 9.1);
+    // frames: the title's own count, whatever the wall clock says
+    InputScript f;
+    CHECK(f.parse("press A 100f 5f every 50f until 200f\nstick 10 20 1 1\n", why));
+    CHECK_EQ(f.at(0, 99).buttons, 0u);
+    CHECK_EQ(f.at(1000, 100).buttons, key_bit("A"));  // seconds do not matter to an event in frames
+    CHECK_EQ(f.at(0, 104).buttons, key_bit("A"));
+    CHECK_EQ(f.at(0, 105).buttons, 0u);
+    CHECK_EQ(f.at(0, 150).buttons, key_bit("A"));
+    CHECK_EQ(f.at(0, 200).buttons, key_bit("A"));
+    CHECK_EQ(f.at(0, 250).buttons, 0u);
+    CHECK_EQ(f.at(1.5, 5000).circle_x, 10);  // and frames do not matter to one in seconds
+    CHECK_EQ(f.end(), 2.0);
+    CHECK_EQ(f.end_frames(), uint64_t(205));
+    CHECK(!f.parse("press A 100f 5\n", why) && why.find("both") != std::string::npos);
+    CHECK(!f.parse("press A 1 1 every 5f until 9\n", why));
+    // a malformed line keeps nothing of the text and names the line
+    InputScript bad;
+    CHECK(bad.parse("press A 1 1\n", why));
+    CHECK(!bad.parse("press A 2 1\nstick 1 2 3\n", why));
+    CHECK(why.find("line 2") == 0);
+    CHECK_EQ(bad.end(), 2.0);
+    CHECK(!bad.parse("press Q 1 1\n", why) && why.find("unknown key") != std::string::npos);
+    CHECK(!bad.parse("jump 1 1\n", why));
+    CHECK(!bad.parse("press A x 1\n", why));
+    CHECK(!bad.parse("press A 1 1 every 0 until 5\n", why));
+    CHECK(!bad.parse("press A 1 1 every 1\n", why));
+    CHECK(!bad.parse("press A -1 1\n", why));
+}
+
 void test_layout() {
     // exactly two stacked screens: scale 1, the bottom one centred under the top one
     ScreenLayout l = ScreenLayout::fit(400, 480);
@@ -118,6 +162,7 @@ void test_controller() {
 
 int main() {
     test_script();
+    test_script_text();
     test_layout();
     test_controller();
     return check_result();

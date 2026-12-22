@@ -2,6 +2,7 @@
 // Service classes that others reach into, and small helpers shared by the service files.
 #pragma once
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstring>
 #include <deque>
@@ -85,6 +86,8 @@ public:
     void log_draws(uint32_t n) { gpu_->log_draws(n); }
     void set_gpu_dump_dir(const std::string& d) { gpu_->set_dump_dir(d); }
     uint64_t frames() const { return frames_; }
+    // GX DisplayTransfer commands the title has issued (a frame of its own: what scripted input counts in frames).
+    uint64_t transfers() const { return transfers_.load(std::memory_order_relaxed); }
 
     static constexpr uint32_t kMaxClients = 4;
     enum Interrupt : uint8_t { PSC0 = 0, PSC1 = 1, PDC0 = 2, PDC1 = 3, PPF = 4, P3D = 5, DMA = 6 };
@@ -96,6 +99,7 @@ private:
     uint32_t events_[kMaxClients] = {};
     bool right_ = false;
     uint64_t gx_commands_ = 0, frames_ = 0;
+    std::atomic<uint64_t> transfers_{0};
     std::map<uint32_t, uint32_t> regs_;  // GPU registers written through WriteHWRegs, read back by ReadHWRegs
     uint32_t fb_seen_[2][3] = {};
     uint32_t fb_logged_ = 0;

@@ -89,8 +89,10 @@ std::string Gsp::gpu_summary() const {
                   (unsigned long long)s.frag_written_transparent);
     r += b;
     {
-        char t[96];
-        std::snprintf(t, sizeof t, "; time in draws %.1f s, in fills/transfers/copies %.1f s", double(s.draw_ns) / 1e9, double(s.blit_ns) / 1e9);
+        char t[320];
+        std::snprintf(t, sizeof t, "; time in draws %.1f s (render targets %.1f, vertex shading %.1f, pixels %.1f on several threads + %.1f on one, the rest %.1f), in fills/transfers/copies %.1f s",
+                      double(s.draw_ns) / 1e9, double(s.target_ns) / 1e9, double(s.vertex_ns) / 1e9, double(s.pixels_parallel_ns) / 1e9, double(s.pixels_serial_ns) / 1e9,
+                      double(s.draw_ns - std::min(s.draw_ns, s.target_ns + s.vertex_ns + s.pixels_parallel_ns + s.pixels_serial_ns)) / 1e9, double(s.blit_ns) / 1e9);
         r += t;
     }
     for (const auto& u : s.unsupported) r += "; not implemented: " + u.first + " x" + std::to_string(u.second);
@@ -186,6 +188,7 @@ void Gsp::gx_command(uint32_t client, const uint32_t* w) {
             }
             break;
         case 3: {  // DisplayTransfer
+            transfers_.fetch_add(1, std::memory_order_relaxed);
             if (log) hle_->logf("hle: gx DisplayTransfer src 0x%08x dst 0x%08x in dim 0x%08x out dim 0x%08x flags 0x%08x", w[1], w[2], w[3], w[4], w[5]);
             if (v2p(w[1], a) && v2p(w[2], b))
                 gpu_->display_transfer(pica::DisplayTransfer{a, b, w[3] & 0xFFFF, w[3] >> 16, w[4] & 0xFFFF, w[4] >> 16, w[5]});

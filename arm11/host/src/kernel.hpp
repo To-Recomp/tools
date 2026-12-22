@@ -157,6 +157,8 @@ public:
     void set_aac_tap(std::function<void(const uint8_t*, uint32_t)> tap) { hle_->set_aac_tap(std::move(tap)); }
     void log_draws(uint32_t n) { hle_->log_draws(n); }
     void set_gpu_dump_dir(const std::string& d) { hle_->set_gpu_dump_dir(d); }
+    void set_gpu_threads(unsigned n) { hle_->set_gpu_threads(n); }
+    uint64_t display_transfers() const { return hle_->display_transfers(); }
 
 private:
     arm11rt::System& sys_;

@@ -3,13 +3,16 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
+#include <sstream>
 
 namespace arm11host {
 
-ctrhle::Input InputScript::at(double t) const {
+ctrhle::Input InputScript::at(double seconds, uint64_t frames) const {
     ctrhle::Input in;
     double stick_at = -1, touch_at = -1;
     for (const Event& e : events_) {
+        const double t = e.frames ? double(frames) : seconds;
         if (t < e.at || t >= e.at + e.duration) continue;
         switch (e.kind) {
             case Kind::Key: in.buttons |= e.bit; break;
@@ -24,10 +27,85 @@ ctrhle::Input InputScript::at(double t) const {
     return in;
 }
 
+bool InputScript::parse(const std::string& text, std::string& error) {
+    const size_t keep = events_.size();
+    std::istringstream in(text);
+    std::string line;
+    int no = 0;
+    auto fail = [&](const std::string& why) {
+        events_.resize(keep);
+        error = "line " + std::to_string(no) + ": " + why;
+        return false;
+    };
+    auto number = [](const std::string& w, double& v) {
+        char* end = nullptr;
+        v = std::strtod(w.c_str(), &end);
+        return !w.empty() && end == w.c_str() + w.size() && std::isfinite(v);
+    };
+    // a time: seconds, or frames with a trailing f
+    auto time = [&](const std::string& w, double& v, bool& frames) {
+        frames = !w.empty() && w.back() == 'f';
+        return number(frames ? w.substr(0, w.size() - 1) : w, v);
+    };
+    while (std::getline(in, line)) {
+        no++;
+        if (const size_t hash = line.find('#'); hash != std::string::npos) line.resize(hash);
+        std::istringstream ls(line);
+        std::vector<std::string> w;
+        for (std::string t; ls >> t;) w.push_back(t);
+        if (w.empty()) continue;
+        const std::string& cmd = w[0];
+        size_t nargs;  // words after the command that belong to the event itself
+        if (cmd == "press") nargs = 3;
+        else if (cmd == "stick" || cmd == "touch") nargs = 4;
+        else return fail("unknown command '" + cmd + "'");
+        if (w.size() != 1 + nargs && w.size() != 1 + nargs + 4) return fail(cmd + " takes " + std::to_string(nargs) + " values, optionally followed by 'every PERIOD until END'");
+        double v[4] = {0, 0, 0, 0};
+        uint32_t bit = 0;
+        size_t first = 1;
+        if (cmd == "press") {
+            bit = ctrhle::key_bit(w[1]);
+            if (!bit) return fail("unknown key '" + w[1] + "'");
+            first = 2;
+        }
+        const size_t nums = nargs - (cmd == "press" ? 1 : 0), values = nums - 2;  // the numbers before AT and DURATION
+        for (size_t k = 0; k < values; k++)
+            if (!number(w[first + k], v[k])) return fail("'" + w[first + k] + "' is not a number");
+        double at = 0, dur = 0;
+        bool frames = false, dur_frames = false;
+        if (!time(w[first + values], at, frames) || !time(w[first + values + 1], dur, dur_frames)) return fail("the times must be numbers of seconds or frames (12f)");
+        if (frames != dur_frames) return fail("AT and DURATION must both be seconds or both frames");
+        if (at < 0 || dur < 0) return fail("negative time");
+        double period = 0, until = at;
+        if (w.size() > 1 + nargs) {
+            bool pf = false, uf = false;
+            if (w[1 + nargs] != "every" || w[3 + nargs] != "until") return fail("expected 'every PERIOD until END'");
+            if (!time(w[2 + nargs], period, pf) || !time(w[4 + nargs], until, uf)) return fail("'every PERIOD until END' needs numbers");
+            if (pf != frames || uf != frames) return fail("every and until must use the unit of AT");
+            if (period <= 0) return fail("the period must be positive");
+        }
+        for (double t = at; t <= until; t += period) {
+            if (cmd == "press") add_key(bit, t, dur, frames);
+            else if (cmd == "stick") add_stick(int(v[0]), int(v[1]), t, dur, frames);
+            else add_touch(int(v[0]), int(v[1]), t, dur, frames);
+            if (period == 0) break;
+        }
+    }
+    return true;
+}
+
 double InputScript::end() const {
     double end = 0;
-    for (const Event& e : events_) end = std::max(end, e.at + e.duration);
+    for (const Event& e : events_)
+        if (!e.frames) end = std::max(end, e.at + e.duration);
     return end;
+}
+
+uint64_t InputScript::end_frames() const {
+    double end = 0;
+    for (const Event& e : events_)
+        if (e.frames) end = std::max(end, e.at + e.duration);
+    return uint64_t(std::ceil(end));
 }
 
 ScreenLayout ScreenLayout::fit(float w, float h) {

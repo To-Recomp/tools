@@ -107,6 +107,17 @@ int main(int argc, char** argv) {
             rc = e2e::sh(exe, &out);
             CHECK_EQ(rc, 2);
             CHECK(has(out, "usage:"));
+            // --script: a good file runs, a bad line is refused with its number, a missing file is refused
+            std::ofstream(dir + "/good.txt") << "# input\npress A 1 0.1 every 1 until 3\nstick 10 20 1f 5f\n";
+            rc = run("--timeout 20 --script " + dir + "/good.txt", out);
+            CHECK_EQ(rc, 7);
+            std::ofstream(dir + "/bad.txt") << "press A 1 0.1\nhold A 2 1\n";
+            rc = run("--script " + dir + "/bad.txt", out);
+            CHECK_EQ(rc, 2);
+            CHECK(has(out, "line 2: unknown command 'hold'"));
+            rc = run("--script " + dir + "/none.txt", out);
+            CHECK_EQ(rc, 2);
+            CHECK(has(out, "cannot read the script"));
         } else if (name == "threads") {
             rc = run("--timeout 60", out);
             if (rc != 0) std::fprintf(stderr, "%s\n", out.c_str());
