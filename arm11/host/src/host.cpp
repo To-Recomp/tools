@@ -7,6 +7,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
+#include <sstream>
 #include <algorithm>
 #include <chrono>
 #include <memory>
@@ -39,6 +41,7 @@ void usage() {
         "  --timeout S  stop the process after S seconds (exit status 124)\n"
         "  --screenshot N FILE  N seconds after the start write both LCD framebuffers as FILE-top.png and FILE-bottom.png (repeatable)\n"
         "  --press KEY AT DURATION  hold a key (A B X Y L R ZL ZR START SELECT UP DOWN LEFT RIGHT) from AT seconds for DURATION seconds (repeatable)\n"
+        "  --script FILE  input script: lines `press KEY AT DURATION`, `stick X Y AT DURATION`, `touch X Y AT DURATION`, each optionally `every PERIOD until END`; `#` comments (repeatable, merged with the options above)\n"
         "  --stick X Y AT DURATION  hold the circle pad at X Y (-156..156, y up) from AT seconds for DURATION seconds (repeatable)\n"
         "  --touch X Y AT DURATION  touch the bottom screen at pixel X Y (0..319, 0..239) from AT seconds for DURATION seconds (repeatable)\n"
         "  --window [SCALE]     show both screens in a window (SDL3, if built with it) and take keyboard, game controller and mouse input (see arm11host/window.hpp); SCALE sizes it (default 2)\n"
@@ -112,6 +115,20 @@ int run(int argc, char** argv, const arm11rt::Program& program) {
             }
             script.add_key(bit, std::atof(argv[i + 2]), std::atof(argv[i + 3]));
             i += 3;
+        } else if (a == "--script" && i + 1 < argc) {
+            std::ifstream f(argv[i + 1]);
+            if (!f) {
+                std::fprintf(stderr, "3ds-run: cannot read the script %s\n", argv[i + 1]);
+                return 2;
+            }
+            std::stringstream text;
+            text << f.rdbuf();
+            std::string why;
+            if (!script.parse(text.str(), why)) {
+                std::fprintf(stderr, "3ds-run: %s: %s\n", argv[i + 1], why.c_str());
+                return 2;
+            }
+            i++;
         } else if (a == "--stick" && i + 4 < argc) {
             script.add_stick(std::atoi(argv[i + 1]), std::atoi(argv[i + 2]), std::atof(argv[i + 3]), std::atof(argv[i + 4]));
             i += 4;

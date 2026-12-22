@@ -589,6 +589,54 @@ struct Gpu::Impl {
     // the interpolated attributes the fragment pipeline reads: colour and the three texture coordinate pairs (no lighting, no projective textures yet)
     static constexpr int kFragmentAttrs[] = {S_COLOR, S_COLOR + 1, S_COLOR + 2, S_COLOR + 3, S_TC0, S_TC0 + 1, S_TC1, S_TC1 + 1, S_TC2, S_TC2 + 1};
 
+    // What the fragment stage of one thread collected; merged by the thread that drew the triangle.
+    struct FragLocal {
+        uint64_t covered = 0;  // pixels inside the triangle, each one a fragment (or one more "not implemented" note)
+        bool dirty = false;    // the render target was written
+        float lod_grad[3][4] = {};  // per texture coordinate set: du/dx, dv/dx, du/dy, dv/dy of the current fragment
+        struct Fate {
+            uint64_t scissor = 0, alpha = 0, stencil = 0, depth = 0, no_color_write = 0, written = 0, black = 0, transparent = 0;
+        } fate;
+        void merge(const FragLocal& o) {
+            covered += o.covered, dirty = dirty || o.dirty;
+            fate.scissor += o.fate.scissor, fate.alpha += o.fate.alpha, fate.stencil += o.fate.stencil, fate.depth += o.fate.depth;
+            fate.no_color_write += o.fate.no_color_write, fate.written += o.fate.written, fate.black += o.fate.black, fate.transparent += o.fate.transparent;
+        }
+    };
+
+    // What the pixel stage needs of a triangle that passed setup (a triangle that has pixels is shaded after the whole draw is assembled, see flush_triangles).
+    struct Tri {
+        ScreenVertex a, b, c;
+        int64_t x0, x1, y0, y1;                  // pixels the triangle may touch, clipped to the target and the scissor; x1 and y1 are excluded
+        int64_t bias0, bias1, bias2;             // fill rule
+        int64_t st0, st1, st2, rs0, rs1, rs2;    // edge function change per pixel to the right and per row down
+    };
+    std::vector<Tri> tris_;
+    // state of the draw every triangle shares, set by begin_triangles()
+    struct DrawRaster {
+        uint32_t smode = 0;
+        int64_t sx1 = 0, sy1 = 0, sx2 = 0, sy2 = 0;
+        float depth_scale = 0, depth_offset = 0;
+        bool wbuffer = false;
+    } dr_;
+
+    void begin_triangles() {
+        tris_.clear();
+        dr_.smode = bits(g.regs_[R_SCISSOR], 0, 2);
+        dr_.sx1 = bits(g.regs_[R_SCISSOR + 1], 0, 10), dr_.sy1 = bits(g.regs_[R_SCISSOR + 1], 16, 10);
+        dr_.sx2 = bits(g.regs_[R_SCISSOR + 2], 0, 10), dr_.sy2 = bits(g.regs_[R_SCISSOR + 2], 16, 10);
+        dr_.depth_scale = f24_to_f32(g.regs_[R_VP_DEPTH_RANGE]), dr_.depth_offset = f24_to_f32(g.regs_[R_VP_DEPTH_NEAR]);
+        dr_.wbuffer = bits(g.regs_[R_DEPTHMAP], 0, 1) == 0;
+        // the level of detail needs the coordinate gradients; they are worked out only when some enabled unit's result depends on it
+        lod_needed_ = false;
+        for (uint32_t i = 0; i < 3; i++) {
+            if (!(g.regs_[R_TEX_MAIN] >> i & 1)) continue;
+            const uint32_t cfg = i == 0 ? R_TEX0 : i == 1 ? R_TEX1 : R_TEX2;
+            lod_needed_ = lod_needed_ || bits(g.regs_[cfg + 2], 1, 1) != bits(g.regs_[cfg + 2], 2, 1) || bits(g.regs_[cfg + 3], 16, 4) != 0;
+        }
+    }
+
+    // Triangle setup: culling, bounding box, fill rule. The pixels come later (flush_triangles).
     void raster(ScreenVertex a, ScreenVertex b, ScreenVertex c) {
         const uint32_t cull = bits(g.regs_[R_CULL], 0, 2);
         int64_t area = edge(a, b, c.x, c.y);
@@ -614,135 +662,152 @@ struct Gpu::Impl {
         const int64_t minx = std::min({a.x, b.x, c.x}) >> 4, maxx = (std::max({a.x, b.x, c.x}) + 15) >> 4;
         const int64_t miny = std::min({a.y, b.y, c.y}) >> 4, maxy = (std::max({a.y, b.y, c.y}) + 15) >> 4;
         int64_t x0 = std::max<int64_t>(minx, 0), x1 = std::min<int64_t>(maxx, t.w), y0 = std::max<int64_t>(miny, 0), y1 = std::min<int64_t>(maxy, t.h);
-        const uint32_t smode = bits(g.regs_[R_SCISSOR], 0, 2);
-        const int64_t sx1 = bits(g.regs_[R_SCISSOR + 1], 0, 10), sy1 = bits(g.regs_[R_SCISSOR + 1], 16, 10), sx2 = bits(g.regs_[R_SCISSOR + 2], 0, 10),
-                      sy2 = bits(g.regs_[R_SCISSOR + 2], 16, 10);
-        if (smode == 3) x0 = std::max(x0, sx1), x1 = std::min(x1, sx2 + 1), y0 = std::max(y0, sy1), y1 = std::min(y1, sy2 + 1);
+        if (dr_.smode == 3) x0 = std::max(x0, dr_.sx1), x1 = std::min(x1, dr_.sx2 + 1), y0 = std::max(y0, dr_.sy1), y1 = std::min(y1, dr_.sy2 + 1);
         if (x0 >= x1 || y0 >= y1) {
             g.stats_.tri_outside++;
             return;
         }
-        const int64_t bias0 = top_left(b, c) ? 0 : -1, bias1 = top_left(c, a) ? 0 : -1, bias2 = top_left(a, b) ? 0 : -1;
-        const float depth_scale = f24_to_f32(g.regs_[R_VP_DEPTH_RANGE]), depth_offset = f24_to_f32(g.regs_[R_VP_DEPTH_NEAR]);
-        const bool wbuffer = bits(g.regs_[R_DEPTHMAP], 0, 1) == 0;
-        // the level of detail needs the coordinate gradients; they are worked out only when some enabled unit's result depends on it
-        fragments_prepared_ = false;
-        lod_needed_ = false;
-        for (uint32_t i = 0; i < 3; i++) {
-            if (!(g.regs_[R_TEX_MAIN] >> i & 1)) continue;
-            const uint32_t cfg = i == 0 ? R_TEX0 : i == 1 ? R_TEX1 : R_TEX2;
-            lod_needed_ = lod_needed_ || bits(g.regs_[cfg + 2], 1, 1) != bits(g.regs_[cfg + 2], 2, 1) || bits(g.regs_[cfg + 3], 16, 4) != 0;
+        Tri T;
+        T.x0 = x0, T.x1 = x1, T.y0 = y0, T.y1 = y1;
+        T.bias0 = top_left(b, c) ? 0 : -1, T.bias1 = top_left(c, a) ? 0 : -1, T.bias2 = top_left(a, b) ? 0 : -1;
+        T.st0 = -(c.y - b.y) * 16, T.st1 = -(a.y - c.y) * 16, T.st2 = -(b.y - a.y) * 16;
+        T.rs0 = (c.x - b.x) * 16, T.rs1 = (a.x - c.x) * 16, T.rs2 = (b.x - a.x) * 16;
+        T.a = a, T.b = b, T.c = c;
+        tris_.push_back(T);
+    }
+
+    // The interpolated attributes the fragment stage reads at the pixel centre whose edge function values are f0..f2.
+    void interpolate(const Tri& T, float f0, float f1, float f2, float* at) const {
+        const float iw = f0 * T.a.inv_w + f1 * T.b.inv_w + f2 * T.c.inv_w;
+        const float rw = iw == 0 ? 0.0f : 1.0f / iw;
+        for (int k = 0; k < attr_count_; k++) {
+            const int i = attr_list_[k];
+            at[i] = (T.a.a[i] * f0 + T.b.a[i] * f1 + T.c.a[i] * f2) * rw;
         }
-        // the interpolated attributes at the centre of the pixel whose edge function values are f0..f2 (only those the fragment stage reads)
-        auto interpolate = [&](float f0, float f1, float f2, float* at) {
-            const float iw = f0 * a.inv_w + f1 * b.inv_w + f2 * c.inv_w;
-            const float rw = iw == 0 ? 0.0f : 1.0f / iw;
-            for (int k = 0; k < attr_count_; k++) {
-                const int i = attr_list_[k];
-                at[i] = (a.a[i] * f0 + b.a[i] * f1 + c.a[i] * f2) * rw;
-            }
-        };
-        // Edge function values change by a constant per pixel step and per row step (28.4 fixed point, 16 units per pixel), so each row is
-        // walked from the first covered pixel to the last: [kmin, kmax] of the n pixels from x0 where all three are >= 0.
-        const int64_t n = x1 - x0;
-        const int64_t st0 = -(c.y - b.y) * 16, st1 = -(a.y - c.y) * 16, st2 = -(b.y - a.y) * 16;  // per pixel to the right
-        const int64_t rs0 = (c.x - b.x) * 16, rs1 = (a.x - c.x) * 16, rs2 = (b.x - a.x) * 16;      // per row down
-        auto clip_span = [](int64_t e, int64_t step, int64_t& kmin, int64_t& kmax) {
-            if (step == 0) return e >= 0;
-            if (step > 0) {
-                if (e < 0) kmin = std::max(kmin, (-e + step - 1) / step);
-            } else {
-                if (e < 0) return false;
-                kmax = std::min(kmax, e / -step);
-            }
-            return true;
-        };
-        // the pixels of the rows [ya, yb): what the fragment stage needs per pixel is worked out here
-        auto shade = [&](int64_t ya, int64_t yb, FragLocal& L) {
-            const int64_t px0 = x0 * 16 + 8;
-            for (int64_t y = ya; y < yb; y++) {
-                const int64_t py = y * 16 + 8;
-                const int64_t e0 = edge(b, c, px0, py) + bias0, e1 = edge(c, a, px0, py) + bias1, e2 = edge(a, b, px0, py) + bias2;
-                int64_t kmin = 0, kmax = n - 1;
-                if (!clip_span(e0, st0, kmin, kmax) || !clip_span(e1, st1, kmin, kmax) || !clip_span(e2, st2, kmin, kmax) || kmin > kmax) continue;
-                int64_t w0 = e0 + st0 * kmin, w1 = e1 + st1 * kmin, w2 = e2 + st2 * kmin;
-                for (int64_t x = x0 + kmin; x <= x0 + kmax; x++, w0 += st0, w1 += st1, w2 += st2) {
-                    if (smode == 1 && x >= sx1 && x <= sx2 && y >= sy1 && y <= sy2) {
-                        L.covered++;
-                        L.fate.scissor++;
-                        continue;
-                    }
-                    const float f0 = float(w0), f1 = float(w1), f2 = float(w2), sum = f0 + f1 + f2;
-                    if (sum <= 0) continue;
-                    const float iw = f0 * a.inv_w + f1 * b.inv_w + f2 * c.inv_w;
-                    if (iw == 0) continue;
-                    if (!fragments_prepared_) prepare_fragments();
-                    const float rw = 1.0f / iw;
-                    float z = (a.z * f0 + b.z * f1 + c.z * f2) / sum * depth_scale + depth_offset;
-                    if (wbuffer) z *= rw * sum;
-                    z = z < 0 ? 0 : z > 1 ? 1 : z;
-                    float at[S_COUNT];
-                    for (int k = 0; k < attr_count_; k++) {
-                        const int i = attr_list_[k];
-                        at[i] = (a.a[i] * f0 + b.a[i] * f1 + c.a[i] * f2) * rw;
-                    }
-                    if (lod_needed_) {
-                        float ax[S_COUNT], ay[S_COUNT];
-                        interpolate(float(w0 + st0), float(w1 + st1), float(w2 + st2), ax);
-                        interpolate(float(w0 + rs0), float(w1 + rs1), float(w2 + rs2), ay);
-                        for (int k = 0; k < 3; k++) {
-                            const int tc = k == 0 ? S_TC0 : k == 1 ? S_TC1 : S_TC2;
-                            if (!tc_used_[k]) continue;
-                            L.lod_grad[k][0] = ax[tc] - at[tc], L.lod_grad[k][1] = ax[tc + 1] - at[tc + 1];
-                            L.lod_grad[k][2] = ay[tc] - at[tc], L.lod_grad[k][3] = ay[tc + 1] - at[tc + 1];
-                        }
-                    }
+    }
+
+    // Edge function values change by a constant per pixel step and per row step (28.4 fixed point, 16 units per pixel), so each row is
+    // walked from the first covered pixel to the last: [kmin, kmax] of the n pixels from x0 where all three are >= 0.
+    static bool clip_span(int64_t e, int64_t step, int64_t& kmin, int64_t& kmax) {
+        if (step == 0) return e >= 0;
+        if (step > 0) {
+            if (e < 0) kmin = std::max(kmin, (-e + step - 1) / step);
+        } else {
+            if (e < 0) return false;
+            kmax = std::min(kmax, e / -step);
+        }
+        return true;
+    }
+
+    // The pixels [xa, xb) x [ya, yb) of one triangle; what the fragment stage needs per pixel is worked out here. Every pixel depends on the
+    // triangle and the pixel alone, so the image does not depend on how the area is cut up.
+    void shade(const Tri& T, int64_t xa, int64_t xb, int64_t ya, int64_t yb, FragLocal& L) {
+        const ScreenVertex &a = T.a, &b = T.b, &c = T.c;
+        const int64_t n = xb - xa, px0 = xa * 16 + 8;
+        const int64_t st0 = T.st0, st1 = T.st1, st2 = T.st2, rs0 = T.rs0, rs1 = T.rs1, rs2 = T.rs2;
+        const uint32_t smode = dr_.smode;
+        const int64_t sx1 = dr_.sx1, sy1 = dr_.sy1, sx2 = dr_.sx2, sy2 = dr_.sy2;
+        for (int64_t y = ya; y < yb; y++) {
+            const int64_t py = y * 16 + 8;
+            const int64_t e0 = edge(b, c, px0, py) + T.bias0, e1 = edge(c, a, px0, py) + T.bias1, e2 = edge(a, b, px0, py) + T.bias2;
+            int64_t kmin = 0, kmax = n - 1;
+            if (!clip_span(e0, st0, kmin, kmax) || !clip_span(e1, st1, kmin, kmax) || !clip_span(e2, st2, kmin, kmax) || kmin > kmax) continue;
+            int64_t w0 = e0 + st0 * kmin, w1 = e1 + st1 * kmin, w2 = e2 + st2 * kmin;
+            for (int64_t x = xa + kmin; x <= xa + kmax; x++, w0 += st0, w1 += st1, w2 += st2) {
+                if (smode == 1 && x >= sx1 && x <= sx2 && y >= sy1 && y <= sy2) {
                     L.covered++;
-                    fragment(uint32_t(x), uint32_t(y), z, at, L);
+                    L.fate.scissor++;
+                    continue;
                 }
+                const float f0 = float(w0), f1 = float(w1), f2 = float(w2), sum = f0 + f1 + f2;
+                if (sum <= 0) continue;
+                const float iw = f0 * a.inv_w + f1 * b.inv_w + f2 * c.inv_w;
+                if (iw == 0) continue;
+                const float rw = 1.0f / iw;
+                float z = (a.z * f0 + b.z * f1 + c.z * f2) / sum * dr_.depth_scale + dr_.depth_offset;
+                if (dr_.wbuffer) z *= rw * sum;
+                z = z < 0 ? 0 : z > 1 ? 1 : z;
+                float at[S_COUNT];
+                for (int k = 0; k < attr_count_; k++) {
+                    const int i = attr_list_[k];
+                    at[i] = (a.a[i] * f0 + b.a[i] * f1 + c.a[i] * f2) * rw;
+                }
+                if (lod_needed_) {
+                    float ax[S_COUNT], ay[S_COUNT];
+                    interpolate(T, float(w0 + st0), float(w1 + st1), float(w2 + st2), ax);
+                    interpolate(T, float(w0 + rs0), float(w1 + rs1), float(w2 + rs2), ay);
+                    for (int k = 0; k < 3; k++) {
+                        const int tc = k == 0 ? S_TC0 : k == 1 ? S_TC1 : S_TC2;
+                        if (!tc_used_[k]) continue;
+                        L.lod_grad[k][0] = ax[tc] - at[tc], L.lod_grad[k][1] = ax[tc + 1] - at[tc + 1];
+                        L.lod_grad[k][2] = ay[tc] - at[tc], L.lod_grad[k][3] = ay[tc + 1] - at[tc + 1];
+                    }
+                }
+                L.covered++;
+                fragment(uint32_t(x), uint32_t(y), z, at, L);
             }
-        };
-        FragLocal total;
-        const int64_t rows = y1 - y0;
-        const bool large = rows * (x1 - x0) >= kParallelPixels && rows >= 2 * kBandRows;
-        if (large) {
-            if (!pool) {
-                const unsigned hw = std::thread::hardware_concurrency();
-                pool = std::make_unique<TaskPool>(hw > 2 ? std::min(hw, 4u) - 1 : 0);
-            }
-            if (!fragments_prepared_) prepare_fragments();  // the workers only read what it sets up
         }
-        if (large && pool->workers() > 0) {
-            const size_t bands = size_t((rows + kBandRows - 1) / kBandRows);
-            std::vector<FragLocal> locals(bands);
-            pool->run(bands, [&](size_t i) {
-                const int64_t ya = y0 + int64_t(i) * kBandRows;
-                shade(ya, std::min(ya + kBandRows, y1), locals[i]);
+    }
+
+    // Tiles of the target: the unit of parallel work. A pixel belongs to one tile and a tile is shaded by one thread, triangles in the order of
+    // the draw, so the image is the one a single thread makes.
+    static constexpr int64_t kTile = 32, kParallelArea = 6000;
+
+    // Shades the triangles collected since begin_triangles().
+    void flush_triangles() {
+        if (tris_.empty()) return;
+        prepare_fragments();
+        const size_t count = tris_.size();
+        std::unique_ptr<std::atomic<uint8_t>[]> hit(new std::atomic<uint8_t>[count]());
+        FragLocal total;
+        int64_t area = 0;
+        for (const Tri& T : tris_) area += (T.x1 - T.x0) * (T.y1 - T.y0);
+        if (area >= kParallelArea && count >= 2 && workers() > 0) {
+            const int64_t tiles_x = (t.w + kTile - 1) / kTile, tiles_y = (t.h + kTile - 1) / kTile;
+            std::vector<std::vector<uint32_t>> bins(size_t(tiles_x * tiles_y));
+            for (size_t i = 0; i < count; i++) {
+                const Tri& T = tris_[i];
+                for (int64_t ty = T.y0 / kTile; ty <= (T.y1 - 1) / kTile; ty++)
+                    for (int64_t tx = T.x0 / kTile; tx <= (T.x1 - 1) / kTile; tx++) bins[size_t(ty * tiles_x + tx)].push_back(uint32_t(i));
+            }
+            std::vector<uint32_t> work;
+            for (size_t i = 0; i < bins.size(); i++)
+                if (!bins[i].empty()) work.push_back(uint32_t(i));
+            std::vector<FragLocal> locals(work.size());
+            pool->run(work.size(), [&](size_t k) {
+                const int64_t tx = work[k] % tiles_x * kTile, ty = work[k] / tiles_x * kTile;
+                FragLocal& L = locals[k];
+                for (const uint32_t i : bins[work[k]]) {
+                    const Tri& T = tris_[i];
+                    const uint64_t before = L.covered;
+                    shade(T, std::max(T.x0, tx), std::min(T.x1, tx + kTile), std::max(T.y0, ty), std::min(T.y1, ty + kTile), L);
+                    if (L.covered != before) hit[i].store(1, std::memory_order_relaxed);
+                }
             });
             for (const FragLocal& L : locals) total.merge(L);
         } else {
-            shade(y0, y1, total);
+            for (size_t i = 0; i < count; i++) {
+                const Tri& T = tris_[i];
+                const uint64_t before = total.covered;
+                shade(T, T.x0, T.x1, T.y0, T.y1, total);
+                if (total.covered != before) hit[i].store(1, std::memory_order_relaxed);
+            }
         }
+        for (size_t i = 0; i < count; i++)
+            if (!hit[i].load(std::memory_order_relaxed)) g.stats_.tri_no_coverage++;
         if (total.covered) finish_fragments(total);
-        else g.stats_.tri_no_coverage++;
+        tris_.clear();
     }
 
-    static constexpr int64_t kParallelPixels = 8192, kBandRows = 8;
-
-    // What the fragment stage of one thread collected; merged by the thread that drew the triangle.
-    struct FragLocal {
-        uint64_t covered = 0;  // pixels inside the triangle, each one a fragment (or one more "not implemented" note)
-        bool dirty = false;    // the render target was written
-        float lod_grad[3][4] = {};  // per texture coordinate set: du/dx, dv/dx, du/dy, dv/dy of the current fragment
-        struct Fate {
-            uint64_t scissor = 0, alpha = 0, stencil = 0, depth = 0, no_color_write = 0, written = 0, black = 0, transparent = 0;
-        } fate;
-        void merge(const FragLocal& o) {
-            covered += o.covered, dirty = dirty || o.dirty;
-            fate.scissor += o.fate.scissor, fate.alpha += o.fate.alpha, fate.stencil += o.fate.stencil, fate.depth += o.fate.depth;
-            fate.no_color_write += o.fate.no_color_write, fate.written += o.fate.written, fate.black += o.fate.black, fate.transparent += o.fate.transparent;
-        }
-    };
+    unsigned workers() {
+        if (!pool && threads_ > 0) pool = std::make_unique<TaskPool>(threads_);
+        return pool ? pool->workers() : 0;
+    }
+    unsigned threads_ = default_threads();
+    static unsigned default_threads() {
+        const unsigned hw = std::thread::hardware_concurrency();
+        return hw > 2 ? std::min(hw, 8u) - 1 : 0;
+    }
 
     void finish_fragments(const FragLocal& L) {
         if (fragment_mode_ != 0) {
@@ -804,7 +869,6 @@ struct Gpu::Impl {
         float slope = 0, offset = 0;
         float value[128], diff[128];  // table entry and its difference to the next one
     } fog_;
-    bool fragments_prepared_ = false;
     uint32_t fragment_mode_ = 0;                // the operation mode register: 0 normal, otherwise shadow or gas (not implemented)
     std::vector<const char*> fragment_notes_;   // what every fragment of the triangle asks for and is not implemented
 
@@ -852,7 +916,6 @@ struct Gpu::Impl {
     }
 
     void prepare_fragments() {
-        fragments_prepared_ = true;
         const uint32_t main = g.regs_[R_TEX_MAIN];
         fragment_mode_ = bits(g.regs_[R_OM], 0, 2);
         fragment_notes_.clear();
@@ -929,7 +992,6 @@ struct Gpu::Impl {
     }
 
     void fragment(uint32_t x, uint32_t y, float depth, const float* at, FragLocal& L) {
-        if (!fragments_prepared_) prepare_fragments();
         if (fragment_mode_ != 0) return;  // counted as not implemented by finish_fragments
         const uint32_t main = g.regs_[R_TEX_MAIN];
         Color4 tex[4];
@@ -1201,6 +1263,7 @@ struct Gpu::Impl {
             st.draws_no_target++;
             return;
         }
+        begin_triangles();
         if (verbose) {
             char b[600];
             const uint32_t main = g.regs_[R_TEX_MAIN];
@@ -1265,6 +1328,7 @@ struct Gpu::Impl {
         } else {
             for (const Attrs& a : outs) submit(as, to_vertex(a.data()));
         }
+        flush_triangles();
     }
 };
 
@@ -1283,6 +1347,13 @@ void Gpu::note_unsupported(const char* what, uint64_t times) {
         log_(std::string("gpu: not implemented, ignored: ") + what);
     }
 }
+
+void Gpu::set_worker_threads(unsigned n) {
+    impl_->pool.reset();
+    impl_->threads_ = n;
+}
+
+unsigned Gpu::worker_threads() const { return impl_->threads_; }
 
 void Gpu::memory_changed(uint32_t paddr, uint32_t bytes) { impl_->invalidate(paddr, bytes); }
 

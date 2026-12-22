@@ -3,6 +3,7 @@
 // controller model that turns keys and sticks into one `ctrhle::Input`. A window (SDL) only translates its events into calls on these.
 #pragma once
 #include <cstdint>
+#include <string>
 #include <vector>
 
 #include "ctrhle/input.hpp"
@@ -16,6 +17,12 @@ public:
     void add_stick(int x, int y, double at, double duration) { events_.push_back({Kind::Stick, at, duration, 0, x, y}); }
     void add_touch(int x, int y, double at, double duration) { events_.push_back({Kind::Touch, at, duration, 0, x, y}); }
     bool empty() const { return events_.empty(); }
+    // Adds the lines of a script (the text of a `--script` file). One event per line, the same words as the command line options:
+    //   press KEY AT DURATION            stick X Y AT DURATION            touch X Y AT DURATION
+    // each optionally followed by `every PERIOD until END`: the event repeats at AT, AT + PERIOD, ... while the start is before END.
+    // `#` starts a comment; blank lines are ignored. Times are guest seconds since the start of the run. On a malformed line nothing of the
+    // text is kept and `error` says which ("line N: ...").
+    bool parse(const std::string& text, std::string& error);
     // The input held at time `t`: an event holds from `at` up to, not including, `at + duration`. Overlapping keys are OR-ed; of overlapping
     // sticks (or touches) the one that started last wins.
     ctrhle::Input at(double t) const;

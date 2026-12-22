@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Rasterizer benchmark (not a test): full-screen textured, fogged, blended quads on a 400x240 target, synthetic data only.
 //   bench_pica [draws] [scenario]   scenarios: 0 untextured, 1 ETC1 texture + modulate + blend + fog table (default), 2 as 1 with a level of detail (mag != min filter)
+//   bench_pica scene [scenes] [threads]   random game-like scenes (pica_scene.hpp: many small triangles with indexed vertices, up to three texture units, up to four
+//                                          combiner stages, blending, fog, depth and stencil); `threads` = worker threads (default: the renderer's)
 // Prints seconds, fragments and nanoseconds per fragment (all threads together: the wall time of the run divided by the fragments).
 #include <chrono>
 #include <cmath>
@@ -10,6 +12,7 @@
 #include <vector>
 
 #include "ctrhle/pica.hpp"
+#include "pica_scene.hpp"
 
 using namespace ctrhle::pica;
 
@@ -41,7 +44,34 @@ void cl(std::vector<uint32_t>& w, uint32_t id, std::initializer_list<uint32_t> v
 uint32_t mov(uint32_t d, uint32_t s) { return 0x13u << 26 | d << 21 | s << 12; }
 }  // namespace
 
+int scene_bench(int argc, char** argv) {
+    const int scenes = argc > 2 ? std::atoi(argv[2]) : 20;
+    pica_scene::SceneOptions o;
+    o.draws = 8;
+    o.triangles = 500;
+    double wall = 0;
+    uint64_t frags = 0, tris = 0, verts = 0, runs = 0;
+    for (int seed = 1; seed <= scenes; seed++) {
+        pica_scene::Mem pm;
+        Gpu g(pm, [](const std::string&) {});
+#ifndef PICA_NO_THREAD_API
+        if (argc > 3) g.set_worker_threads(unsigned(std::atoi(argv[3])));
+#endif
+        const std::vector<uint32_t> w = pica_scene::build(pm, uint64_t(seed), o);
+        pm.write(pica_scene::B + pica_scene::kList, w.data(), uint32_t(w.size() * 4));
+        const auto t0 = std::chrono::steady_clock::now();
+        g.process_command_list(pica_scene::B + pica_scene::kList, uint32_t(w.size() * 4));
+        wall += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        frags += g.stats().fragments, tris += g.stats().triangles, verts += g.stats().vertices, runs += g.stats().shader_invocations;
+    }
+    std::printf("%d scenes (%d draws each): %.3f s, %llu fragments, %llu triangles drawn, %llu vertices (%llu shader runs): %.1f ns per fragment, %.1f ms per draw\n", scenes, o.draws, wall,
+                (unsigned long long)frags, (unsigned long long)tris, (unsigned long long)verts, (unsigned long long)runs, wall * 1e9 / double(frags ? frags : 1),
+                wall * 1e3 / double(scenes * o.draws));
+    return 0;
+}
+
 int main(int argc, char** argv) {
+    if (argc > 1 && std::strcmp(argv[1], "scene") == 0) return scene_bench(argc, argv);
     const int draws = argc > 1 ? std::atoi(argv[1]) : 30;
     const int scenario = argc > 2 ? std::atoi(argv[2]) : 1;
     Mem m;

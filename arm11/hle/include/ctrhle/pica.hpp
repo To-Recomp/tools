@@ -96,6 +96,10 @@ public:
     void memory_fill(const MemoryFill& f);
     void display_transfer(const DisplayTransfer& t);
     void texture_copy(const TextureCopy& t);
+    // Threads besides the calling one that shade the pixels of a draw (tiles of the target); 0 shades on the calling thread. The image does not depend
+    // on the number. Default: the cores of the host up to 8, less one.
+    void set_worker_threads(unsigned n);
+    unsigned worker_threads() const;
     // Runs the command list at `paddr` of `bytes` bytes.
     void process_command_list(uint32_t paddr, uint32_t bytes);
 
