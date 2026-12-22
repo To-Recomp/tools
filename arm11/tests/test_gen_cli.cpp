@@ -33,7 +33,9 @@ void write_ncch(const std::string& path, bool no_crypto) {
 
 int main(int argc, char** argv) {
     if (argc < 5) return 2;
-    const std::string gen = argv[1], root = argv[2], cmake = argv[3];
+    // programs and folders with a space in their names (C:/Program Files/CMake/bin/cmake.exe) are quoted for the shell
+    const auto quoted = [](const char* p) { return "\"" + std::string(p) + "\""; };
+    const std::string gen = quoted(argv[1]), root = quoted(argv[2]), cmake = quoted(argv[3]);
     const std::string dir = e2e::make_temp_dir();
     CHECK(!dir.empty());
     write_ncch(dir + "/ok.cxi", true);
@@ -86,7 +88,7 @@ int main(int argc, char** argv) {
     for (const char* cand : {"/b/3ds-run", "/b/3ds-run.exe", "/b/Release/3ds-run.exe"})
         if (std::ifstream(dir + cand).good()) exe = dir + cand;
     CHECK(!exe.empty());
-    rc = e2e::sh(exe + " " + dir + "/ok.cxi", &out);
+    rc = e2e::sh("\"" + exe + "\" " + dir + "/ok.cxi", &out);
     CHECK_EQ(rc, 7);  // mov r0, #7; svc 3: ExitProcess(7)
     if (!std::getenv("ARM11_KEEP_E2E")) e2e::remove_all(dir);
     return check_result();
