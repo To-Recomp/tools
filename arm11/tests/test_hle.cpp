@@ -659,7 +659,7 @@ struct FsRig {
     std::unique_ptr<Rig> owned;
     std::shared_ptr<Session> srv_s, fs;
     std::vector<uint8_t> image;
-    FsRig() {
+    explicit FsRig(uint64_t save_size = 0) {
         dir = (fsys::temp_directory_path() / ("ctrhle-fs-" + std::to_string(::getpid()))).string();
         fsys::remove_all(dir);
         // image: NCCH at 0x100, RomFS at +0x2000 (0x1800 bytes), ExeFS at +0x1000 (header 0x200, `.code` at +0x0, 0x40 bytes)
@@ -681,6 +681,7 @@ struct FsRig {
         t.ncch.exefs_size = 0x400;
         t.exefs = {{".code", 0x20, 0x40, true}, {"icon", 0x100, 0x10, true}};
         t.save_dir = dir;
+        t.save_data_size = save_size;
         owned = std::make_unique<Rig>(t);
         rig = owned.get();
         srv_s = rig->srv();
@@ -855,6 +856,14 @@ void test_fs_save() {
 void test_fs_save_archive() {
     FsRig f;
     f.call(*f.fs, {0x08010002, 0x20, 0});
+    {  // the capacity is the ExHeader's save data size
+        FsRig small(0x4000);
+        small.call(*small.fs, {0x08010002, 0x20, 0});
+        small.call(*small.fs, {0x080F0180, 0x200, 4, 8, 5, 9, 1});
+        CHECK_EQ(small.call(*small.fs, {0x084500C2, 4, 1, 0, desc_static_buffer(0, 0), 0})[2], 0x4000u);
+        auto sa = small.call(*small.fs, {0x080C00C2, 4, 1, 0, desc_static_buffer(0, 0), 0});
+        CHECK_EQ(small.call(*small.fs, {0x08120080, sa[2], sa[3]})[2], 0x4000u);
+    }
     // FormatThisUserSaveData (block size 0x200, 4 directories, 8 files, buckets 5 and 9, duplicate data) creates the archive as well
     CHECK_EQ(f.call(*f.fs, {0x084500C2, 4, 1, 0, desc_static_buffer(0, 0), 0})[1], res::FsNotFormatted);
     CHECK_EQ(f.call(*f.fs, {0x080F0180, 0x200, 4, 8, 5, 9, 1})[1], 0u);

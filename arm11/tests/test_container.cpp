@@ -62,6 +62,7 @@ int main() {
         CHECK_EQ(x.exheader.data.address, uint32_t(0x104000));
         CHECK_EQ(x.exheader.data.size, uint32_t(0x1800));
         CHECK_EQ(x.exheader.bss_size, uint32_t(0x2345));
+        CHECK_EQ(x.exheader.save_data_size, uint64_t(0x80000));
         CHECK_EQ(x.exefs.size(), size_t(2));
         CHECK_EQ(x.exefs[0].name, std::string(".code"));
         CHECK_EQ(x.exefs[1].name, std::string("icon"));

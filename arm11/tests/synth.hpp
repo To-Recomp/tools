@@ -33,6 +33,7 @@ struct Spec {
     std::string title = "SYNTH";
     std::string product = "CTR-P-TEST";
     uint64_t program_id = 0x0004000000012300ull;
+    uint64_t save_data_size = 0x80000;     // SCI save data size (ExHeader +0x1C0)
     bool corrupt_code_hash = false;
 };
 
@@ -94,6 +95,7 @@ inline std::vector<uint8_t> build_ncch(const Spec& s) {
     put32(n, exheader_at + 0x34, data_pages);
     put32(n, exheader_at + 0x38, uint32_t(s.data.size()));
     put32(n, exheader_at + 0x3C, s.bss);
+    put64(n, exheader_at + 0x1C0, s.save_data_size);
     put64(n, exheader_at + 0x200, s.program_id);
     // NCCH header
     std::memcpy(&n[0x100], "NCCH", 4);

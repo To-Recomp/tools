@@ -11,6 +11,7 @@
 #include <sstream>
 #include <algorithm>
 #include <chrono>
+#include <deque>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -43,6 +44,7 @@ void usage() {
         "  --timeout S  stop the process after S seconds (exit status 124)\n"
         "  --screenshot N FILE  N seconds after the start write both LCD framebuffers as FILE-top.png and FILE-bottom.png (repeatable)\n"
         "  --press KEY AT DURATION  hold a key (A B X Y L R ZL ZR START SELECT UP DOWN LEFT RIGHT) from AT seconds for DURATION seconds (repeatable)\n"
+        "  --control FILE  live input: lines appended to FILE while the run goes (`press KEY DURATION`, `stick X Y DURATION`, `touch X Y DURATION` from now, `shot FILE` a window screenshot of the next frame); for driving a title by hand\n"
         "  --script FILE  input script: lines `press KEY AT DURATION`, `stick X Y AT DURATION`, `touch X Y AT DURATION`, each optionally `every PERIOD until END`; times in seconds or frames (300f = the title's 300th GX display transfer); `#` comments (repeatable, merged with the options above)\n"
         "  --stick X Y AT DURATION  hold the circle pad at X Y (-156..156, y up) from AT seconds for DURATION seconds (repeatable)\n"
         "  --touch X Y AT DURATION  touch the bottom screen at pixel X Y (0..319, 0..239) from AT seconds for DURATION seconds (repeatable)\n"
@@ -91,6 +93,7 @@ int run(int argc, char** argv, const arm11rt::Program& program) {
     std::string gpu_dump_dir;
     int gpu_threads = -1;
     InputScript script;
+    std::string control_path;
     bool use_window = false, want_audio = false, mute = false;
     std::string wav_path, aac_dump_path;
     int window_scale = 2;
@@ -126,6 +129,8 @@ int run(int argc, char** argv, const arm11rt::Program& program) {
             }
             script.add_key(bit, std::atof(argv[i + 2]), std::atof(argv[i + 3]));
             i += 3;
+        } else if (a == "--control" && i + 1 < argc) {
+            control_path = argv[++i];
         } else if (a == "--script" && i + 1 < argc) {
             std::ifstream f(argv[i + 1]);
             if (!f) {
@@ -357,6 +362,47 @@ int run(int argc, char** argv, const arm11rt::Program& program) {
             }
         }).detach();
     }
+    // live input: a file read as it grows (source 2 of the mixer); `shot` lines are served by the window loop
+    static std::mutex ctl_mu;
+    static InputScript ctl_script;
+    static std::deque<std::string> ctl_shots;
+    if (!control_path.empty()) {
+        const auto t0 = std::chrono::steady_clock::now();
+        const auto now = [t0] { return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(); };
+        std::thread([control_path, now] {
+            std::ifstream in(control_path);
+            std::string line;
+            for (;;) {
+                while (std::getline(in, line)) {
+                    ControlCommand cmd;
+                    std::string cerr;
+                    if (!parse_control_line(line, now(), cmd, cerr)) {
+                        std::fprintf(stderr, "3ds-run: --control: %s: %s\n", line.c_str(), cerr.c_str());
+                        continue;
+                    }
+                    std::lock_guard<std::mutex> g(ctl_mu);
+                    if (cmd.kind == ControlCommand::Kind::Input) ctl_script.parse(cmd.script_text, cerr);
+                    else if (cmd.kind == ControlCommand::Kind::Shot) ctl_shots.push_back(cmd.file);
+                }
+                in.clear();
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            }
+        }).detach();
+        std::thread([t0] {
+            ctrhle::Input last;
+            for (;;) {
+                const double t = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+                ctrhle::Input cur;
+                {
+                    std::lock_guard<std::mutex> g(ctl_mu);
+                    cur = ctl_script.at(t, 0);
+                }
+                if (cur != last) mixer.set(2, cur);
+                last = cur;
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+        }).detach();
+    }
     std::thread shooter;
     if (!shots.empty() || !peeks.empty()) {
         if (shots.empty()) shots.emplace_back(5.0, "");
@@ -414,8 +460,17 @@ int run(int argc, char** argv, const arm11rt::Program& program) {
         const auto t_start = std::chrono::steady_clock::now();
         auto next = std::chrono::steady_clock::now();
         while (!finished) {
-            const bool want_shot = next_shot < window_shots.size() &&
-                                   std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count() >= window_shots[next_shot].first;
+            std::string ctl_file;
+            {
+                std::lock_guard<std::mutex> g(ctl_mu);
+                if (!ctl_shots.empty()) {
+                    ctl_file = ctl_shots.front();
+                    ctl_shots.pop_front();
+                }
+            }
+            const bool timed_shot = next_shot < window_shots.size() &&
+                                    std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count() >= window_shots[next_shot].first;
+            const bool want_shot = timed_shot || !ctl_file.empty();
             if (!win->pump()) break;
             mixer.set(1, win->input());
             if (win->uses_opengl()) {
@@ -429,7 +484,7 @@ int run(int argc, char** argv, const arm11rt::Program& program) {
                 win->present(have_top ? &top : nullptr, have_bottom ? &bottom : nullptr, want_shot ? &shot : nullptr);
             }
             if (want_shot) {
-                const std::string& f = window_shots[next_shot++].second;
+                const std::string f = !ctl_file.empty() ? ctl_file : window_shots[next_shot++].second;
                 if (!shot.rgba.empty() && ctrhle::write_png(f, shot.width, shot.height, shot.rgba.data()))
                     std::fprintf(stderr, "3ds-run: window screenshot %s %ux%u\n", f.c_str(), shot.width, shot.height);
                 else

@@ -158,6 +158,30 @@ void test_controller() {
     CHECK(!c.input().touching);
 }
 
+void test_control_lines() {
+    ControlCommand c;
+    std::string err;
+    CHECK(parse_control_line("", 5, c, err) && c.kind == ControlCommand::Kind::None);
+    CHECK(parse_control_line("  # a comment", 5, c, err) && c.kind == ControlCommand::Kind::None);
+    // an input line becomes a script line that starts a moment after `now`, and plays through InputScript
+    CHECK(parse_control_line("press A 0.3  # tap", 10, c, err));
+    CHECK(c.kind == ControlCommand::Kind::Input && c.script_text == "press A 10.050 0.3");
+    InputScript s;
+    CHECK(s.parse(c.script_text, err));
+    CHECK(s.at(10.0).buttons == 0 && (s.at(10.1).buttons & ctrhle::key_bit("A")) && s.at(10.4).buttons == 0);
+    CHECK(parse_control_line("stick 156 -156 2", 0, c, err) && c.script_text == "stick 156 -156 0.050 2");
+    CHECK(parse_control_line("touch 160 208 0.4", 1.5, c, err) && c.script_text == "touch 160 208 1.550 0.4");
+    CHECK(s.parse(c.script_text, err) && s.at(1.6).touching && s.at(1.6).touch_x == 160 && s.at(1.6).touch_y == 208);
+    CHECK(parse_control_line("shot /tmp/x.png", 0, c, err) && c.kind == ControlCommand::Kind::Shot && c.file == "/tmp/x.png");
+    // refusals say what is wrong and keep nothing
+    CHECK(!parse_control_line("press A", 0, c, err) && err.find("press KEY DURATION") != std::string::npos);
+    CHECK(!parse_control_line("press NOPE 1", 0, c, err));
+    CHECK(!parse_control_line("touch 1 2", 0, c, err));
+    CHECK(!parse_control_line("shot", 0, c, err));
+    CHECK(!parse_control_line("jump 1", 0, c, err) && err.find("unknown command") != std::string::npos);
+    CHECK(!parse_control_line("press A 1 extra", 0, c, err));
+}
+
 void test_gpu_plan() {
     GpuMode m;
     CHECK(parse_gpu_mode("auto", m) && m == GpuMode::Auto);
@@ -187,6 +211,7 @@ void test_gpu_plan() {
 
 int main() {
     test_gpu_plan();
+    test_control_lines();
     test_script();
     test_script_text();
     test_layout();
