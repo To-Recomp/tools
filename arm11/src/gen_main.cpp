@@ -1,12 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // arm11-gen: turns the functions found in a decrypted 3DS executable into C++ (see docs/adr/0002-generated-code-model.md).
-#include <dirent.h>
-#include <sys/stat.h>
-
 #include <cinttypes>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <string>
 #include <vector>
@@ -29,22 +27,20 @@ void usage() {
 }
 
 bool make_dir(const std::string& path) {
-    struct stat st;
-    if (stat(path.c_str(), &st) == 0) return S_ISDIR(st.st_mode);
-    return mkdir(path.c_str(), 0777) == 0;
+    std::error_code ec;
+    if (std::filesystem::exists(path, ec)) return std::filesystem::is_directory(path, ec);
+    return std::filesystem::create_directory(path, ec);
 }
 
 // A smaller output than a previous run must not leave its extra translation units behind (the CMake file globs them).
 void remove_stale_units(const std::string& dir) {
-    DIR* d = opendir(dir.c_str());
-    if (!d) return;
-    std::vector<std::string> stale;
-    while (const dirent* e = readdir(d)) {
-        const std::string n = e->d_name;
-        if (n.size() > 14 && n.compare(0, 10, "arm11_gen_") == 0 && n.compare(n.size() - 4, 4, ".cpp") == 0) stale.push_back(n);
+    std::error_code ec;
+    std::vector<std::filesystem::path> stale;
+    for (std::filesystem::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
+        const std::string n = it->path().filename().string();
+        if (n.size() > 14 && n.compare(0, 10, "arm11_gen_") == 0 && n.compare(n.size() - 4, 4, ".cpp") == 0) stale.push_back(it->path());
     }
-    closedir(d);
-    for (const std::string& n : stale) std::remove((dir + "/" + n).c_str());
+    for (const auto& p : stale) std::filesystem::remove(p, ec);
 }
 
 }  // namespace

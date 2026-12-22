@@ -15,3 +15,22 @@ jobs:
         run: cmake --build build -j2
       - name: Test (synthetic images only)
         run: ctest --test-dir build --output-on-failure
+
+  # The runtime is portable C++17 (arm11rt/platform.hpp): Windows with MSVC builds the libraries, the code generator and the unit tests,
+  # and test_gen_cli generates a program from a synthetic image, builds it with the generated CMake project and runs it. Without SDL3
+  # (no window, no OpenGL backend) in the first job; the second downloads and builds SDL3 so that the window and the GL backend compile too.
+  windows:
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        sdl: ['OFF', 'ON']
+    name: windows (MSVC, SDL fetch ${{ matrix.sdl }})
+    steps:
+      - uses: actions/checkout@v7
+      - name: Configure
+        run: cmake -S arm11 -B build -DARM11_SDL=${{ matrix.sdl }} -DARM11_FETCH_SDL=${{ matrix.sdl }}
+      - name: Build
+        run: cmake --build build --config Release -j 2
+      - name: Test (synthetic images only)
+        run: ctest --test-dir build -C Release --output-on-failure

@@ -973,7 +973,12 @@ void test_shadow() {
 
 int main(int argc, char** argv) {
     g_print = argc > 1 && std::strcmp(argv[1], "--print") == 0;
-    setenv("CTRHLE_GL_DEBUG", "1", 1);  // glGetError after every operation of the backend
+#ifdef _WIN32
+    _putenv_s("CTRHLE_GL_DEBUG", "1");
+#else
+    setenv("CTRHLE_GL_DEBUG", "1", 1);
+#endif
+    // (glGetError after every operation of the backend)
     // can an OpenGL 3.3 core context be made here?
     {
         Mem m;

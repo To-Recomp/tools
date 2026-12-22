@@ -15,7 +15,9 @@
 namespace arm11 {
 namespace {
 
-std::string S(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
+#if defined(__GNUC__) || defined(__clang__)
+std::string S(const char* fmt, ...) __attribute__((format(printf, 1, 2)));  // the compiler checks the format strings (GCC, Clang)
+#endif
 std::string S(const char* fmt, ...) {
     char buf[256];
     va_list ap, ap2;
@@ -974,9 +976,22 @@ GenResult generate(const Image& img, const Analysis& an, const GenOptions& opt, 
         "add_executable(3ds-run ${GEN_SOURCES} arm11_program.cpp main.cpp)\n"
         "target_include_directories(3ds-run PRIVATE ${CMAKE_CURRENT_LIST_DIR})\n"
         "target_link_libraries(3ds-run PRIVATE arm11host arm11rt arm11)\n"
+        "if(COMMAND arm11_utf8_manifest)\n"
+        "  arm11_utf8_manifest(3ds-run)\n"
+        "endif()\n"
         "set(ARM11_GEN_OPT \"-O1\" CACHE STRING \"optimization level of the generated code (large functions: -O1 compiles much faster than -O2)\")\n"
         "# The VFP semantics need IEEE single/double arithmetic without fused multiply-add.\n"
-        "target_compile_options(3ds-run PRIVATE -Wall -ffp-contract=off ${ARM11_GEN_OPT})\n";
+        "if(MSVC)\n"
+        "  # /bigobj: large units; the default /fp:precise does not fuse multiply-adds.\n"
+        "  target_compile_options(3ds-run PRIVATE /W3 /utf-8 /bigobj /fp:precise ${ARM11_GEN_OPT})\n"
+        "  target_compile_definitions(3ds-run PRIVATE _CRT_SECURE_NO_WARNINGS NOMINMAX)\n"
+        "else()\n"
+        "  target_compile_options(3ds-run PRIVATE -Wall -ffp-contract=off ${ARM11_GEN_OPT})\n"
+        "endif()\n"
+        "if(WIN32 AND NOT MSVC)\n"
+        "  # MinGW toolchains: no libc++/libstdc++/libunwind DLLs next to the executable\n"
+        "  target_link_options(3ds-run PRIVATE -static)\n"
+        "endif()\n";
 
     res.files.insert(res.files.begin(), GenFile{"arm11_decls.hpp", decls});
     res.files.push_back(GenFile{"arm11_program.cpp", tab});

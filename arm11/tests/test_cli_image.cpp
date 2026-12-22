@@ -11,12 +11,24 @@
 
 static std::string run(const std::string& cmd, int& status) {
     std::string out;
+    #ifdef _WIN32
+    FILE* p = _popen(("\"" + cmd + " 2>&1\"").c_str(), "r");  // cmd.exe strips the outer quotes
+#else
     FILE* p = popen((cmd + " 2>&1").c_str(), "r");
+#endif
     if (!p) return out;
     char buf[512];
     while (size_t n = std::fread(buf, 1, sizeof buf, p)) out.append(buf, n);
+    #ifdef _WIN32
+    int rc = _pclose(p);
+#else
     int rc = pclose(p);
+#endif
+#ifdef _WIN32
+    status = rc;
+#else
     status = (rc >> 8) & 0xFF;
+#endif
     return out;
 }
 

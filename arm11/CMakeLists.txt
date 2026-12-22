@@ -8,6 +8,9 @@ if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
   set(CMAKE_BUILD_TYPE Release)
 endif()
 
+set(ARM11_CMAKE_DIR "${CMAKE_CURRENT_LIST_DIR}/cmake")
+include(${ARM11_CMAKE_DIR}/Utf8Manifest.cmake)
+
 add_library(arm11 STATIC
   src/source.cpp src/sha256.cpp src/lzback.cpp src/container.cpp
   src/arm.cpp src/thumb.cpp src/disasm.cpp src/analysis.cpp src/gen.cpp)
@@ -21,19 +24,36 @@ endif()
 
 add_executable(arm11-analyze src/main.cpp)
 target_link_libraries(arm11-analyze PRIVATE arm11)
+arm11_utf8_manifest(arm11-analyze)
 add_executable(arm11-gen src/gen_main.cpp)
 target_link_libraries(arm11-gen PRIVATE arm11)
+arm11_utf8_manifest(arm11-gen)
 
 # Runtime of the generated code (CPU state, memory map, dispatcher, instruction semantics) and the 3ds-run host (SVCs, process setup).
 # The 3ds-run executable itself is built by the CMake project arm11-gen writes next to the generated sources.
 find_package(Threads REQUIRED)
-add_library(arm11rt STATIC runtime/memory.cpp runtime/runtime.cpp)
+add_library(arm11rt STATIC runtime/memory.cpp runtime/runtime.cpp runtime/platform.cpp)
 target_include_directories(arm11rt PUBLIC include)
 target_link_libraries(arm11rt PUBLIC Threads::Threads)
 # SDL3: the window and audio of 3ds-run and the OpenGL host GPU backend of ctrhle.
+# The system's SDL3 is used when CMake finds it; -DARM11_FETCH_SDL=ON downloads and builds it (statically) when it does not.
 option(ARM11_SDL "Build the 3ds-run window, audio sink and OpenGL GPU backend with SDL3 when found" ON)
+option(ARM11_FETCH_SDL "Download SDL3 when it is not installed" OFF)
 if(ARM11_SDL)
   find_package(SDL3 CONFIG QUIET)
+  if(NOT SDL3_FOUND AND ARM11_FETCH_SDL)
+    include(FetchContent)
+    set(SDL_SHARED OFF CACHE BOOL "" FORCE)
+    set(SDL_STATIC ON CACHE BOOL "" FORCE)
+    set(SDL_TEST_LIBRARY OFF CACHE BOOL "" FORCE)
+    set(SDL_TESTS OFF CACHE BOOL "" FORCE)
+    set(SDL_EXAMPLES OFF CACHE BOOL "" FORCE)
+    FetchContent_Declare(SDL3 URL https://github.com/libsdl-org/SDL/releases/download/release-3.4.22/SDL3-3.4.22.tar.gz)
+    FetchContent_MakeAvailable(SDL3)
+    if(NOT TARGET SDL3::SDL3 AND TARGET SDL3-static)
+      add_library(SDL3::SDL3 ALIAS SDL3-static)
+    endif()
+  endif()
 endif()
 # The 3DS system services (srv:, APT, fs:USER, gsp::Gpu ...) behind an interface that does not know the runtime: see hle/.
 add_library(ctrhle STATIC
@@ -56,7 +76,13 @@ if(ARM11_SDL AND TARGET SDL3::SDL3)
   target_link_libraries(arm11host PUBLIC SDL3::SDL3)
   target_compile_definitions(arm11host PUBLIC ARM11_HAVE_SDL=1)
 endif()
-if(NOT MSVC)
+if(MSVC)
+  # /bigobj: the table of a large unit; /utf-8: the sources hold UTF-8 text; no CRT warnings for the C stdio the host uses.
+  foreach(t arm11rt arm11host ctrhle)
+    target_compile_options(${t} PRIVATE /W3 /utf-8 /bigobj /wd4244 /wd4267 /wd4305)
+    target_compile_definitions(${t} PRIVATE _CRT_SECURE_NO_WARNINGS NOMINMAX)
+  endforeach()
+else()
   target_compile_options(arm11rt PRIVATE -Wall -Wextra)
   target_compile_options(arm11host PRIVATE -Wall -Wextra)
   target_compile_options(ctrhle PRIVATE -Wall -Wextra)

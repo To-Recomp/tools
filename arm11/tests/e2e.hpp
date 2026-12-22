@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// End-to-end helper: generate C++ for a synthetic image, compile it with the host compiler (-Wall -Wextra -Werror) together with
+// POSIX only (fork, pipes). End-to-end helper: generate C++ for a synthetic image, compile it with the host compiler (-Wall -Wextra -Werror) together with
 // e2e_runner.cpp and libarm11rt, and talk to the resulting program over a pipe. The compiler and paths come from CMake definitions.
 #pragma once
 #include <sys/stat.h>
@@ -18,32 +18,9 @@
 #include "arm11/gen.hpp"
 #include "asm.hpp"
 #include "check.hpp"
+#include "e2e_util.hpp"
 
 namespace e2e {
-
-inline std::string make_temp_dir() {
-    const char* base = std::getenv("TMPDIR");
-    std::string t = std::string(base && *base ? base : "/tmp") + "/arm11-e2e-XXXXXX";
-    std::vector<char> buf(t.begin(), t.end());
-    buf.push_back(0);
-    if (!mkdtemp(buf.data())) return "";
-    return buf.data();
-}
-
-inline int sh(const std::string& cmd, std::string* out = nullptr) {
-    FILE* p = popen((cmd + " 2>&1").c_str(), "r");
-    if (!p) return -1;
-    char b[512];
-    while (size_t n = std::fread(b, 1, sizeof b, p))
-        if (out) out->append(b, n);
-    int rc = pclose(p);
-    return WIFEXITED(rc) ? WEXITSTATUS(rc) : -1;
-}
-
-inline void write_file(const std::string& path, const std::string& text) {
-    std::ofstream f(path, std::ios::binary | std::ios::trunc);
-    f << text;
-}
 
 class Program {
 public:
@@ -86,7 +63,7 @@ public:
         if (to_ >= 0) close(to_);
         if (from_ >= 0) close(from_);
         if (pid_ > 0) waitpid(pid_, nullptr, 0);
-        if (!dir.empty() && !std::getenv("ARM11_KEEP_E2E")) sh("rm -rf " + dir);
+        if (!dir.empty() && !std::getenv("ARM11_KEEP_E2E")) remove_all(dir);
     }
 
 private:

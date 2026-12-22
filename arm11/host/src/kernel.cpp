@@ -20,7 +20,7 @@ namespace {
 
 constexpr uint64_t kSystemTickHz = 268111856;  // ARM11 clock of the 3DS
 
-void hostlog(rt::System& sys, const char* fmt, ...) __attribute__((format(printf, 2, 3)));
+void hostlog(rt::System& sys, const char* fmt, ...) ARM11_PRINTF_LIKE(2, 3);
 void hostlog(rt::System& sys, const char* fmt, ...) {
     char buf[1024];
     va_list ap;
@@ -36,7 +36,7 @@ uint64_t pair64(uint32_t lo, uint32_t hi) { return uint64_t(hi) << 32 | lo; }
 
 }  // namespace
 
-KObject::~KObject() { std::free(block); }
+KObject::~KObject() { rt::plat::free_aligned(block); }
 
 Kernel::Kernel(rt::System& sys, const arm11::Executable& exe, const rt::Program& program, std::shared_ptr<const arm11::Source> source, Options opt)
     : sys_(sys), exe_(exe), prog_(program), lenient_(opt.lenient), source_(std::move(source)), start_(std::chrono::steady_clock::now()) {
@@ -603,10 +603,10 @@ void Kernel::svc_arbitrate_address(Cpu& c) {
     uint32_t* hw = sys_.mem.host_word(addr);
     if (!hw) { c.r[0] = kResultBadAddress; return; }
     for (;;) {
-        uint32_t word = __atomic_load_n(hw, __ATOMIC_SEQ_CST);
+        uint32_t word = rt::plat::atomic_load(hw);
         if (int32_t(word) >= value) { c.r[0] = kResultSuccess; return; }  // nothing to wait for
         if (type != 2 && type != 4) break;
-        if (__atomic_compare_exchange_n(hw, &word, word - 1, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) break;
+        if (rt::plat::atomic_cas(hw, word, word - 1)) break;
     }
     auto me = std::make_shared<KObject::Waiter>(KObject::Waiter{addr, false, c.thread_id});
     arb->waiters.push_back(me);
@@ -724,9 +724,8 @@ uint32_t Kernel::create_semaphore(int32_t initial, int32_t max, const std::strin
 uint32_t Kernel::create_shared_memory(uint32_t size, const std::string& label) {
     auto o = std::make_shared<KObject>(KObject::SharedMemory);
     o->block_size = (size + rt::kPageSize - 1) & ~(rt::kPageSize - 1);
-    void* p = nullptr;
-    if (posix_memalign(&p, rt::kPageSize, o->block_size) != 0) return 0;
-    std::memset(p, 0, o->block_size);
+    void* p = rt::plat::alloc_aligned_zeroed(rt::kPageSize, o->block_size);
+    if (!p) return 0;
     o->block = static_cast<uint8_t*>(p);
     o->name = label;
     return add(o);
@@ -768,7 +767,9 @@ void Kernel::log(const std::string& line) { ::arm11host::hostlog(sys_, "%s", lin
 
 uint64_t Kernel::system_ticks() const {
     const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start_).count();
-    return uint64_t((unsigned __int128)ns * kSystemTickHz / 1000000000u);
+    // floor(ns * Hz / 1e9) without a 128-bit product: ns = q * 1e9 + r, and r * Hz stays far below 2^64
+    const uint64_t q = uint64_t(ns) / 1000000000u, r = uint64_t(ns) % 1000000000u;
+    return q * kSystemTickHz + r * kSystemTickHz / 1000000000u;
 }
 
 void Kernel::install() {

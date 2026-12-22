@@ -2,6 +2,8 @@
 #include "ctrhle/pica_shadow.hpp"
 
 #include <algorithm>
+#include <cmath>
+#include <cstdlib>
 #include <cstdio>
 #include <cstring>
 

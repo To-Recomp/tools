@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // arm11rt: runtime library for the C++ that arm11-gen emits. CPU state, the process memory map with a page table, the function table
 // used by indirect calls, the SVC dispatch table and the poll point. Nothing here knows a game or a service.
-// The runtime is C++17 for GCC and Clang on a little-endian host (it uses the __atomic builtins for the exclusive monitor).
+// The runtime is C++17 for GCC, Clang and MSVC on a little-endian host (platform.hpp holds what differs: the exclusive monitor's atomics, virtual memory).
 #pragma once
 #include <atomic>
 #include <cstdint>
@@ -14,13 +14,8 @@
 #include <string>
 #include <vector>
 
-#if defined(__GNUC__) || defined(__clang__)
-#define ARM11_LIKELY(x) __builtin_expect(!!(x), 1)
-#define ARM11_UNLIKELY(x) __builtin_expect(!!(x), 0)
-#else
-#define ARM11_LIKELY(x) (x)
-#define ARM11_UNLIKELY(x) (x)
-#endif
+#include "arm11rt/platform.hpp"
+
 
 namespace arm11rt {
 
@@ -177,7 +172,7 @@ private:
 
 // ---- dispatch and errors (runtime.cpp) ----------------------------------------------------------------------------------
 
-[[noreturn]] void fault(Cpu& c, const char* fmt, ...) __attribute__((format(printf, 2, 3)));
+[[noreturn]] void fault(Cpu& c, const char* fmt, ...) ARM11_PRINTF_LIKE(2, 3);
 [[noreturn]] void data_abort(Cpu& c, uint32_t addr, unsigned size, bool write);
 std::string guest_backtrace(const Cpu& c);
 

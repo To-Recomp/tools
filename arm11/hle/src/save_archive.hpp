@@ -8,6 +8,7 @@
 #include <filesystem>
 #include <fstream>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -39,6 +40,8 @@ struct DirEntry {
     bool is_dir = false;
     uint64_t size = 0;
 };
+
+class SaveFileBacking;
 
 class SaveArchive : public std::enable_shared_from_this<SaveArchive> {
 public:
@@ -73,8 +76,13 @@ private:
     std::filesystem::path root() const { return std::filesystem::path(dir_) / "files"; }
     uint64_t blocks(uint64_t bytes) const;
 
+    void track(SaveFileBacking* b, bool open);       // the open file objects of this archive
+    void close_under(const std::filesystem::path& p);  // Windows: closes their streams on `p` or below, before it is deleted or moved
+
     std::string dir_;
     uint64_t capacity_;
+    std::mutex open_mu_;
+    std::vector<SaveFileBacking*> open_;
 };
 
 }  // namespace ctrhle

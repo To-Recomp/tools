@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "arm11/container.hpp"
+#include "ctrhle/compat.hpp"
 #include "ctrhle/input.hpp"
 #include "ctrhle/gpu_backend.hpp"
 #include "ctrhle/pica.hpp"
@@ -242,7 +243,7 @@ public:
     std::vector<RequestRecord> requests() const;
     void note_request(const std::string& service, uint32_t id, const std::string& name);
     void log(const std::string& s) { env_.log(s); }
-    void logf(const char* fmt, ...) __attribute__((format(printf, 2, 3)));
+    void logf(const char* fmt, ...) CTRHLE_PRINTF_LIKE(2, 3);
 
     // the service registry (srv:GetServiceHandle)
     std::shared_ptr<Service> find_service(const std::string& name);

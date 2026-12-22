@@ -223,9 +223,9 @@ uint32_t ldrex(Cpu& c, uint32_t a, unsigned size) {
     uint8_t* p = host_ptr(c, a, size, false);
     uint32_t v;
     switch (size) {
-        case 1: v = __atomic_load_n(p, __ATOMIC_SEQ_CST); break;
-        case 2: v = __atomic_load_n(reinterpret_cast<uint16_t*>(p), __ATOMIC_SEQ_CST); break;
-        default: v = __atomic_load_n(reinterpret_cast<uint32_t*>(p), __ATOMIC_SEQ_CST); break;
+        case 1: v = plat::atomic_load(p); break;
+        case 2: v = plat::atomic_load(reinterpret_cast<uint16_t*>(p)); break;
+        default: v = plat::atomic_load(reinterpret_cast<uint32_t*>(p)); break;
     }
     c.ex_addr = a, c.ex_val = v, c.ex_size = uint8_t(size);
     return v;
@@ -238,16 +238,16 @@ uint32_t strex(Cpu& c, uint32_t a, uint32_t v, unsigned size) {
     if (!armed) return 1;
     bool ok;
     switch (size) {
-        case 1: { uint8_t e = uint8_t(c.ex_val); ok = __atomic_compare_exchange_n(p, &e, uint8_t(v), false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST); break; }
-        case 2: { uint16_t e = uint16_t(c.ex_val); ok = __atomic_compare_exchange_n(reinterpret_cast<uint16_t*>(p), &e, uint16_t(v), false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST); break; }
-        default: { uint32_t e = uint32_t(c.ex_val); ok = __atomic_compare_exchange_n(reinterpret_cast<uint32_t*>(p), &e, v, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST); break; }
+        case 1: { uint8_t e = uint8_t(c.ex_val); ok = plat::atomic_cas(p, e, uint8_t(v)); break; }
+        case 2: { uint16_t e = uint16_t(c.ex_val); ok = plat::atomic_cas(reinterpret_cast<uint16_t*>(p), e, uint16_t(v)); break; }
+        default: { uint32_t e = uint32_t(c.ex_val); ok = plat::atomic_cas(reinterpret_cast<uint32_t*>(p), e, v); break; }
     }
     return ok ? 0 : 1;
 }
 
 void ldrexd(Cpu& c, uint32_t a, uint32_t& lo, uint32_t& hi) {
     uint8_t* p = host_ptr(c, a, 8, false);
-    const uint64_t v = __atomic_load_n(reinterpret_cast<uint64_t*>(p), __ATOMIC_SEQ_CST);
+    const uint64_t v = plat::atomic_load(reinterpret_cast<uint64_t*>(p));
     c.ex_addr = a, c.ex_val = v, c.ex_size = 8;
     lo = uint32_t(v), hi = uint32_t(v >> 32);
 }
@@ -258,14 +258,14 @@ uint32_t strexd(Cpu& c, uint32_t a, uint32_t lo, uint32_t hi) {
     c.ex_size = 0;
     if (!armed) return 1;
     uint64_t e = c.ex_val;
-    return __atomic_compare_exchange_n(reinterpret_cast<uint64_t*>(p), &e, uint64_t(hi) << 32 | lo, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST) ? 0 : 1;
+    return plat::atomic_cas(reinterpret_cast<uint64_t*>(p), e, uint64_t(hi) << 32 | lo) ? 0 : 1;
 }
 
 uint32_t swp(Cpu& c, uint32_t a, uint32_t v, unsigned size) {
     uint8_t* p = host_ptr(c, a, size, true);
     if (!c.pg_r[a >> kPageShift]) data_abort(c, a, size, false);
-    if (size == 1) return __atomic_exchange_n(p, uint8_t(v), __ATOMIC_SEQ_CST);
-    return __atomic_exchange_n(reinterpret_cast<uint32_t*>(p), v, __ATOMIC_SEQ_CST);
+    if (size == 1) return plat::atomic_exchange(p, uint8_t(v));
+    return plat::atomic_exchange(reinterpret_cast<uint32_t*>(p), v);
 }
 
 }  // namespace arm11rt

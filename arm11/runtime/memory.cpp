@@ -1,17 +1,16 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-#include <sys/mman.h>
-
 #include <algorithm>
 #include <cstring>
 
 #include "arm11rt/cpu.hpp"
+#include "arm11rt/platform.hpp"
 
 namespace arm11rt {
 namespace {
 
 void* reserve(size_t bytes) {
-    void* p = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
-    if (p == MAP_FAILED) throw std::runtime_error("arm11rt: cannot reserve the guest page tables");
+    void* p = plat::reserve_zeroed(bytes);
+    if (!p) throw std::runtime_error("arm11rt: cannot reserve the guest page tables");
     return p;
 }
 
@@ -31,12 +30,12 @@ Memory::Memory() {
 }
 
 Memory::~Memory() {
-    for (auto& b : blocks_) munmap(b.first, b.second);
-    munmap(rd_, sizeof(uint8_t*) * kPageCount);
-    munmap(wr_, sizeof(uint8_t*) * kPageCount);
-    munmap(host_, sizeof(uint8_t*) * kPageCount);
-    munmap(perm_, kPageCount);
-    munmap(state_, sizeof(uint32_t) * kPageCount);
+    for (auto& b : blocks_) plat::release(b.first, b.second);
+    plat::release(rd_, sizeof(uint8_t*) * kPageCount);
+    plat::release(wr_, sizeof(uint8_t*) * kPageCount);
+    plat::release(host_, sizeof(uint8_t*) * kPageCount);
+    plat::release(perm_, kPageCount);
+    plat::release(state_, sizeof(uint32_t) * kPageCount);
 }
 
 void Memory::set_perm_locked(uint32_t page, uint8_t perm) {
@@ -53,8 +52,8 @@ bool Memory::map(uint32_t addr, uint32_t size, uint8_t perm, uint32_t state) {
     const uint32_t first = addr >> kPageShift, n = size >> kPageShift;
     for (uint32_t i = 0; i < n; i++)
         if (perm_[first + i] & kMapped) return false;
-    void* block = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
-    if (block == MAP_FAILED) return false;
+    void* block = plat::reserve_zeroed(size);
+    if (!block) return false;
     blocks_.emplace_back(block, size);
     for (uint32_t i = 0; i < n; i++) {
         host_[first + i] = static_cast<uint8_t*>(block) + size_t(i) * kPageSize;
@@ -89,7 +88,7 @@ bool Memory::unmap(uint32_t addr, uint32_t size) {
     for (uint32_t i = 0; i < n; i++) {
         const uint32_t p = first + i;
         if (!(perm_[p] & kMapped)) continue;
-        if (!(perm_[p] & kExternal)) madvise(host_[p], kPageSize, MADV_DONTNEED);  // zero-filled again if the host block is ever reused; the OS reclaims it now
+        if (!(perm_[p] & kExternal)) plat::discard(host_[p], kPageSize);  // zero-filled again if the host block is ever reused; the OS reclaims it now
         rd_[p] = wr_[p] = host_[p] = nullptr;
         perm_[p] = 0;
         state_[p] = 0;
