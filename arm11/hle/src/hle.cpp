@@ -144,6 +144,11 @@ std::string Hle::gpu_summary() {
     return gsp_->gpu_summary();
 }
 
+std::string Hle::dsp_summary() {
+    std::lock_guard<std::mutex> g(mu_);
+    return dsp_->model().describe();
+}
+
 void Hle::audio_frame() {
     std::lock_guard<std::mutex> g(mu_);
     dsp_->audio_frame();

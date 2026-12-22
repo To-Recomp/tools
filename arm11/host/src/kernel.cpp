@@ -118,9 +118,9 @@ void Kernel::thread_main(std::shared_ptr<Cpu> cpu, uint32_t entry_key, std::shar
     if (cpu->thread_id < kMaxThreads) tinfo_[cpu->thread_id].cpu = cpu.get();
     struct Core {
         Baton* b;
-        explicit Core(Baton* x) : b(x) { if (b) b->lock(); }
+        Core(Baton* x, uint32_t priority) : b(x) { if (b) b->lock(priority); }
         ~Core() { if (b) b->unlock(); }
-    } core(serialize_ ? &baton_ : nullptr);
+    } core(serialize_ ? &baton_ : nullptr, cpu->thread_id < kMaxThreads ? tinfo_[cpu->thread_id].priority.load() : 0x30);
     try {
         rt::run_function(*cpu, entry_key);
         if (cpu->thread_id == 0) hostlog(sys_, "the entry function of the main thread returned");
@@ -230,6 +230,7 @@ void Kernel::dump_arbiters() {
 
 void Kernel::log_service_summary() {
     hostlog(sys_, "hle: %s", hle_->gpu_summary().c_str());
+    hostlog(sys_, "hle: %s", hle_->dsp_summary().c_str());
     std::string last;
     for (const auto& r : hle_->requests()) {
         if (r.service != last) hostlog(sys_, "hle: summary service %s", r.service.c_str());
@@ -450,6 +451,7 @@ void Kernel::svc_query_memory(Cpu& c) {
 
 void Kernel::svc_create_thread(Cpu& c) {
     const uint32_t entry = c.r[1], arg = c.r[2], stack_top = c.r[3];
+    hostlog(sys_, "svcCreateThread priority 0x%x entry 0x%08x arg 0x%08x stack top 0x%08x processor %d (thread %u)", c.r[0], entry, arg, stack_top, int32_t(c.r[4]), next_thread_id_);
     std::shared_ptr<KObject> self;
     std::shared_ptr<Cpu> cpu;
     uint32_t handle;
@@ -461,6 +463,7 @@ void Kernel::svc_create_thread(Cpu& c) {
         self->name = "thread " + std::to_string(next_thread_id_);
         thread_objs_[next_thread_id_] = self;
         cpu->tls = tls_for(next_thread_id_);
+        if (next_thread_id_ < kMaxThreads) tinfo_[next_thread_id_].priority = c.r[0] & 0x3F;
         cpu->r[0] = arg;
         cpu->r[13] = stack_top;
         next_thread_id_++;
@@ -721,6 +724,29 @@ void Kernel::install() {
     h[0x03] = [](Cpu& c, uint32_t) { throw rt::ProcessExit{int(c.r[0])}; };
     h[0x08] = [this](Cpu& c, uint32_t) { svc_create_thread(c); };
     h[0x09] = [](Cpu&, uint32_t) { throw rt::ThreadExit{}; };
+    h[0x0B] = [this](Cpu& c, uint32_t) {  // GetThreadPriority(thread) -> priority
+        std::shared_ptr<KObject> o;
+        if (c.r[1] == kHandleCurrentThread) {
+            c.r[1] = priority_of(c);
+            c.r[0] = kResultSuccess;
+            return;
+        }
+        o = get(c.r[1]);
+        if (!o || o->type != KObject::Thread) { c.r[0] = kResultBadHandle; return; }
+        c.r[1] = o->thread_id < kMaxThreads ? tinfo_[o->thread_id].priority.load() : 0x30;
+        c.r[0] = kResultSuccess;
+    };
+    h[0x0C] = [this](Cpu& c, uint32_t) {  // SetThreadPriority(thread, priority): takes effect at the next switch
+        uint32_t id = c.thread_id;
+        if (c.r[0] != kHandleCurrentThread) {
+            auto o = get(c.r[0]);
+            if (!o || o->type != KObject::Thread) { c.r[0] = kResultBadHandle; return; }
+            id = o->thread_id;
+        }
+        if (c.r[1] > 0x3F) { c.r[0] = kResultBadEnum; return; }
+        if (id < kMaxThreads) tinfo_[id].priority = c.r[1];
+        c.r[0] = kResultSuccess;
+    };
     h[0x0A] = [this](Cpu& c, uint32_t) {  // SleepThread(ns)
         const uint64_t ns = pair64(c.r[0], c.r[1]);
         const auto until = std::chrono::steady_clock::now() + std::chrono::nanoseconds(ns > uint64_t(INT64_MAX) ? INT64_MAX : int64_t(ns));
@@ -903,16 +929,17 @@ void Kernel::install() {
                 try {
                     inner(c, imm);
                 } catch (...) {
-                    baton_.lock();
+                    baton_.lock(priority_of(c));
                     throw;
                 }
-                baton_.lock();
+                baton_.lock(priority_of(c));
             };
         }
-        sys_.poll_hook = [this](Cpu&) {
-            if (baton_.contended()) {
+        sys_.poll_hook = [this](Cpu& c) {
+            const uint32_t prio = priority_of(c);
+            if (baton_.contended(prio)) {
                 baton_.unlock();
-                baton_.lock();
+                baton_.lock(prio);
             }
         };
     }

@@ -207,6 +207,7 @@ public:
     void set_buttons(uint32_t held);
     // One line of GPU statistics, with the features a draw asked for that the model does not implement.
     std::string gpu_summary();
+    std::string dsp_summary();
 
     Env& env() { return env_; }
     const Config& config() const { return cfg_; }

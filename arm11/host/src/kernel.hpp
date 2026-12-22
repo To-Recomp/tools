@@ -3,6 +3,7 @@
 #pragma once
 #include <atomic>
 #include <chrono>
+#include <algorithm>
 #include <condition_variable>
 #include <map>
 #include <memory>
@@ -60,29 +61,54 @@ struct KObject {
     explicit KObject(Type t) : type(t) {}
 };
 
-// Hands the one application core from guest thread to guest thread: first come, first served. 3dbrew "Application core": a title's threads share
-// one core and run one at a time (a thread runs until it blocks or is preempted), which is what the code was written against; running them truly
-// in parallel loses wakeups in protocols that check a flag in user mode and then wait in the kernel.
+// Hands the one application core from guest thread to guest thread. 3dbrew "Application core": a title's threads share one core and run one at
+// a time; the kernel runs the ready thread of the highest priority (0 is the highest, 0x3F the lowest), threads of one priority take turns, and
+// a thread that becomes ready preempts a running one of lower priority at once. That is what the code was written against (a worker of low
+// priority only runs when the threads that feed it are asleep); running them truly in parallel loses wakeups in protocols that check a flag in
+// user mode and then wait in the kernel.
 class Baton {
 public:
-    void lock() {
+    void lock(uint32_t priority) {
         std::unique_lock<std::mutex> lk(m_);
-        const uint64_t t = next_++;
-        cv_.wait(lk, [&] { return serving_ == t; });
+        const Waiter me{priority, next_++};
+        waiting_.push_back(me);
+        cv_.wait(lk, [&] { return !held_ && best() == me.ticket; });
+        waiting_.erase(std::find_if(waiting_.begin(), waiting_.end(), [&](const Waiter& w) { return w.ticket == me.ticket; }));
+        held_ = true;
     }
     void unlock() {
-        std::lock_guard<std::mutex> lk(m_);
-        serving_++;
+        {
+            std::lock_guard<std::mutex> lk(m_);
+            held_ = false;
+        }
         cv_.notify_all();
     }
-    bool contended() {
+    // Somebody of the same or a higher priority waits for the core: the running thread of `priority` gives way (same priority: its turn is over).
+    bool contended(uint32_t priority) {
         std::lock_guard<std::mutex> lk(m_);
-        return next_ - serving_ > 1;
+        for (const Waiter& w : waiting_)
+            if (w.priority <= priority) return true;
+        return false;
     }
+
 private:
+    struct Waiter {
+        uint32_t priority;
+        uint64_t ticket;
+        bool operator==(const Waiter& o) const { return ticket == o.ticket; }
+    };
+    // the ticket of the waiter that goes next: highest priority, then first come
+    uint64_t best() const {
+        const Waiter* b = nullptr;
+        for (const Waiter& w : waiting_)
+            if (!b || w.priority < b->priority || (w.priority == b->priority && w.ticket < b->ticket)) b = &w;
+        return b ? b->ticket : ~0ull;
+    }
     std::mutex m_;
     std::condition_variable cv_;
-    uint64_t next_ = 0, serving_ = 0;
+    std::vector<Waiter> waiting_;
+    uint64_t next_ = 0;
+    bool held_ = false;
 };
 
 struct Options {
@@ -145,11 +171,13 @@ private:
         std::atomic<uint32_t> args[3] = {};
         std::atomic<uint64_t> svcs{0};
         std::atomic<arm11rt::Cpu*> cpu{nullptr};
+        std::atomic<uint32_t> priority{0x30};  // 3dbrew thread priority: 0 highest, 0x3F lowest (what the application core is handed out by)
         std::string waiting;  // under mu_: the objects a WaitSynchronization is blocked on
     };
     static constexpr uint32_t kMaxThreads = 128;
     std::mutex tinfo_mu_;  // guards `cpu` of tinfo_ against the end of the thread it points to
     ThreadInfo tinfo_[kMaxThreads];
+    uint32_t priority_of(const arm11rt::Cpu& c) const { return c.thread_id < kMaxThreads ? tinfo_[c.thread_id].priority.load() : 0x30; }
     void dump_threads();
     void dump_arbiters();
     std::map<uint32_t, std::shared_ptr<KObject>> thread_objs_;  // by thread id

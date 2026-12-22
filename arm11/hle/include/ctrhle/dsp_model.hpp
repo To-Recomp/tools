@@ -14,6 +14,7 @@
 #include <array>
 #include <cstdint>
 #include <functional>
+#include <string>
 #include <vector>
 
 namespace ctrhle {
@@ -83,6 +84,9 @@ struct Source {
     float rate = 1.0f;
     uint16_t current_id = 0, last_id = 0;
     bool current_id_dirty = false;
+    uint64_t queued = 0, finished = 0;  // buffers the application handed over, buffers played to their end
+    uint64_t queued_samples = 0;        // their length in samples
+    uint64_t consumed = 0, active_frames = 0;  // input samples played, audio frames that had something to play
 };
 
 }  // namespace dsp
@@ -95,7 +99,9 @@ public:
 
     dsp::State state() const { return state_; }
     uint64_t frames() const { return frames_; }  // audio frames the DSP produced
-    uint64_t codec_requests() const { return codec_requests_; }  // AAC decode/encode requests received (answered with an error)
+    uint64_t codec_requests() const { return codec_requests_; }
+    // One line: state, frames, and for every source that ever got a buffer: enabled, buffers waiting, handed over, finished.
+    std::string describe() const;  // AAC decode/encode requests received (answered with an error)
     const dsp::Source& source(uint32_t i) const { return sources_[i]; }
 
     // The pipes (3dbrew "DSP Services"). The audio pipe takes 4-byte state changes: 0 initialize, 1 shutdown, 2 wake up, 3 sleep.

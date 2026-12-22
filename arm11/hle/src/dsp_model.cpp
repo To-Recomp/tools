@@ -3,6 +3,7 @@
 #include "ctrhle/dsp_model.hpp"
 
 #include <algorithm>
+#include <cstdio>
 #include <cstring>
 
 namespace ctrhle {
@@ -153,12 +154,14 @@ void DspModel::process_sources(uint32_t rd, uint32_t wr) {
         if (dirty & D_Embedded) {
             const uint16_t flags2 = rd16(c + C_Flags2);
             s.queue.push_back({rd32_dsp(c + C_EmbAddr), rd32_dsp(c + C_EmbLen), rd16(c + C_EmbId), bool(flags2 & 2)});
+            s.queued++, s.queued_samples += s.queue.back().length;
         }
         if (dirty & D_BufferQueue) {
             for (uint32_t b = 0; b < 4; b++) {
                 if (!(qmask >> b & 1)) continue;
                 const uint8_t* q = c + C_Buffers + b * kBufSize;
                 s.queue.push_back({rd32_dsp(q), rd32_dsp(q + 4), rd16(q + 0x10), q[0xF] != 0});
+                s.queued++, s.queued_samples += s.queue.back().length;
             }
         }
         if (dirty & D_PlayPosition) s.position = rd32_dsp(c + C_PlayPosition), s.front_started = false;
@@ -171,6 +174,7 @@ void DspModel::process_sources(uint32_t rd, uint32_t wr) {
         // one frame of playback: 160 output samples consume rate * 160 input samples
         if (s.enabled && !s.queue.empty()) {
             s.fraction += double(s.rate) * kSamplesPerFrame;
+            s.active_frames++;
             uint32_t n = uint32_t(s.fraction);
             s.fraction -= n;
             for (int guard = 0; n > 0 && !s.queue.empty() && guard < 64; guard++) {
@@ -183,6 +187,7 @@ void DspModel::process_sources(uint32_t rd, uint32_t wr) {
                 const uint32_t left = f.length > s.position ? f.length - s.position : 0;
                 const uint32_t step = std::min(n, left);
                 s.position += step;
+                s.consumed += step;
                 n -= step;
                 if (s.position >= f.length) {
                     s.position = 0;
@@ -190,6 +195,7 @@ void DspModel::process_sources(uint32_t rd, uint32_t wr) {
                     if (!f.looping || f.length == 0) {
                         if (s.queue.size() == 1) s.last_id = f.id;
                         s.queue.erase(s.queue.begin());
+                        s.finished++;
                     }
                 }
             }
@@ -211,6 +217,21 @@ void DspModel::process_sources(uint32_t rd, uint32_t wr) {
         mem_.write(base + C_BuffersDirty, c + C_BuffersDirty, 2);
     }
     mem_.write(kRegionOffset[wr] + off::SourceStatus, status, sizeof status);
+}
+
+std::string DspModel::describe() const {
+    char b[320];
+    std::snprintf(b, sizeof b, "dsp: %s, %llu frames", state_ == dsp::State::On ? "on" : state_ == dsp::State::Sleeping ? "asleep" : "off", static_cast<unsigned long long>(frames_));
+    std::string out = b;
+    for (uint32_t i = 0; i < dsp::kNumSources; i++) {
+        const dsp::Source& s = sources_[i];
+        if (!s.queued) continue;
+        std::snprintf(b, sizeof b, "; source %u %s rate %.3f waiting %zu handed over %llu (%llu samples) finished %llu, %llu samples played in %llu frames with data", i, s.enabled ? "enabled" : "disabled", double(s.rate),
+                      s.queue.size(), static_cast<unsigned long long>(s.queued), static_cast<unsigned long long>(s.queued_samples), static_cast<unsigned long long>(s.finished),
+                      static_cast<unsigned long long>(s.consumed), static_cast<unsigned long long>(s.active_frames));
+        out += b;
+    }
+    return out;
 }
 
 void DspModel::tick() {
