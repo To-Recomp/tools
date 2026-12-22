@@ -46,6 +46,7 @@ Kernel::Kernel(rt::System& sys, const arm11::Executable& exe, const rt::Program&
     cfg.title.source = source_;
     cfg.title.ncch = exe.ncch;
     cfg.title.exefs = exe.exefs;
+    cfg.title.save_data_size = exe.exheader.save_data_size;
     cfg.title.save_dir = opt.save_dir;
     cfg.vblank_thread = opt.frame_thread;
     serialize_ = !opt.parallel;

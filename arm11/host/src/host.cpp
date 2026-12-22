@@ -53,7 +53,7 @@ void usage() {
         "  --mute               no audio device, even with --window\n"
         "  --gpu-draws AT N     AT seconds after the start log the next N GPU draws in detail (target, viewport, state, first vertices; debugging aid; repeatable)\n"
         "  --trap-invalid AT N  from AT seconds on log the next N invalid VFP operations (a NaN made from numbers: 0/0, 0*inf, inf-inf, sqrt(-x)) with the thread, operands and guest call chain (debugging aid)\n"
-        "  --gpu software|gl    the GPU backend: software (the reference model, default) or gl (OpenGL 3.3 core through SDL3: the PICA200 on the host GPU, see ADR 0006; with --window it draws into the window, else into a hidden one)\n"
+        "  --gpu auto|software|gl  the GPU backend: auto (default: gl when there is a --window and an OpenGL 3.3 context can be made, else software; logged once), software (the reference model) or gl (OpenGL 3.3 core through SDL3: the PICA200 on the host GPU, see ADR 0006; with --window it draws into the window, else into a hidden one; no context is an error)\n"
         "  --gpu-compare DIR    verification mode: the software model draws as usual and the OpenGL backend (hidden window) draws every command beside it; after each display transfer the two LCD images are compared and the totals logged at the end (frames that differ most go to DIR as PNGs; `-`: none)\n"
         "  --window-screenshot N FILE  with --window, N seconds after the start write what the window shows (both screens as laid out in it) as FILE (PNG; repeatable)\n"
         "  --gpu-threads N      worker threads of the GPU model besides the calling one (default: the host's cores up to 8, less one; 0 = single thread; the image does not depend on it)\n"
@@ -94,6 +94,7 @@ int run(int argc, char** argv, const arm11rt::Program& program) {
     bool use_window = false, want_audio = false, mute = false;
     std::string wav_path, aac_dump_path;
     int window_scale = 2;
+    GpuMode gpu_mode = GpuMode::Auto;
     bool gpu_gl = false, gpu_compare = false;
     std::string gpu_compare_dir;
     std::vector<std::pair<double, std::string>> window_shots;
@@ -166,12 +167,10 @@ int run(int argc, char** argv, const arm11rt::Program& program) {
             window_shots.emplace_back(std::atof(argv[i + 1]), argv[i + 2]);
             i += 2;
         } else if (a == "--gpu" && i + 1 < argc) {
-            const std::string v = argv[++i];
-            if (v != "software" && v != "gl") {
+            if (!parse_gpu_mode(argv[++i], gpu_mode)) {
                 usage();
                 return 2;
             }
-            gpu_gl = v == "gl";
         } else if (a == "--gpu-threads" && i + 1 < argc) {
             gpu_threads = std::atoi(argv[++i]);
         } else if (a == "--gpu-dump-dir" && i + 1 < argc) {
@@ -193,6 +192,16 @@ int run(int argc, char** argv, const arm11rt::Program& program) {
         usage();
         return 2;
     }
+
+#ifdef ARM11_HAVE_SDL
+    const bool have_sdl = true;
+#else
+    const bool have_sdl = false;
+#endif
+    if (gpu_compare && gpu_mode == GpuMode::Auto) gpu_mode = GpuMode::Software;  // the shadow is the OpenGL one: the reference draws
+    const GpuPlan gpu_plan = plan_gpu(gpu_mode, use_window, have_sdl);
+    gpu_gl = gpu_plan.try_gl;
+    std::string software_reason = gpu_plan.software_reason;  // why `--gpu auto` ended on the software model (logged once)
 
     arm11::Executable exe;
     std::shared_ptr<const arm11::Source> source;
@@ -240,13 +249,18 @@ int run(int argc, char** argv, const arm11rt::Program& program) {
         if (use_window) {
             std::string werr;
             win = Window::create(window_scale, "3ds-run", werr, true);
-            if (!win) {
+            if (!win && gpu_mode == GpuMode::Gl) {
                 std::fprintf(stderr, "3ds-run: window: %s\n", werr.c_str());
                 return 2;
             }
-            gc.sdl_window = win->native_window();
+            if (!win) {  // auto: a window for the software model is made below
+                gpu_gl = false;
+                software_reason = "no OpenGL window: " + werr;
+            } else {
+                gc.sdl_window = win->native_window();
+            }
         }
-        opt.gpu_backend = ctrhle::pica::gl_backend_factory(gc, [](const std::string& e) { gl_error = e; });
+        if (gpu_gl) opt.gpu_backend = ctrhle::pica::gl_backend_factory(gc, [](const std::string& e) { gl_error = e; });
     }
     if (gpu_compare) {
         opt.gpu_shadow = ctrhle::pica::gl_backend_factory(ctrhle::pica::GlBackendConfig{}, [](const std::string& e) { std::fprintf(stderr, "3ds-run: --gpu-compare: %s\n", e.c_str()); });
@@ -269,8 +283,20 @@ int run(int argc, char** argv, const arm11rt::Program& program) {
         return 2;
     }
     if (gpu_gl && std::strcmp(kernel.gpu_backend_name(), "gl") != 0) {
-        std::fprintf(stderr, "3ds-run: --gpu gl: no OpenGL 3.3 core context (%s)\n", gl_error.c_str());
-        return 2;
+        if (gpu_mode == GpuMode::Gl) {
+            std::fprintf(stderr, "3ds-run: --gpu gl: no OpenGL 3.3 core context (%s)\n", gl_error.c_str());
+            return 2;
+        }
+        // auto: the model went on with the software renderer; the window made for OpenGL cannot show it, so it is made again without
+        gpu_gl = false;
+        software_reason = "no OpenGL 3.3 core context (" + gl_error + ")";
+#ifdef ARM11_HAVE_SDL
+        win.reset();
+#endif
+    }
+    if (gpu_mode == GpuMode::Auto) {
+        if (gpu_gl) std::fprintf(stderr, "3ds-run: --gpu auto: using the OpenGL backend\n");
+        else std::fprintf(stderr, "3ds-run: --gpu auto: using the software renderer: %s\n", software_reason.c_str());
     }
     if (!gpu_dump_dir.empty()) kernel.set_gpu_dump_dir(gpu_dump_dir);
     if (!aac_dump_path.empty()) {

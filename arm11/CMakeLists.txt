@@ -37,7 +37,7 @@ if(ARM11_SDL)
 endif()
 # The 3DS system services (srv:, APT, fs:USER, gsp::Gpu ...) behind an interface that does not know the runtime: see hle/.
 add_library(ctrhle STATIC
-  hle/src/hle.cpp hle/src/srv.cpp hle/src/apt.cpp hle/src/errf.cpp hle/src/fs.cpp hle/src/hid.cpp hle/src/input.cpp hle/src/gsp.cpp hle/src/misc.cpp hle/src/dsp.cpp hle/src/dsp_model.cpp hle/src/aac.cpp hle/src/aac_tables.cpp hle/src/y2r.cpp hle/src/y2r_convert.cpp hle/src/pica_shader.cpp hle/src/pica_blit.cpp hle/src/pica_gpu.cpp hle/src/pica_vertex.cpp hle/src/pica_glsl.cpp hle/src/pica_shadow.cpp hle/src/pica_texture.cpp hle/src/png.cpp)
+  hle/src/hle.cpp hle/src/srv.cpp hle/src/apt.cpp hle/src/errf.cpp hle/src/fs.cpp hle/src/save_archive.cpp hle/src/hid.cpp hle/src/input.cpp hle/src/gsp.cpp hle/src/misc.cpp hle/src/dsp.cpp hle/src/dsp_model.cpp hle/src/aac.cpp hle/src/aac_tables.cpp hle/src/y2r.cpp hle/src/y2r_convert.cpp hle/src/pica_shader.cpp hle/src/pica_blit.cpp hle/src/pica_gpu.cpp hle/src/pica_vertex.cpp hle/src/pica_glsl.cpp hle/src/pica_shadow.cpp hle/src/pica_texture.cpp hle/src/png.cpp)
 target_include_directories(ctrhle PUBLIC hle/include)
 target_include_directories(ctrhle PRIVATE hle/src)
 target_link_libraries(ctrhle PUBLIC arm11 Threads::Threads)

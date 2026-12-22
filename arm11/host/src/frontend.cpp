@@ -168,4 +168,25 @@ ctrhle::Input ControllerState::input() const {
     return in;
 }
 
+bool parse_gpu_mode(const std::string& text, GpuMode& mode) {
+    if (text == "auto") mode = GpuMode::Auto;
+    else if (text == "software") mode = GpuMode::Software;
+    else if (text == "gl") mode = GpuMode::Gl;
+    else return false;
+    return true;
+}
+
+GpuPlan plan_gpu(GpuMode mode, bool window, bool sdl) {
+    GpuPlan p;
+    if (mode == GpuMode::Software) return p;
+    if (mode == GpuMode::Gl) {
+        p.try_gl = true;
+        return p;
+    }
+    if (!sdl) p.software_reason = "this build has no OpenGL backend (SDL3 was not found when it was configured)";
+    else if (!window) p.software_reason = "no window (--window)";
+    else p.try_gl = true;
+    return p;
+}
+
 }  // namespace arm11host

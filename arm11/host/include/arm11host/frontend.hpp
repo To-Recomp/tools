@@ -78,4 +78,15 @@ private:
     uint16_t touch_x_ = 0, touch_y_ = 0;
 };
 
+// `--gpu auto|software|gl`: which GPU backend a run uses. `auto` (the default) takes the OpenGL backend when the run has a window (`--window`) and
+// a context can be had, the software model otherwise.
+enum class GpuMode { Auto, Software, Gl };
+bool parse_gpu_mode(const std::string& text, GpuMode& mode);
+struct GpuPlan {
+    bool try_gl = false;          // create the OpenGL backend (for `Gl` an unavailable context is then an error, for `Auto` it is a fallback)
+    std::string software_reason;  // `Auto` without OpenGL: why (logged once by the host); empty otherwise
+};
+// `window`: the run has `--window`; `sdl`: the build has SDL3 (the OpenGL backend and the window need it).
+GpuPlan plan_gpu(GpuMode mode, bool window, bool sdl);
+
 }  // namespace arm11host

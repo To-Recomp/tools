@@ -158,9 +158,35 @@ void test_controller() {
     CHECK(!c.input().touching);
 }
 
+void test_gpu_plan() {
+    GpuMode m;
+    CHECK(parse_gpu_mode("auto", m) && m == GpuMode::Auto);
+    CHECK(parse_gpu_mode("software", m) && m == GpuMode::Software);
+    CHECK(parse_gpu_mode("gl", m) && m == GpuMode::Gl);
+    CHECK(!parse_gpu_mode("vulkan", m) && !parse_gpu_mode("", m) && !parse_gpu_mode("GL", m));
+    // auto: OpenGL only with a window and SDL; otherwise software, with the reason
+    GpuPlan p = plan_gpu(GpuMode::Auto, true, true);
+    CHECK(p.try_gl && p.software_reason.empty());
+    p = plan_gpu(GpuMode::Auto, false, true);
+    CHECK(!p.try_gl && p.software_reason.find("no window") != std::string::npos);
+    p = plan_gpu(GpuMode::Auto, true, false);
+    CHECK(!p.try_gl && p.software_reason.find("SDL3") != std::string::npos);
+    p = plan_gpu(GpuMode::Auto, false, false);
+    CHECK(!p.try_gl && !p.software_reason.empty());
+    // explicit: software never tries, gl always tries (a missing context is then the host's error), neither explains itself
+    for (bool w : {false, true})
+        for (bool sdl : {false, true}) {
+            p = plan_gpu(GpuMode::Software, w, sdl);
+            CHECK(!p.try_gl && p.software_reason.empty());
+            p = plan_gpu(GpuMode::Gl, w, sdl);
+            CHECK(p.try_gl && p.software_reason.empty());
+        }
+}
+
 }  // namespace
 
 int main() {
+    test_gpu_plan();
     test_script();
     test_script_text();
     test_layout();

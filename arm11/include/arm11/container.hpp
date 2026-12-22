@@ -29,6 +29,7 @@ struct ExHeader {
     uint32_t stack_size = 0;
     uint32_t bss_size = 0;
     uint64_t program_id = 0;
+    uint64_t save_data_size = 0;  // SCI "save data size" (+0x1C0): the size of the title's save archive
 };
 
 struct ExeFsFile {
