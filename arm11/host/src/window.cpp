@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <map>
 #include <vector>
 
@@ -216,7 +217,7 @@ void Window::size(float& w, float& h) const { impl_->window_size(w, h); }
 
 ctrhle::Input Window::input() const { return impl_->pad.input(); }
 
-void Window::present(const ctrhle::pica::Image* top, const ctrhle::pica::Image* bottom) {
+void Window::present(const ctrhle::pica::Image* top, const ctrhle::pica::Image* bottom, ctrhle::pica::Image* capture) {
     Impl& i = *impl_;
     if (i.opengl) return;  // the GPU backend draws into the window
     const ctrhle::pica::Image* imgs[2] = {top, bottom};
@@ -229,6 +230,16 @@ void Window::present(const ctrhle::pica::Image* top, const ctrhle::pica::Image* 
         SDL_UpdateTexture(i.tex[s], nullptr, img->rgba.data(), int(img->width * 4));
         const SDL_FRect dst{rects[s]->x, rects[s]->y, rects[s]->w, rects[s]->h};
         SDL_RenderTexture(i.renderer, i.tex[s], nullptr, &dst);
+    }
+    if (capture) {
+        if (SDL_Surface* raw = SDL_RenderReadPixels(i.renderer, nullptr)) {
+            if (SDL_Surface* s = SDL_ConvertSurface(raw, SDL_PIXELFORMAT_RGBA32)) {
+                capture->width = uint32_t(s->w), capture->height = uint32_t(s->h), capture->rgba.resize(size_t(s->w) * size_t(s->h) * 4);
+                for (int y = 0; y < s->h; y++) std::memcpy(&capture->rgba[size_t(y) * size_t(s->w) * 4], static_cast<uint8_t*>(s->pixels) + size_t(y) * size_t(s->pitch), size_t(s->w) * 4);
+                SDL_DestroySurface(s);
+            }
+            SDL_DestroySurface(raw);
+        }
     }
     SDL_RenderPresent(i.renderer);
 }

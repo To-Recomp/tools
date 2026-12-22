@@ -200,6 +200,12 @@ void test_fragment() {
     CHECK(u.find("int ar = cr.x;") != std::string::npos);
     CHECK(u.find("int a0") == std::string::npos);
 
+    // alpha test functions 0 (never) and 1 (always) are not comparisons
+    gl::FragmentKey never = k, always = k;
+    never.alpha_func = 0, always.alpha_func = 1;
+    CHECK(gl::generate_fragment_shader(never).find("  discard;\n") != std::string::npos);
+    CHECK(gl::generate_fragment_shader(always).find("discard") == std::string::npos);
+
     // keys that differ produce different cache strings, equal keys the same
     gl::FragmentKey x = k, y = k;
     CHECK_EQ(x.serialize(), y.serialize());

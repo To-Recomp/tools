@@ -1408,8 +1408,8 @@ void Gpu::memory_changed(uint32_t paddr, uint32_t bytes) { backend_->memory_chan
 
 void Gpu::flush_to_memory(uint32_t paddr, uint32_t bytes) { backend_->flush_to_memory(paddr, bytes); }
 
-bool Gpu::present(const ScreenRef* screens, const PresentRect* rects, uint32_t out_width, uint32_t out_height) {
-    return backend_->present(screens, rects, out_width, out_height);
+bool Gpu::present(const ScreenRef* screens, const PresentRect* rects, uint32_t out_width, uint32_t out_height, Image* capture) {
+    return backend_->present(screens, rects, out_width, out_height, capture);
 }
 
 const char* Gpu::backend_name() const { return backend_->name(); }

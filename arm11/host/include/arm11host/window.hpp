@@ -32,8 +32,8 @@ public:
     bool uses_opengl() const;
     ScreenLayout layout() const;
     void size(float& w, float& h) const;
-    // Draws the screens (null: black).
-    void present(const ctrhle::pica::Image* top, const ctrhle::pica::Image* bottom);
+    // Draws the screens (null: black). `capture` receives the window's pixels as shown (RGBA, top row first).
+    void present(const ctrhle::pica::Image* top, const ctrhle::pica::Image* bottom, ctrhle::pica::Image* capture = nullptr);
 
 private:
     struct Impl;

@@ -110,7 +110,7 @@ public:
     // The guest (or a service) is about to read [paddr, paddr + bytes) of physical memory: a backend that keeps surfaces on the host writes them back first.
     void flush_to_memory(uint32_t paddr, uint32_t bytes);
     // Draws the two screens into the backend's own output (a window), true when it did.
-    bool present(const ScreenRef* screens, const PresentRect* rects, uint32_t out_width, uint32_t out_height);
+    bool present(const ScreenRef* screens, const PresentRect* rects, uint32_t out_width, uint32_t out_height, Image* capture = nullptr);
     const char* backend_name() const;
     std::string backend_summary();
     // Threads besides the calling one that shade the pixels of a draw (tiles of the target); 0 shades on the calling thread. The image does not depend

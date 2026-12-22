@@ -10,6 +10,7 @@
 #include "ctrhle/dsp_model.hpp"
 #include "ctrhle/hle.hpp"
 #include "ctrhle/pica.hpp"
+#include "ctrhle/pica_shadow.hpp"
 
 namespace ctrhle {
 
@@ -83,6 +84,7 @@ public:
     // The screen (0 top, 1 bottom) as the LCD shows it now: the active framebuffer the title handed over, read from physical memory.
     bool read_screen(uint32_t screen, pica::Image& img);
     std::string gpu_summary() const;
+    std::string shadow_summary() const;
     // Where the two screens are in physical memory (valid = false: no framebuffer yet). Call under the Hle lock.
     void screen_refs(pica::ScreenRef refs[2]) const;
     void log_draws(uint32_t n) { gpu_->log_draws(n); }
@@ -111,6 +113,7 @@ private:
     struct PhysMem;
     std::unique_ptr<PhysMem> phys_;
     std::unique_ptr<pica::Gpu> gpu_;
+    std::unique_ptr<pica::GpuShadow> shadow_;
     uint32_t gx_seen_ = 0;  // bit n: the log line of GX command n was printed
     bool shm_ready();
     void queue_interrupt(uint32_t client, Interrupt i);

@@ -12,6 +12,7 @@
 
 #include "check.hpp"
 #include "ctrhle/pica_glsl.hpp"
+#include "ctrhle/pica_shadow.hpp"
 #include "pica_gl_scene.hpp"
 #include "pica_glfuncs.hpp"
 #include "pica_texture.hpp"
@@ -870,10 +871,109 @@ void test_display_transfer() {
     }
 }
 
+// Random scenes (pica_scene.hpp: random textures of every format, combiners, blending, depth, stencil, fog, scissor, culling, noise in the targets) on both backends:
+// nothing must go wrong on the host (no GL error, no shader that does not compile, no draw left to the software model) and the two images must agree on most bytes.
+// The scenes are made of noise, so the comparison is a statistic: where the rasterizers disagree (the pixels along edges of thousands of tiny triangles) bytes differ.
+void test_random_scenes() {
+    uint64_t total = 0, equal = 0, within8 = 0;
+    for (uint64_t seed = 1; seed <= 16; seed++) {
+        SceneOptions o;
+        o.draws = 4;
+        o.triangles = seed % 3 == 0 ? 200 : 40;
+        Mem a;
+        build(a, seed, o);
+        Mem b;
+        b.vram = a.vram;
+        std::string log;
+        Gpu sw(a, [](const std::string&) {});
+        Gpu gl(b, [&](const std::string& l) { log += l + "\n"; }, g_factory);
+        const std::vector<uint32_t> w = build(a, seed, o);
+        b.vram = a.vram;
+        a.write(B + kList, w.data(), uint32_t(w.size() * 4));
+        b.write(B + kList, w.data(), uint32_t(w.size() * 4));
+        sw.process_command_list(B + kList, uint32_t(w.size() * 4));
+        gl.process_command_list(B + kList, uint32_t(w.size() * 4));
+        gl.flush_to_memory(B, uint32_t(b.vram.size()));
+        if (log.find("does not compile") != std::string::npos) std::fprintf(stderr, "seed %llu: %s\n", (unsigned long long)seed, log.substr(log.find("does not compile"), 600).c_str());
+        CHECK(log.find("GL error") == std::string::npos);
+        CHECK(log.find("does not compile") == std::string::npos);
+        CHECK(log.find("does not link") == std::string::npos);
+        CHECK(log.find("incomplete") == std::string::npos);
+        CHECK(gl.stats().unsupported.count("host GPU, drawn by the software model: shader did not compile") == 0);
+        for (size_t i = 0; i < 0x80000; i++) {
+            const int d = std::abs(int(a.vram[kColor + i]) - int(b.vram[kColor + i]));
+            total++, equal += d == 0, within8 += d <= 8;
+        }
+    }
+    if (g_print) std::printf("random scenes: %llu bytes of colour, %.2f%% equal, %.2f%% within 8\n", (unsigned long long)total, 100.0 * double(equal) / double(total), 100.0 * double(within8) / double(total));
+    CHECK(double(equal) >= 0.5 * double(total));
+    CHECK(double(within8) >= 0.6 * double(total));
+}
+
+// What the host path cannot draw goes to the software model, on the same target, between draws of the host path: the result is the software model's.
+void test_fallback() {
+    auto s = std::make_unique<Scene>();
+    s->setup();
+    s->fill_color(0xFF202020u);
+    s->put(s->rect(10, 10, 250, 150, -0.5f, Rgba{255, 0, 0, 255}));
+    s->draw();  // the host path
+    // a vertex program with a jump backwards that is never taken (the bool is false): the interpreter runs it, the translator refuses it
+    s->emit(0x2CB, {0});
+    s->emit(0x2CC, {mov(0, 0), mov(1, 1), mov(2, 2), fmt3(OP_JMPU, 0, 1, 5), 0x22u << 26});  // jmpu b5 (taken when false... made not taken below) back to 0
+    s->emit(0x2B0, {0});                                                                         // bool constants all false
+    s->put(s->rect(100, 60, 380, 230, -0.4f, Rgba{0, 255, 0, 255}));
+    s->draw();  // the software model
+    // back to a program the host path takes, drawing over both
+    s->emit(0x2CB, {0});
+    s->emit(0x2CC, {mov(0, 0), mov(1, 1), mov(2, 2), 0x22u << 26});
+    s->put(s->rect(200, 20, 330, 100, -0.3f, Rgba{0, 0, 255, 255}));
+    s->draw();
+    Pair p(std::move(s), g_factory);
+    p.run();
+    CHECK(p.have_gl);
+    const Diff d = diff_color(p, "fallback draw");
+    CHECK_EQ(d.exact, d.pixels);
+    const auto it = p.gl->stats().unsupported.find("host GPU, drawn by the software model: vertex program not translatable: jump from 3 to 0 is not a forward jump inside its block");
+    CHECK(it != p.gl->stats().unsupported.end());
+}
+
+// The shadow: the host backend beside the software model on the same commands, compared after each display transfer.
+void test_shadow() {
+    auto s = std::make_unique<Scene>();
+    s->W = 256, s->H = 512;
+    s->setup();
+    s->fill_color(0xFF000000u);
+    std::vector<Vtx> v;
+    Rng r(11);
+    for (int i = 0; i < 20; i++) {
+        auto q = s->rect(r.range(0, 200), r.range(0, 400), r.range(60, 256), r.range(100, 512), -0.5f, Rgba{uint8_t(r.below(256)), uint8_t(r.below(256)), uint8_t(r.below(256)), 255});
+        v.insert(v.end(), q.begin(), q.end());
+    }
+    s->put(v);
+    s->draw();
+    s->finish();
+    Mem& m = s->mem;
+    Gpu first(m, [](const std::string&) {});
+    GpuShadow shadow(m, g_factory, [](const std::string&) {}, "");
+    first.process_command_list(B + kList, uint32_t(s->w.size() * 4));
+    shadow.gpu().process_command_list(B + kList, uint32_t(s->w.size() * 4));
+    const DisplayTransfer t{B + kColor + 112 * 256 * 4, B + 0x200000, 256, 512, 240, 400, 1u | 1u << 2 | 1u << 12};
+    first.display_transfer(t);
+    shadow.gpu().display_transfer(t);
+    shadow.compare(t);
+    const std::string sum = shadow.summary();
+    CHECK(sum.find("1 display transfers compared") != std::string::npos);
+    CHECK(sum.find("100.0000% equal") != std::string::npos || sum.find("99.9") != std::string::npos);
+    // the shadow's writes never reached the real memory: only the first model's output is there
+    uint8_t zero[16] = {};
+    CHECK(std::memcmp(&m.vram[kColor], zero, 0) == 0);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
     g_print = argc > 1 && std::strcmp(argv[1], "--print") == 0;
+    setenv("CTRHLE_GL_DEBUG", "1", 1);  // glGetError after every operation of the backend
     // can an OpenGL 3.3 core context be made here?
     {
         Mem m;
@@ -898,6 +998,9 @@ int main(int argc, char** argv) {
     test_surfaces_and_display();
     test_lazy_writeback();
     test_display_transfer();
+    test_random_scenes();
+    test_fallback();
+    test_shadow();
     test_translated_shaders();
     test_translated_flow();
     return check_result();

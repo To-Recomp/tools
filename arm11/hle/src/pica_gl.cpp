@@ -325,9 +325,9 @@ public:
         sw_->memory_changed(paddr, bytes);
     }
     void flush_to_memory(uint32_t paddr, uint32_t bytes) override { th_.call([&] { flush_range(paddr, bytes, "read by the guest"); }); }
-    bool present(const ScreenRef screens[2], const PresentRect rects[2], uint32_t out_width, uint32_t out_height) override {
+    bool present(const ScreenRef screens[2], const PresentRect rects[2], uint32_t out_width, uint32_t out_height, Image* capture) override {
         if (own_window_) return false;
-        th_.call([&] { do_present(screens, rects, out_width, out_height); });
+        th_.call([&] { do_present(screens, rects, out_width, out_height, capture); });
         return true;
     }
     void set_worker_threads(unsigned n) override { sw_->set_worker_threads(n); }
@@ -823,7 +823,7 @@ private:
     }
 
     // ---- presenting --------------------------------------------------------------------------------------------------------------
-    void do_present(const ScreenRef screens[2], const PresentRect rects[2], uint32_t out_w, uint32_t out_h) {
+    void do_present(const ScreenRef screens[2], const PresentRect rects[2], uint32_t out_w, uint32_t out_h, Image* capture) {
         int pw = 0, ph = 0;
         SDL_GetWindowSizeInPixels(window_, &pw, &ph);
         gl.BindFramebuffer(GL_FRAMEBUFFER, 0);
@@ -865,6 +865,12 @@ private:
             gl.DrawArrays(GL_TRIANGLES, 0, 3);
         }
         check_gl("present");
+        if (capture) {
+            std::vector<uint8_t> px(size_t(pw) * ph * 4);
+            gl.ReadPixels(0, 0, pw, ph, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
+            capture->width = uint32_t(pw), capture->height = uint32_t(ph), capture->rgba.resize(px.size());
+            for (int y = 0; y < ph; y++) std::memcpy(&capture->rgba[size_t(y) * pw * 4], &px[size_t(ph - 1 - y) * pw * 4], size_t(pw) * 4);
+        }
         SDL_GL_SwapWindow(window_);
     }
 

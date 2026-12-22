@@ -18,5 +18,7 @@ using LogFn = std::function<void(const std::string&)>;
 Written blit_memory_fill(PhysicalMemory& mem, const LogFn& log, const MemoryFill& f);
 Written blit_texture_copy(PhysicalMemory& mem, const LogFn& log, const TextureCopy& t);
 Written blit_display_transfer(PhysicalMemory& mem, const LogFn& log, const DisplayTransfer& d);
+// The memory a display transfer writes ({0, 0}: the parameters are refused).
+Written display_transfer_extent(const DisplayTransfer& d);
 
 }  // namespace ctrhle::pica

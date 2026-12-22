@@ -159,14 +159,14 @@ bool Hle::screenshot(uint32_t screen, pica::Image& img) {
     return gsp_->read_screen(screen, img);
 }
 
-bool Hle::present_screens(const pica::PresentRect rects[2], uint32_t out_width, uint32_t out_height) {
+bool Hle::present_screens(const pica::PresentRect rects[2], uint32_t out_width, uint32_t out_height, pica::Image* capture) {
     // the framebuffer info is read under the lock; the drawing is not, so that the guest keeps submitting command lists meanwhile
     pica::ScreenRef refs[2];
     {
         std::lock_guard<std::mutex> g(mu_);
         gsp_->screen_refs(refs);
     }
-    return gsp_->gpu().present(refs, rects, out_width, out_height);
+    return gsp_->gpu().present(refs, rects, out_width, out_height, capture);
 }
 
 const char* Hle::gpu_backend_name() const { return gsp_->gpu().backend_name(); }
@@ -184,6 +184,11 @@ std::string Hle::gpu_summary() {
 std::string Hle::gpu_backend_summary() {
     std::lock_guard<std::mutex> g(mu_);
     return gsp_->gpu().backend_summary();
+}
+
+std::string Hle::gpu_shadow_summary() {
+    std::lock_guard<std::mutex> g(mu_);
+    return gsp_->shadow_summary();
 }
 
 std::string Hle::dsp_summary() {

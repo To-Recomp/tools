@@ -63,8 +63,9 @@ public:
     virtual unsigned worker_threads() const { return 0; }
     // Draws the two screens into the output the backend owns (a window): true when it did; false leaves the presentation to the caller (read the LCD
     // framebuffers from memory). Each screen is looked up as a display surface by address before memory is read.
-    virtual bool present(const ScreenRef screens[2], const PresentRect rects[2], uint32_t out_width, uint32_t out_height) {
-        (void)screens, (void)rects, (void)out_width, (void)out_height;
+    // `capture`, when given, receives what was drawn (the output's pixels, RGBA, top row first) before it is shown.
+    virtual bool present(const ScreenRef screens[2], const PresentRect rects[2], uint32_t out_width, uint32_t out_height, Image* capture = nullptr) {
+        (void)screens, (void)rects, (void)out_width, (void)out_height, (void)capture;
         return false;
     }
     // One line about what only this backend counts (empty for none).

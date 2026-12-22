@@ -443,8 +443,8 @@ std::string combine(uint32_t op, const std::string& a, const std::string& b, con
         default: return a;
     }
 }
-const char* compare_op(uint32_t f) {
-    static const char* ops[8] = {"false", "true", "==", "!=", "<", "<=", ">", ">="};
+const char* compare_op(uint32_t f) {  // 0 (never) and 1 (always) are not operators: the caller handles them
+    static const char* ops[8] = {"", "", "==", "!=", "<", "<=", ">", ">="};
     return ops[f & 7];
 }
 
@@ -502,7 +502,10 @@ std::string generate_fragment_shader(const FragmentKey& k) {
     } else if (k.fog_mode) {
         s += "  float depthv = gl_FragCoord.z;\n";
     }
-    if (k.alpha_test) s += fmt("  if (!(outv.a %s u_aref)) discard;\n", compare_op(k.alpha_func));
+    if (k.alpha_test) {
+        if (k.alpha_func == 0) s += "  discard;\n";  // never passes
+        else if (k.alpha_func != 1) s += fmt("  if (!(outv.a %s u_aref)) discard;\n", compare_op(k.alpha_func));
+    }
     if (k.fog_mode) {
         s += k.fog_flip ? "  float fd = 1.0 - depthv;\n" : "  float fd = depthv;\n";
         if (k.fog_mode == 1) {

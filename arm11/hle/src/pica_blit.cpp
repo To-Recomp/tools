@@ -112,6 +112,17 @@ Written blit_texture_copy(PhysicalMemory& mem_, const LogFn& log_, const Texture
     return {t.dst, uint32_t(std::min<uint64_t>(uint64_t(dst) - t.dst, 0xFFFFFFFFu))};
 }
 
+Written display_transfer_extent(const DisplayTransfer& d) {
+    const uint32_t flags = d.flags;
+    const bool flip = flags & 1, linear_in = flags >> 1 & 1, crop = flags >> 2 & 1;
+    const uint32_t ifmt_raw = flags >> 8 & 7, ofmt_raw = flags >> 12 & 7, scaling = flags >> 24 & 3;
+    if (!d.in_width || !d.in_height || !d.out_width || !d.out_height || ifmt_raw > 4 || ofmt_raw > 4 || scaling > 2 || (linear_in && scaling)) return {};
+    const uint32_t ob = bytes_per_pixel(PixelFormat(ofmt_raw));
+    uint32_t dst = d.dst;
+    if (flip && crop) dst += (d.in_width - d.out_width) * (d.out_height - 1) * ob;
+    return {dst, (d.out_width >> (scaling ? 1 : 0)) * (d.out_height >> (scaling == 2 ? 1 : 0)) * ob};
+}
+
 Written blit_display_transfer(PhysicalMemory& mem_, const LogFn& log_, const DisplayTransfer& d) {
     const uint32_t flags = d.flags;
     const bool flip = flags & 1, linear_in = flags >> 1 & 1, crop = flags >> 2 & 1, no_swizzle = flags >> 5 & 1;

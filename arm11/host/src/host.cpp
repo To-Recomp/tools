@@ -21,6 +21,7 @@
 #include "arm11/container.hpp"
 #include "arm11host/audio.hpp"
 #include "arm11host/frontend.hpp"
+#include "ctrhle/png.hpp"
 #ifdef ARM11_HAVE_SDL
 #include "arm11host/window.hpp"
 #include "ctrhle/pica_gl.hpp"
@@ -53,6 +54,8 @@ void usage() {
         "  --gpu-draws AT N     AT seconds after the start log the next N GPU draws in detail (target, viewport, state, first vertices; debugging aid; repeatable)\n"
         "  --trap-invalid AT N  from AT seconds on log the next N invalid VFP operations (a NaN made from numbers: 0/0, 0*inf, inf-inf, sqrt(-x)) with the thread, operands and guest call chain (debugging aid)\n"
         "  --gpu software|gl    the GPU backend: software (the reference model, default) or gl (OpenGL 3.3 core through SDL3: the PICA200 on the host GPU, see ADR 0006; with --window it draws into the window, else into a hidden one)\n"
+        "  --gpu-compare DIR    verification mode: the software model draws as usual and the OpenGL backend (hidden window) draws every command beside it; after each display transfer the two LCD images are compared and the totals logged at the end (frames that differ most go to DIR as PNGs; `-`: none)\n"
+        "  --window-screenshot N FILE  with --window, N seconds after the start write what the window shows (both screens as laid out in it) as FILE (PNG; repeatable)\n"
         "  --gpu-threads N      worker threads of the GPU model besides the calling one (default: the host's cores up to 8, less one; 0 = single thread; the image does not depend on it)\n"
         "  --gpu-dump-dir DIR   with --gpu-draws, also save the render target as DIR/draw-NNNNNN.png after every logged draw that wrote pixels\n"
         "  --peek ADDR N        with every screenshot (and at the end) log N guest words from ADDR; *ADDR+OFF reads from the pointer stored at ADDR (debugging aid; repeatable)\n"
@@ -91,7 +94,9 @@ int run(int argc, char** argv, const arm11rt::Program& program) {
     bool use_window = false, want_audio = false, mute = false;
     std::string wav_path, aac_dump_path;
     int window_scale = 2;
-    bool gpu_gl = false;
+    bool gpu_gl = false, gpu_compare = false;
+    std::string gpu_compare_dir;
+    std::vector<std::pair<double, std::string>> window_shots;
     for (int i = 1; i < argc; i++) {
         const std::string a = argv[i];
         if (a == "--trace") trace = true;
@@ -153,6 +158,12 @@ int run(int argc, char** argv, const arm11rt::Program& program) {
             if (i + 1 < argc && argv[i + 1][0] >= '0' && argv[i + 1][0] <= '9') window_scale = std::atoi(argv[++i]);
         } else if (a == "--trap-invalid" && i + 2 < argc) {
             trap_logs.emplace_back(std::atof(argv[i + 1]), std::atoi(argv[i + 2]));
+            i += 2;
+        } else if (a == "--gpu-compare" && i + 1 < argc) {
+            gpu_compare = true;
+            gpu_compare_dir = argv[++i] == std::string("-") ? "" : argv[i];
+        } else if (a == "--window-screenshot" && i + 2 < argc) {
+            window_shots.emplace_back(std::atof(argv[i + 1]), argv[i + 2]);
             i += 2;
         } else if (a == "--gpu" && i + 1 < argc) {
             const std::string v = argv[++i];
@@ -237,8 +248,12 @@ int run(int argc, char** argv, const arm11rt::Program& program) {
         }
         opt.gpu_backend = ctrhle::pica::gl_backend_factory(gc, [](const std::string& e) { gl_error = e; });
     }
+    if (gpu_compare) {
+        opt.gpu_shadow = ctrhle::pica::gl_backend_factory(ctrhle::pica::GlBackendConfig{}, [](const std::string& e) { std::fprintf(stderr, "3ds-run: --gpu-compare: %s\n", e.c_str()); });
+        opt.gpu_shadow_dir = gpu_compare_dir;
+    }
 #else
-    if (gpu_gl) {
+    if (gpu_gl || gpu_compare) {
         std::fprintf(stderr, "3ds-run: this build has no OpenGL backend (SDL3 was not found when it was configured)\n");
         return 2;
     }
@@ -367,9 +382,14 @@ int run(int argc, char** argv, const arm11rt::Program& program) {
             result = kernel.wait(timeout);
             finished = true;
         }).detach();
-        ctrhle::pica::Image top, bottom;
+        ctrhle::pica::Image top, bottom, shot;
+        std::sort(window_shots.begin(), window_shots.end());
+        size_t next_shot = 0;
+        const auto t_start = std::chrono::steady_clock::now();
         auto next = std::chrono::steady_clock::now();
         while (!finished) {
+            const bool want_shot = next_shot < window_shots.size() &&
+                                   std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count() >= window_shots[next_shot].first;
             if (!win->pump()) break;
             mixer.set(1, win->input());
             if (win->uses_opengl()) {
@@ -377,10 +397,17 @@ int run(int argc, char** argv, const arm11rt::Program& program) {
                 win->size(ww, wh);
                 const ScreenLayout l = win->layout();
                 const ctrhle::pica::PresentRect rects[2] = {{l.top.x, l.top.y, l.top.w, l.top.h}, {l.bottom.x, l.bottom.y, l.bottom.w, l.bottom.h}};
-                kernel.present_screens(rects, uint32_t(ww), uint32_t(wh));
+                kernel.present_screens(rects, uint32_t(ww), uint32_t(wh), want_shot ? &shot : nullptr);
             } else {
                 const bool have_top = kernel.read_screen(0, top), have_bottom = kernel.read_screen(1, bottom);
-                win->present(have_top ? &top : nullptr, have_bottom ? &bottom : nullptr);
+                win->present(have_top ? &top : nullptr, have_bottom ? &bottom : nullptr, want_shot ? &shot : nullptr);
+            }
+            if (want_shot) {
+                const std::string& f = window_shots[next_shot++].second;
+                if (!shot.rgba.empty() && ctrhle::write_png(f, shot.width, shot.height, shot.rgba.data()))
+                    std::fprintf(stderr, "3ds-run: window screenshot %s %ux%u\n", f.c_str(), shot.width, shot.height);
+                else
+                    std::fprintf(stderr, "3ds-run: window screenshot %s failed\n", f.c_str());
             }
             next += std::chrono::microseconds(16667);
             std::this_thread::sleep_until(next);
