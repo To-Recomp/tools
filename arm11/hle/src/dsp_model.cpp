@@ -43,6 +43,15 @@ constexpr uint32_t kBufSize = 20;  // address, length, ps, yn[2], adpcm_dirty, l
 constexpr uint32_t D_PartialReset = 1u << 4, D_Enable = 1u << 16, D_Rate = 1u << 18, D_BufferQueue = 1u << 19, D_PlayPosition = 1u << 21, D_SyncCount = 1u << 28,
                    D_Reset = 1u << 29, D_Embedded = 1u << 30;
 
+// The DSP plays buffers in order of their id (serial number arithmetic: ids wrap), not in order of arrival: an application hands an embedded
+// buffer and slots of the queue over in separate frames and numbers them as it pleases. A buffer already being played keeps the front.
+void enqueue(Source& s, const Source::Buf& b) {
+    size_t at = s.front_started ? 1 : 0;
+    while (at < s.queue.size() && !(int16_t(uint16_t(b.id - s.queue[at].id)) < 0)) at++;
+    s.queue.insert(s.queue.begin() + at, b);
+    s.queued++, s.queued_samples += b.length;
+}
+
 }  // namespace
 
 void DspModel::reset() {
@@ -144,46 +153,64 @@ void DspModel::process_sources(uint32_t rd, uint32_t wr) {
         const uint32_t dirty = rd32(c + C_Dirty);
         const uint16_t qmask = rd16(c + C_BuffersDirty);
         if (dirty & D_Reset) s = Source{};
-        if (dirty & D_PartialReset) s.queue.clear(), s.position = 0, s.fraction = 0, s.front_started = false;
+        // partial reset: the queue is dropped, the buffer being played carries on
+        if (dirty & D_PartialReset) {
+            if (!s.queue.empty()) s.queue.erase(s.queue.begin() + (s.front_started ? 1 : 0), s.queue.end());
+        }
         if (dirty & D_Enable) s.enabled = c[C_Enable] != 0;
         if (dirty & D_SyncCount) s.sync_count = rd16(c + C_SyncCount);
         if (dirty & D_Rate) {
             const float r = rdf(c + C_Rate);
             s.rate = r > 0.0f ? r : 1.0f;
         }
+        // The play position belongs to the embedded buffer it comes with (where that buffer starts). Alone it moves the buffer being played.
+        const uint32_t play_position = rd32_dsp(c + C_PlayPosition);
         if (dirty & D_Embedded) {
             const uint16_t flags2 = rd16(c + C_Flags2);
-            s.queue.push_back({rd32_dsp(c + C_EmbAddr), rd32_dsp(c + C_EmbLen), rd16(c + C_EmbId), bool(flags2 & 2)});
-            s.queued++, s.queued_samples += s.queue.back().length;
+            Source::Buf b{rd32_dsp(c + C_EmbAddr), rd32_dsp(c + C_EmbLen), rd16(c + C_EmbId), bool(flags2 & 2), false, 0};
+            if (dirty & D_PlayPosition) b.start = std::min(play_position, b.length);
+            enqueue(s, b);
+        } else if ((dirty & D_PlayPosition) && !s.queue.empty()) {
+            s.position = std::min(play_position, s.queue.front().length);
         }
         if (dirty & D_BufferQueue) {
             for (uint32_t b = 0; b < 4; b++) {
                 if (!(qmask >> b & 1)) continue;
                 const uint8_t* q = c + C_Buffers + b * kBufSize;
-                s.queue.push_back({rd32_dsp(q), rd32_dsp(q + 4), rd16(q + 0x10), q[0xF] != 0});
-                s.queued++, s.queued_samples += s.queue.back().length;
+                enqueue(s, {rd32_dsp(q), rd32_dsp(q + 4), rd16(q + 0x10), q[0xF] != 0, true, 0});
             }
         }
-        if (dirty & D_PlayPosition) s.position = rd32_dsp(c + C_PlayPosition), s.front_started = false;
         // the DSP acknowledges what it consumed
         if (dirty || qmask) {
             std::memset(c + C_Dirty, 0, 4);
             wr16(c + C_BuffersDirty, 0);
         }
 
-        // one frame of playback: 160 output samples consume rate * 160 input samples
-        if (s.enabled && !s.queue.empty()) {
+        // One frame of playback: 160 output samples consume rate * 160 input samples, whatever the sample format (the lengths are in samples).
+        // A source that has nothing left to play is switched off and reports buffer id 0, the buffer it finished last in "last buffer id".
+        if (s.enabled) {
             s.fraction += double(s.rate) * kSamplesPerFrame;
-            s.active_frames++;
             uint32_t n = uint32_t(s.fraction);
             s.fraction -= n;
-            for (int guard = 0; n > 0 && !s.queue.empty() && guard < 64; guard++) {
+            bool played = false;
+            for (int guard = 0; n > 0 && guard < 256; guard++) {
+                if (s.queue.empty()) {
+                    s.last_id = s.current_id;
+                    s.current_id = 0;
+                    s.current_id_dirty = true;
+                    s.enabled = false;
+                    s.position = 0;
+                    s.fraction = 0;
+                    break;
+                }
                 Source::Buf& f = s.queue.front();
                 if (!s.front_started) {
                     s.front_started = true;
+                    s.position = f.start;
                     s.current_id = f.id;
-                    s.current_id_dirty = true;
+                    if (f.from_queue) s.current_id_dirty = true;
                 }
+                played = true;
                 const uint32_t left = f.length > s.position ? f.length - s.position : 0;
                 const uint32_t step = std::min(n, left);
                 s.position += step;
@@ -192,13 +219,15 @@ void DspModel::process_sources(uint32_t rd, uint32_t wr) {
                 if (s.position >= f.length) {
                     s.position = 0;
                     s.front_started = false;
-                    if (!f.looping || f.length == 0) {
-                        if (s.queue.size() == 1) s.last_id = f.id;
+                    if (f.looping && f.length != 0) {
+                        f.start = 0, f.from_queue = false;  // a loop starts over without being announced again
+                    } else {
                         s.queue.erase(s.queue.begin());
                         s.finished++;
                     }
                 }
             }
+            s.active_frames += played;
         }
         uint8_t* st = status + i * off::StatusSize;
         st[0] = s.enabled;

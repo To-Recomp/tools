@@ -76,6 +76,8 @@ struct Source {
         uint32_t address = 0, length = 0;
         uint16_t id = 0;
         bool looping = false;
+        bool from_queue = true;  // handed over through the four-slot queue; the embedded buffer is not announced by "current buffer id changed"
+        uint32_t start = 0;      // first sample to play (the play position that came with an embedded buffer)
     };
     std::vector<Buf> queue;     // buffers waiting, the one playing first
     uint32_t position = 0;      // samples played of queue.front()

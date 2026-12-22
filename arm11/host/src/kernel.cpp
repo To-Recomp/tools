@@ -921,8 +921,8 @@ void Kernel::install() {
         c.r[0] = kResultSuccess;
     };
 
-    if (serialize_) {  // the application core is free while a thread sleeps or waits, and a long-running thread is preempted at its slow polls
-        for (unsigned i : {0x0Au, 0x22u, 0x24u, 0x25u}) {  // SleepThread, ArbitrateAddress, WaitSynchronization1/N
+    if (serialize_) {  // the application core is free while a thread sleeps, waits or is inside a service call (the service runs on other cores), and a long-running thread is preempted at its slow polls
+        for (unsigned i : {0x0Au, 0x22u, 0x24u, 0x25u, 0x32u}) {  // SleepThread, ArbitrateAddress, WaitSynchronization1/N, SendSyncRequest
             auto inner = h[i];
             h[i] = [this, inner](Cpu& c, uint32_t imm) {
                 baton_.unlock();

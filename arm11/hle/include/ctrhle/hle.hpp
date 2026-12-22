@@ -235,7 +235,9 @@ public:
 private:
     Env& env_;
     Config cfg_;
-    std::mutex mu_;  // all service state: guest threads and the frame thread
+    std::mutex mu_;  // all service state but the DSP's: guest threads and the frame thread
+    std::mutex dsp_mu_;  // the DSP's: its audio frames must not wait for a command list the GPU model is drawing under mu_
+    mutable std::mutex req_mu_;  // requests_, request_index_
     std::map<std::string, std::shared_ptr<Service>> services_;
     std::vector<RequestRecord> requests_;
     std::map<std::pair<std::string, uint32_t>, size_t> request_index_;
