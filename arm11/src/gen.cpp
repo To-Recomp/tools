@@ -15,7 +15,9 @@
 namespace arm11 {
 namespace {
 
-std::string S(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
+#if defined(__GNUC__) || defined(__clang__)
+std::string S(const char* fmt, ...) __attribute__((format(printf, 1, 2)));  // the compiler checks the format strings (GCC, Clang)
+#endif
 std::string S(const char* fmt, ...) {
     char buf[256];
     va_list ap, ap2;
@@ -974,6 +976,9 @@ GenResult generate(const Image& img, const Analysis& an, const GenOptions& opt, 
         "add_executable(3ds-run ${GEN_SOURCES} arm11_program.cpp main.cpp)\n"
         "target_include_directories(3ds-run PRIVATE ${CMAKE_CURRENT_LIST_DIR})\n"
         "target_link_libraries(3ds-run PRIVATE arm11host arm11rt arm11)\n"
+        "if(COMMAND arm11_utf8_manifest)\n"
+        "  arm11_utf8_manifest(3ds-run)\n"
+        "endif()\n"
         "set(ARM11_GEN_OPT \"-O1\" CACHE STRING \"optimization level of the generated code (large functions: -O1 compiles much faster than -O2)\")\n"
         "# The VFP semantics need IEEE single/double arithmetic without fused multiply-add.\n"
         "if(MSVC)\n"

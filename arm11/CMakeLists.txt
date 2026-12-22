@@ -8,6 +8,9 @@ if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
   set(CMAKE_BUILD_TYPE Release)
 endif()
 
+set(ARM11_CMAKE_DIR "${CMAKE_CURRENT_LIST_DIR}/cmake")
+include(${ARM11_CMAKE_DIR}/Utf8Manifest.cmake)
+
 add_library(arm11 STATIC
   src/source.cpp src/sha256.cpp src/lzback.cpp src/container.cpp
   src/arm.cpp src/thumb.cpp src/disasm.cpp src/analysis.cpp src/gen.cpp)
@@ -21,8 +24,10 @@ endif()
 
 add_executable(arm11-analyze src/main.cpp)
 target_link_libraries(arm11-analyze PRIVATE arm11)
+arm11_utf8_manifest(arm11-analyze)
 add_executable(arm11-gen src/gen_main.cpp)
 target_link_libraries(arm11-gen PRIVATE arm11)
+arm11_utf8_manifest(arm11-gen)
 
 # Runtime of the generated code (CPU state, memory map, dispatcher, instruction semantics) and the 3ds-run host (SVCs, process setup).
 # The 3ds-run executable itself is built by the CMake project arm11-gen writes next to the generated sources.

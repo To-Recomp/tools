@@ -314,7 +314,7 @@ int run(int argc, char** argv, const arm11rt::Program& program) {
         });
     }
     if (gpu_threads >= 0) kernel.set_gpu_threads(unsigned(gpu_threads));
-    // the audio outputs: a WAV file and/or the audio device (kept for the life of the process, which ends with _exit)
+    // the audio outputs: a WAV file and/or the audio device (kept for the life of the process, which ends with _Exit)
     static std::unique_ptr<WavWriter> wav;
     if (!wav_path.empty()) {
         std::string werr;
@@ -505,7 +505,7 @@ int run(int argc, char** argv, const arm11rt::Program& program) {
     kernel.log_service_summary();
     std::fflush(stdout);
     std::fflush(stderr);
-    _exit(code);  // other guest threads may be blocked in host waits: do not join them
+    std::_Exit(code);  // other guest threads may be blocked in host waits: do not join them
 }
 
 }  // namespace arm11host
