@@ -374,37 +374,151 @@ void test_hid() {
     CHECK(!r.env.signaled(h[4]));
     r.hle->vblank();
     CHECK(r.env.signaled(h[4]));
+    CHECK(r.env.signaled(h[5]));
+    CHECK(!r.env.signaled(h[6]));  // accelerometer and gyroscope events only while enabled
+    CHECK(!r.env.signaled(h[7]));
     const uint8_t* m = r.env.objs[shm].bytes.data();
-    uint32_t index;
-    std::memcpy(&index, m + 0x10, 4);
-    CHECK(index < 8);
-    uint64_t tick;
-    std::memcpy(&tick, m, 8);
-    CHECK(tick > 1000);
-    for (int i = 0; i < 16; i++) CHECK_EQ(m[0x28 + index * 0x10 + i], 0);  // the newest pad entry is neutral
+    auto u16 = [&](uint32_t off) { uint16_t v; std::memcpy(&v, m + off, 2); return v; };
+    auto u32 = [&](uint32_t off) { uint32_t v; std::memcpy(&v, m + off, 4); return v; };
+    auto u64 = [&](uint32_t off) { uint64_t v; std::memcpy(&v, m + off, 8); return v; };
+    CHECK(u32(0x10) < 8);
+    CHECK(u64(0) > 1000);
+    for (int i = 0; i < 16; i++) CHECK_EQ(m[0x28 + u32(0x10) * 0x10 + i], 0);  // the newest pad entry is neutral
+    // ticks: the one before is the previous update's
+    const uint64_t t1 = u64(0);
+    r.hle->vblank();
+    CHECK_EQ(u64(8), t1);
+    CHECK(u64(0) > t1);
+    // the ring advances by one entry per update and wraps after 8
+    const uint32_t i0 = u32(0x10);
+    r.hle->vblank();
+    CHECK_EQ(u32(0x10), (i0 + 1) % 8);
+    for (int k = 0; k < 7; k++) r.hle->vblank();
+    CHECK_EQ(u32(0x10), (i0 + 8) % 8);
     // keys: held, newly pressed, newly released
-    auto entry = [&](uint32_t k) {
-        uint32_t idx, v[3];
-        std::memcpy(&idx, m + 0x10, 4);
-        std::memcpy(v, m + 0x28 + idx * 0x10, 12);
-        return v[k];
-    };
-    r.hle->set_buttons(ctrhle::key_bit("start") | ctrhle::key_bit("A"));
+    auto entry = [&](uint32_t k) { return u32(0x28 + u32(0x10) * 0x10 + 4 * k); };
+    Input in;
+    in.buttons = ctrhle::key_bit("start") | ctrhle::key_bit("A");
+    r.hle->set_input(in);
     r.hle->vblank();
     CHECK_EQ(entry(0), 0x9u);
     CHECK_EQ(entry(1), 0x9u);
     CHECK_EQ(entry(2), 0u);
+    CHECK_EQ(u32(0x1C), 0x9u);  // the PAD state word
     r.hle->vblank();
     CHECK_EQ(entry(0), 0x9u);
     CHECK_EQ(entry(1), 0u);  // not new any more
-    r.hle->set_buttons(ctrhle::key_bit("A"));
+    in.buttons = ctrhle::key_bit("A");
+    r.hle->set_input(in);
     r.hle->vblank();
     CHECK_EQ(entry(0), 0x1u);
     CHECK_EQ(entry(2), 0x8u);  // Start released
     CHECK_EQ(ctrhle::key_bit("zr"), 1u << 15);
     CHECK_EQ(ctrhle::key_bit("nothing"), 0u);
+    // circle pad: s16 x in the low half, s16 y in the high half; the direction keys 28-31 from +-41
+    in = Input{};
+    in.circle_x = 100, in.circle_y = -156;
+    r.hle->set_input(in);
+    r.hle->vblank();
+    CHECK_EQ(entry(3), uint32_t(100) | uint32_t(uint16_t(-156)) << 16);
+    CHECK_EQ(entry(0), kKeyCpadRight | kKeyCpadDown);
+    CHECK_EQ(entry(1), kKeyCpadRight | kKeyCpadDown);
+    CHECK_EQ(u32(0x1C), 0u);  // not in the PAD register word
+    in.circle_x = -41, in.circle_y = 40;
+    r.hle->set_input(in);
+    r.hle->vblank();
+    CHECK_EQ(entry(0), kKeyCpadLeft);  // 40 is below the threshold
+    CHECK_EQ(entry(2), kKeyCpadRight | kKeyCpadDown);
+    // touch screen (0xA8): index at +0x10, pixel entries at +0x20 (x, y, flag), all zero without a touch
+    const uint32_t ti = u32(0xA8 + 0x10);
+    CHECK(ti < 8);
+    for (int i = 0; i < 8; i++) CHECK_EQ(u32(0xA8 + 0x20 + ti * 8 + i % 2 * 4), 0u);
+    in = Input{};
+    in.touching = true, in.touch_x = 123, in.touch_y = 200;
+    r.hle->set_input(in);
+    r.hle->vblank();
+    const uint32_t ti2 = u32(0xA8 + 0x10);
+    CHECK_EQ(ti2, (ti + 1) % 8);
+    CHECK_EQ(u16(0xA8 + 0x20 + ti2 * 8), 123u);
+    CHECK_EQ(u16(0xA8 + 0x20 + ti2 * 8 + 2), 200u);
+    CHECK_EQ(m[0xA8 + 0x20 + ti2 * 8 + 4], 1);
+    CHECK_EQ(u16(0xA8 + 0x18), 123u * 4095 / 319);  // the raw entry
+    in.touching = false;
+    r.hle->set_input(in);
+    r.hle->vblank();
+    for (int i = 0; i < 8; i++) CHECK_EQ(m[0xA8 + 0x20 + u32(0xA8 + 0x10) * 8 + i], 0);  // released: all zero
+    // motion is sampled only after Enable*
+    in = Input{};
+    in.accel[0] = 5, in.accel[1] = -6, in.accel[2] = 512;
+    in.gyro[0] = 1, in.gyro[1] = 2, in.gyro[2] = 3;
+    r.hle->set_input(in);
+    r.hle->vblank();
+    CHECK_EQ(u32(0x108 + 0x10), 0u);
     CHECK_EQ(r.call(*hid, {0x00110000})[1], 0u);
+    CHECK_EQ(r.call(*hid, {0x00130000})[1], 0u);
+    r.hle->vblank();
+    CHECK(r.env.signaled(h[6]));
+    CHECK(r.env.signaled(h[7]));
+    const uint32_t ai = u32(0x108 + 0x10), gi = u32(0x158 + 0x10);
+    CHECK_EQ(ai, 1u);
+    CHECK_EQ(gi, 1u);
+    CHECK_EQ(u16(0x108 + 0x18), 5u);
+    CHECK_EQ(u16(0x108 + 0x1A), uint16_t(-6));
+    CHECK_EQ(u16(0x108 + 0x1C), 512u);
+    CHECK_EQ(u16(0x108 + 0x20 + ai * 6 + 4), 512u);
+    CHECK_EQ(u16(0x158 + 0x18), 1u);  // the current gyroscope entry: x, y, z
+    CHECK_EQ(u16(0x158 + 0x1A), 2u);
+    CHECK_EQ(u16(0x158 + 0x1C), 3u);
+    CHECK_EQ(u16(0x158 + 0x20 + gi * 6), 1u);  // the array entries: x, z, y
+    CHECK_EQ(u16(0x158 + 0x20 + gi * 6 + 2), 3u);
+    CHECK_EQ(u16(0x158 + 0x20 + gi * 6 + 4), 2u);
+    for (int k = 0; k < 31; k++) r.hle->vblank();
+    CHECK_EQ(u32(0x158 + 0x10), 0u);  // the gyroscope ring has 32 entries
+    CHECK_EQ(r.call(*hid, {0x00120000})[1], 0u);
+    r.hle->vblank();
+    CHECK_EQ(u32(0x108 + 0x10), (ai + 31) % 8);  // no accelerometer update while disabled
+    CHECK_EQ(r.call(*hid, {0x00140000})[1], 0u);
+    // coefficient and calibration
+    auto co = r.call(*hid, {0x00150000});
+    CHECK_EQ(co[0], 0x00150080u);
+    float coef;
+    std::memcpy(&coef, &co[2], 4);
+    CHECK(coef > 14.0f && coef < 15.0f);
+    auto cal = r.call(*hid, {0x00160000});
+    CHECK_EQ(cal[0], 0x00160180u);
+    CHECK_EQ(cal[1], 0u);
     CHECK_EQ(r.call(*hid, {0x00170000})[0], 0x00170080u);
+}
+
+void test_input_mixer() {
+    std::vector<Input> seen;
+    InputMixer mix([&](const Input& in) { seen.push_back(in); });
+    Input a, b;
+    a.buttons = key_bit("A");
+    mix.set(0, a);
+    CHECK_EQ(seen.size(), 1u);
+    mix.set(0, a);  // unchanged: nothing delivered
+    CHECK_EQ(seen.size(), 1u);
+    b.buttons = key_bit("B") | (1u << 28);  // a source cannot set the derived circle pad key bits
+    b.circle_x = 80, b.circle_y = 10;
+    b.touching = true, b.touch_x = 10, b.touch_y = 20;
+    b.accel[0] = 7;
+    mix.set(1, b);
+    CHECK_EQ(seen.back().buttons, key_bit("A") | key_bit("B"));
+    CHECK_EQ(seen.back().circle_x, 80);
+    CHECK(seen.back().touching && seen.back().touch_x == 10);
+    CHECK_EQ(seen.back().accel[0], 7);
+    Input c;
+    c.circle_x = -100, c.circle_y = 0;
+    c.touching = true, c.touch_x = 300, c.touch_y = 5;
+    mix.set(2, c);  // further deflection wins the pad, the highest source the touch
+    CHECK_EQ(seen.back().circle_x, -100);
+    CHECK_EQ(seen.back().touch_x, 300);
+    mix.set(1, Input{});
+    mix.set(2, Input{});
+    CHECK_EQ(seen.back().buttons, key_bit("A"));
+    CHECK(!seen.back().touching);
+    CHECK_EQ(seen.back().circle_x, 0);
 }
 
 struct GspRig : Rig {
@@ -937,6 +1051,7 @@ int main() {
     test_apt_requests();
     test_errf();
     test_hid();
+    test_input_mixer();
     test_gsp();
     test_gsp_without_right();
     test_fs_self_ncch();

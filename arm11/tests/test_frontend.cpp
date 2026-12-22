@@ -1,0 +1,124 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// The front end model without a window: scripted input over time, the two-screen layout and its touch mapping, the controller state.
+#include "arm11host/frontend.hpp"
+#include "check.hpp"
+
+using namespace arm11host;
+using ctrhle::Input;
+using ctrhle::key_bit;
+
+namespace {
+
+void test_script() {
+    InputScript s;
+    CHECK(s.empty());
+    s.add_key(key_bit("A"), 1.0, 0.5);
+    s.add_key(key_bit("UP"), 1.25, 1.0);
+    s.add_stick(100, -50, 2.0, 1.0);
+    s.add_stick(-156, 0, 2.5, 0.2);   // starts later: wins while both are held
+    s.add_touch(10, 20, 3.0, 1.0);
+    s.add_touch(400, 999, 3.5, 1.0);  // out of range: clamped to the bottom screen
+    CHECK(!s.empty());
+    CHECK_EQ(s.end(), 4.5);
+    CHECK(s.at(0.99) == Input{});
+    CHECK_EQ(s.at(1.0).buttons, key_bit("A"));
+    CHECK_EQ(s.at(1.3).buttons, key_bit("A") | key_bit("UP"));
+    CHECK_EQ(s.at(1.5).buttons, key_bit("UP"));  // 1.0 + 0.5: the end is exclusive
+    CHECK_EQ(s.at(2.3).buttons, 0u);
+    CHECK_EQ(s.at(2.1).circle_x, 100);
+    CHECK_EQ(s.at(2.1).circle_y, -50);
+    CHECK_EQ(s.at(2.6).circle_x, -156);
+    CHECK_EQ(s.at(2.8).circle_x, 100);
+    CHECK(!s.at(2.99).touching);
+    CHECK(s.at(3.0).touching && s.at(3.0).touch_x == 10 && s.at(3.0).touch_y == 20);
+    CHECK(s.at(3.6).touching && s.at(3.6).touch_x == 319 && s.at(3.6).touch_y == 239);
+    CHECK(s.at(4.2).touching && s.at(4.2).touch_x == 319);
+    CHECK(!s.at(4.5).touching);
+    // a stick beyond the circle pad's range is held at the range
+    InputScript big;
+    big.add_stick(1000, -1000, 0, 1);
+    CHECK_EQ(big.at(0.5).circle_x, ctrhle::kCirclePadMax);
+    CHECK_EQ(big.at(0.5).circle_y, -ctrhle::kCirclePadMax);
+}
+
+void test_layout() {
+    // exactly two stacked screens: scale 1, the bottom one centred under the top one
+    ScreenLayout l = ScreenLayout::fit(400, 480);
+    CHECK_EQ(l.scale, 1.0f);
+    CHECK(l.top.x == 0 && l.top.y == 0 && l.top.w == 400 && l.top.h == 240);
+    CHECK(l.bottom.x == 40 && l.bottom.y == 240 && l.bottom.w == 320 && l.bottom.h == 240);
+    uint16_t x = 77, y = 77;
+    CHECK(!l.touch_at(10, 100, false, x, y));  // on the top screen: no touch
+    CHECK(x == 77);
+    CHECK(l.touch_at(40, 240, false, x, y) && x == 0 && y == 0);
+    CHECK(l.touch_at(359.9f, 479.9f, false, x, y) && x == 319 && y == 239);
+    CHECK(!l.touch_at(360, 300, false, x, y));
+    CHECK(l.touch_at(1000, 1000, true, x, y) && x == 319 && y == 239);  // clamped to the edge
+    CHECK(l.touch_at(-5, 10, true, x, y) && x == 0 && y == 0);
+    // a larger window: whole-number scale, centred
+    l = ScreenLayout::fit(1000, 1000);
+    CHECK_EQ(l.scale, 2.0f);
+    CHECK(l.top.x == 100 && l.top.y == 20 && l.top.w == 800);
+    CHECK(l.bottom.x == 180 && l.bottom.y == 500);
+    CHECK(l.touch_at(180 + 160 * 2 + 1, 500 + 120 * 2 + 1, false, x, y) && x == 160 && y == 120);
+    // a window smaller than the screens shrinks them
+    l = ScreenLayout::fit(200, 600);
+    CHECK_EQ(l.scale, 0.5f);
+    CHECK_EQ(l.top.w, 200.0f);
+    CHECK(l.touch_at(l.bottom.x + l.bottom.w / 2, l.bottom.y + l.bottom.h / 2, false, x, y) && x == 160 && y == 120);
+}
+
+void test_controller() {
+    ControllerState c;
+    CHECK(c.input() == Input{});
+    c.set(Control::A, true);
+    c.set(Control::Start, true);
+    c.set(Control::ZR, true);
+    CHECK_EQ(c.input().buttons, key_bit("A") | key_bit("START") | key_bit("ZR"));
+    c.set(Control::A, false);
+    CHECK_EQ(c.input().buttons, key_bit("START") | key_bit("ZR"));
+    // the digital pad keys: full deflection, diagonals stay on the circle, opposite keys cancel
+    c.set(Control::PadRight, true);
+    CHECK_EQ(c.input().circle_x, ctrhle::kCirclePadMax);
+    CHECK_EQ(c.input().circle_y, 0);
+    c.set(Control::PadUp, true);
+    CHECK(c.input().circle_x == 110 && c.input().circle_y == 110);  // 156 / sqrt 2
+    c.set(Control::PadLeft, true);
+    CHECK_EQ(c.input().circle_x, 0);
+    CHECK_EQ(c.input().circle_y, ctrhle::kCirclePadMax);
+    c.set(Control::PadLeft, false);
+    c.set(Control::PadRight, false);
+    c.set(Control::PadUp, false);
+    c.set(Control::PadDown, true);
+    CHECK_EQ(c.input().circle_y, -ctrhle::kCirclePadMax);
+    c.set(Control::PadDown, false);
+    // an analog stick: inside the dead zone nothing, full deflection full range, in between rescaled
+    c.set_stick(0.1f, 0.1f);
+    CHECK(c.input().circle_x == 0 && c.input().circle_y == 0);
+    c.set_stick(1, 0);
+    CHECK_EQ(c.input().circle_x, ctrhle::kCirclePadMax);
+    c.set_stick(0, -1);
+    CHECK_EQ(c.input().circle_y, -ctrhle::kCirclePadMax);
+    c.set_stick(1, 1);  // the corner of the stick's square is clamped to the circle
+    CHECK(c.input().circle_x == 110 && c.input().circle_y == 110);
+    c.set_stick(0.575f, 0);  // halfway between the dead zone and the rim
+    CHECK(c.input().circle_x >= 77 && c.input().circle_x <= 79);
+    c.set(Control::PadLeft, true);  // a key takes over from the stick
+    CHECK_EQ(c.input().circle_x, -ctrhle::kCirclePadMax);
+    c.set_stick(0, 0);
+    c.set(Control::PadLeft, false);
+    // touch
+    c.set_touch(true, 12, 34);
+    CHECK(c.input().touching && c.input().touch_x == 12 && c.input().touch_y == 34);
+    c.set_touch(false, 0, 0);
+    CHECK(!c.input().touching);
+}
+
+}  // namespace
+
+int main() {
+    test_script();
+    test_layout();
+    test_controller();
+    return check_result();
+}

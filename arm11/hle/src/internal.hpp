@@ -16,6 +16,7 @@ inline uint32_t rd32(const uint8_t* p) { return p[0] | p[1] << 8 | p[2] << 16 | 
 inline void wr32(uint8_t* p, uint32_t v) {
     p[0] = uint8_t(v), p[1] = uint8_t(v >> 8), p[2] = uint8_t(v >> 16), p[3] = uint8_t(v >> 24);
 }
+inline void wr16(uint8_t* p, uint16_t v) { p[0] = uint8_t(v), p[1] = uint8_t(v >> 8); }
 inline void wr64(uint8_t* p, uint64_t v) {
     wr32(p, uint32_t(v));
     wr32(p + 4, uint32_t(v >> 32));
@@ -140,16 +141,18 @@ class Hid : public TableService {
 public:
     explicit Hid(Hle& h);
     const char* name() const override { return "hid:USER"; }
-    void update();  // one input sample: the held keys (set_buttons), circle pad centred, the pad events are signalled
-    void set_buttons(uint32_t held) { buttons_ = held; }
+    void update();  // one input sample into the next entry of each ring (the last `Input`), the events are signalled
+    void set_input(const Input& in) { input_ = in; }
 
 private:
+    void advance(uint32_t region, uint32_t count, uint32_t& index, uint64_t tick);
     uint32_t shm_handle_ = 0;
     uint8_t* shm_ = nullptr;
     uint32_t events_[5] = {};
-    uint32_t index_ = 0;
-    uint64_t tick_ = 0;
-    uint32_t buttons_ = 0, previous_ = 0;
+    uint32_t pad_index_ = 0, touch_index_ = 0, accel_index_ = 0, gyro_index_ = 0;
+    uint32_t previous_ = 0;  // keys held at the previous update
+    bool accel_enabled_ = false, gyro_enabled_ = false;
+    Input input_;
 };
 
 // Parameters read from the guest at an offset of the command buffer, for the path forms fs uses.

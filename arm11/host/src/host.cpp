@@ -16,6 +16,10 @@
 #include <vector>
 
 #include "arm11/container.hpp"
+#include "arm11host/frontend.hpp"
+#ifdef ARM11_HAVE_SDL
+#include "arm11host/window.hpp"
+#endif
 #include "kernel.hpp"
 
 namespace arm11host {
@@ -23,7 +27,7 @@ namespace {
 
 void usage() {
     std::fputs(
-        "usage: 3ds-run <image> [--partition N] [--trace] [--lenient] [--timeout SECONDS] [--save-dir DIR] [--screenshot N FILE]\n"
+        "usage: 3ds-run <image> [--partition N] [--trace] [--lenient] [--timeout SECONDS] [--save-dir DIR] [--screenshot N FILE] [--window [SCALE]]\n"
         "  <image>      decrypted NCSD (.3ds, .cci) or NCCH (.cxi): the executable the code was generated from\n"
         "  --trace      log every SVC and every function entered (stderr)\n"
         "  --trace-ipc NAME  log every request and reply of the services whose name starts with NAME (e.g. fs:USER, APT)\n"
@@ -33,6 +37,9 @@ void usage() {
         "  --timeout S  stop the process after S seconds (exit status 124)\n"
         "  --screenshot N FILE  N seconds after the start write both LCD framebuffers as FILE-top.png and FILE-bottom.png (repeatable)\n"
         "  --press KEY AT DURATION  hold a key (A B X Y L R ZL ZR START SELECT UP DOWN LEFT RIGHT) from AT seconds for DURATION seconds (repeatable)\n"
+        "  --stick X Y AT DURATION  hold the circle pad at X Y (-156..156, y up) from AT seconds for DURATION seconds (repeatable)\n"
+        "  --touch X Y AT DURATION  touch the bottom screen at pixel X Y (0..319, 0..239) from AT seconds for DURATION seconds (repeatable)\n"
+        "  --window [SCALE]     show both screens in a window (SDL3, if built with it) and take keyboard, game controller and mouse input (see arm11host/window.hpp); SCALE sizes it (default 2)\n"
         "  --gpu-draws AT N     AT seconds after the start log the next N GPU draws in detail (target, viewport, state, first vertices; debugging aid; repeatable)\n"
         "  --trap-invalid AT N  from AT seconds on log the next N invalid VFP operations (a NaN made from numbers: 0/0, 0*inf, inf-inf, sqrt(-x)) with the thread, operands and guest call chain (debugging aid)\n"
         "  --gpu-dump-dir DIR   with --gpu-draws, also save the render target as DIR/draw-NNNNNN.png after every logged draw that wrote pixels\n"
@@ -67,11 +74,9 @@ int run(int argc, char** argv, const arm11rt::Program& program) {
     static std::atomic<int> trap_invalid{0};
     std::vector<std::pair<double, int>> trap_logs;
     std::string gpu_dump_dir;
-    struct Press {
-        double at, duration;
-        uint32_t bit;
-    };
-    std::vector<Press> presses;
+    InputScript script;
+    bool use_window = false;
+    int window_scale = 2;
     for (int i = 1; i < argc; i++) {
         const std::string a = argv[i];
         if (a == "--trace") trace = true;
@@ -98,8 +103,17 @@ int run(int argc, char** argv, const arm11rt::Program& program) {
                 std::fprintf(stderr, "3ds-run: unknown key %s\n", argv[i + 1]);
                 return 2;
             }
-            presses.push_back(Press{std::atof(argv[i + 2]), std::atof(argv[i + 3]), bit});
+            script.add_key(bit, std::atof(argv[i + 2]), std::atof(argv[i + 3]));
             i += 3;
+        } else if (a == "--stick" && i + 4 < argc) {
+            script.add_stick(std::atoi(argv[i + 1]), std::atoi(argv[i + 2]), std::atof(argv[i + 3]), std::atof(argv[i + 4]));
+            i += 4;
+        } else if (a == "--touch" && i + 4 < argc) {
+            script.add_touch(std::atoi(argv[i + 1]), std::atoi(argv[i + 2]), std::atof(argv[i + 3]), std::atof(argv[i + 4]));
+            i += 4;
+        } else if (a == "--window") {
+            use_window = true;
+            if (i + 1 < argc && argv[i + 1][0] >= '0' && argv[i + 1][0] <= '9') window_scale = std::atoi(argv[++i]);
         } else if (a == "--trap-invalid" && i + 2 < argc) {
             trap_logs.emplace_back(std::atof(argv[i + 1]), std::atoi(argv[i + 2]));
             i += 2;
@@ -172,21 +186,20 @@ int run(int argc, char** argv, const arm11rt::Program& program) {
     }
     if (!gpu_dump_dir.empty()) kernel.set_gpu_dump_dir(gpu_dump_dir);
     kernel.start_main();
-    if (!presses.empty()) {
-        // key events in time order: the held mask after each one
-        std::thread([&presses] {
-            std::vector<std::pair<double, std::pair<uint32_t, bool>>> ev;
-            for (const Press& p : presses) {
-                ev.push_back({p.at, {p.bit, true}});
-                ev.push_back({p.at + p.duration, {p.bit, false}});
-            }
-            std::stable_sort(ev.begin(), ev.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+    // input sources: 0 the command line script, 1 the window
+    static ctrhle::InputMixer mixer([](const ctrhle::Input& in) { kernel.set_input(in); });
+    if (!script.empty()) {
+        std::thread([&script] {
             const auto t0 = std::chrono::steady_clock::now();
-            uint32_t held = 0;
-            for (const auto& e : ev) {
-                std::this_thread::sleep_until(t0 + std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double>(e.first)));
-                held = e.second.second ? held | e.second.first : held & ~e.second.first;
-                kernel.set_buttons(held);
+            ctrhle::Input last;
+            const double end = script.end();
+            for (;;) {
+                const double t = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+                const ctrhle::Input in = script.at(t);
+                if (in != last) mixer.set(0, in);
+                last = in;
+                if (t >= end) break;
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
             }
         }).detach();
     }
@@ -224,7 +237,40 @@ int run(int argc, char** argv, const arm11rt::Program& program) {
             }
         }).detach();
     }
-    const int code = kernel.wait(timeout);
+    int code = 0;
+    if (use_window) {
+#ifdef ARM11_HAVE_SDL
+        std::string werr;
+        auto win = Window::create(window_scale, "3ds-run", werr);
+        if (!win) {
+            std::fprintf(stderr, "3ds-run: window: %s\n", werr.c_str());
+            return 2;
+        }
+        std::atomic<bool> finished{false};
+        std::atomic<int> result{0};
+        std::thread([&] {
+            result = kernel.wait(timeout);
+            finished = true;
+        }).detach();
+        ctrhle::pica::Image top, bottom;
+        auto next = std::chrono::steady_clock::now();
+        while (!finished) {
+            if (!win->pump()) break;
+            mixer.set(1, win->input());
+            const bool have_top = kernel.read_screen(0, top), have_bottom = kernel.read_screen(1, bottom);
+            win->present(have_top ? &top : nullptr, have_bottom ? &bottom : nullptr);
+            next += std::chrono::microseconds(16667);
+            std::this_thread::sleep_until(next);
+            if (next < std::chrono::steady_clock::now()) next = std::chrono::steady_clock::now();
+        }
+        code = finished ? result.load() : 0;
+#else
+        std::fprintf(stderr, "3ds-run: this build has no window (SDL3 was not found when it was configured)\n");
+        return 2;
+#endif
+    } else {
+        code = kernel.wait(timeout);
+    }
     for (const Dump& d : dumps) kernel.dump(d.addr, d.len, d.file);
     kernel.log_service_summary();
     std::fflush(stdout);

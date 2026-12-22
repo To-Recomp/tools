@@ -138,8 +138,10 @@ public:
     void peek(uint32_t addr, uint32_t words, bool deref = false, uint32_t offset = 0);
     // Writes `len` guest bytes from `addr` to `file` (unmapped pages as zeros); false when the file cannot be written.
     bool dump(uint32_t addr, uint32_t len, const std::string& file);
-    // The keys the title sees held (3dbrew HID bits).
-    void set_buttons(uint32_t held) { hle_->set_buttons(held); }
+    // The LCD as the title last handed it over (screen 0 top, 1 bottom); false before the first framebuffer.
+    bool read_screen(uint32_t screen, ctrhle::pica::Image& img) { return hle_->screenshot(screen, img); }
+    // The input the title sees (keys, circle pad, touch, motion).
+    void set_input(const ctrhle::Input& in) { hle_->set_input(in); }
     void log_draws(uint32_t n) { hle_->log_draws(n); }
     void set_gpu_dump_dir(const std::string& d) { hle_->set_gpu_dump_dir(d); }
 

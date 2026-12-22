@@ -47,6 +47,20 @@ foreach(t e2e_flow e2e_cases)
   add_test(NAME arm11_${t} COMMAND test_${t})
 endforeach()
 
+# The front end model (scripted input, screen layout, controller state) and, with SDL3, the window with synthetic events on the dummy video driver.
+add_executable(test_frontend test_frontend.cpp)
+target_link_libraries(test_frontend PRIVATE arm11_testlib ctrhle arm11host)
+target_include_directories(test_frontend PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../host/include)
+add_test(NAME arm11_frontend COMMAND test_frontend)
+if(TARGET SDL3::SDL3)
+  set(SDL_TEST_LIBS " $<TARGET_LINKER_FILE:SDL3::SDL3>")
+  add_executable(test_window test_window.cpp)
+  target_link_libraries(test_window PRIVATE arm11_testlib ctrhle arm11host SDL3::SDL3)
+  target_include_directories(test_window PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../host/include)
+  add_test(NAME arm11_window COMMAND test_window)
+  set_tests_properties(arm11_window PROPERTIES ENVIRONMENT "SDL_VIDEODRIVER=dummy;SDL_AUDIODRIVER=dummy")
+endif()
+
 # 3ds-run end to end: arm11-gen on a synthetic NCCH, the generated sources built with the host library.
 foreach(t basic threads mutex_exit arbiter hle_srv hle_gsp hle_errf unimplemented_svc spin bad_call timer thread_gone)
   add_executable(test_host_${t} test_host.cpp)
@@ -54,7 +68,7 @@ foreach(t basic threads mutex_exit arbiter hle_srv hle_gsp hle_errf unimplemente
   target_compile_definitions(test_host_${t} PRIVATE ${E2E_DEFS}
     ARM11_TEST_GEN="$<TARGET_FILE:arm11-gen>"
     ARM11_TEST_HOST_INCLUDE="${CMAKE_CURRENT_SOURCE_DIR}/../host/include"
-    ARM11_TEST_HOST_LIBS="$<TARGET_FILE:arm11host> $<TARGET_FILE:ctrhle> $<TARGET_FILE:arm11rt> $<TARGET_FILE:arm11>")
+    ARM11_TEST_HOST_LIBS="$<TARGET_FILE:arm11host> $<TARGET_FILE:ctrhle> $<TARGET_FILE:arm11rt> $<TARGET_FILE:arm11>${SDL_TEST_LIBS}")
   add_dependencies(test_host_${t} arm11-gen arm11host ctrhle)
   add_test(NAME arm11_host_${t} COMMAND test_host_${t} ${t})
 endforeach()
