@@ -224,6 +224,8 @@ public:
     uint64_t display_transfers() const;
     // One line of GPU statistics, with the features a draw asked for that the model does not implement.
     std::string gpu_summary();
+    // What only the GPU backend counts (surface write-backs by reason, programs compiled, draws left to the software model); empty for the software model.
+    std::string gpu_backend_summary();
     std::string dsp_summary();
 
     Env& env() { return env_; }

@@ -23,6 +23,7 @@
 #include "arm11host/frontend.hpp"
 #ifdef ARM11_HAVE_SDL
 #include "arm11host/window.hpp"
+#include "ctrhle/pica_gl.hpp"
 #endif
 #include "kernel.hpp"
 
@@ -51,6 +52,7 @@ void usage() {
         "  --mute               no audio device, even with --window\n"
         "  --gpu-draws AT N     AT seconds after the start log the next N GPU draws in detail (target, viewport, state, first vertices; debugging aid; repeatable)\n"
         "  --trap-invalid AT N  from AT seconds on log the next N invalid VFP operations (a NaN made from numbers: 0/0, 0*inf, inf-inf, sqrt(-x)) with the thread, operands and guest call chain (debugging aid)\n"
+        "  --gpu software|gl    the GPU backend: software (the reference model, default) or gl (OpenGL 3.3 core through SDL3: the PICA200 on the host GPU, see ADR 0006; with --window it draws into the window, else into a hidden one)\n"
         "  --gpu-threads N      worker threads of the GPU model besides the calling one (default: the host's cores up to 8, less one; 0 = single thread; the image does not depend on it)\n"
         "  --gpu-dump-dir DIR   with --gpu-draws, also save the render target as DIR/draw-NNNNNN.png after every logged draw that wrote pixels\n"
         "  --peek ADDR N        with every screenshot (and at the end) log N guest words from ADDR; *ADDR+OFF reads from the pointer stored at ADDR (debugging aid; repeatable)\n"
@@ -89,6 +91,7 @@ int run(int argc, char** argv, const arm11rt::Program& program) {
     bool use_window = false, want_audio = false, mute = false;
     std::string wav_path, aac_dump_path;
     int window_scale = 2;
+    bool gpu_gl = false;
     for (int i = 1; i < argc; i++) {
         const std::string a = argv[i];
         if (a == "--trace") trace = true;
@@ -151,6 +154,13 @@ int run(int argc, char** argv, const arm11rt::Program& program) {
         } else if (a == "--trap-invalid" && i + 2 < argc) {
             trap_logs.emplace_back(std::atof(argv[i + 1]), std::atoi(argv[i + 2]));
             i += 2;
+        } else if (a == "--gpu" && i + 1 < argc) {
+            const std::string v = argv[++i];
+            if (v != "software" && v != "gl") {
+                usage();
+                return 2;
+            }
+            gpu_gl = v == "gl";
         } else if (a == "--gpu-threads" && i + 1 < argc) {
             gpu_threads = std::atoi(argv[++i]);
         } else if (a == "--gpu-dump-dir" && i + 1 < argc) {
@@ -210,6 +220,29 @@ int run(int argc, char** argv, const arm11rt::Program& program) {
         };
     }
     Options opt;
+#ifdef ARM11_HAVE_SDL
+    // the window of the OpenGL backend exists before the GPU does
+    static std::unique_ptr<Window> win;
+    static std::string gl_error;
+    if (gpu_gl) {
+        ctrhle::pica::GlBackendConfig gc;
+        if (use_window) {
+            std::string werr;
+            win = Window::create(window_scale, "3ds-run", werr, true);
+            if (!win) {
+                std::fprintf(stderr, "3ds-run: window: %s\n", werr.c_str());
+                return 2;
+            }
+            gc.sdl_window = win->native_window();
+        }
+        opt.gpu_backend = ctrhle::pica::gl_backend_factory(gc, [](const std::string& e) { gl_error = e; });
+    }
+#else
+    if (gpu_gl) {
+        std::fprintf(stderr, "3ds-run: this build has no OpenGL backend (SDL3 was not found when it was configured)\n");
+        return 2;
+    }
+#endif
     opt.lenient = lenient;
     opt.parallel = parallel;
     opt.save_dir = save_dir;
@@ -218,6 +251,10 @@ int run(int argc, char** argv, const arm11rt::Program& program) {
     std::string err;
     if (!kernel.setup_process(err)) {
         std::fprintf(stderr, "3ds-run: %s\n", err.c_str());
+        return 2;
+    }
+    if (gpu_gl && std::strcmp(kernel.gpu_backend_name(), "gl") != 0) {
+        std::fprintf(stderr, "3ds-run: --gpu gl: no OpenGL 3.3 core context (%s)\n", gl_error.c_str());
         return 2;
     }
     if (!gpu_dump_dir.empty()) kernel.set_gpu_dump_dir(gpu_dump_dir);
@@ -316,11 +353,13 @@ int run(int argc, char** argv, const arm11rt::Program& program) {
     int code = 0;
     if (use_window) {
 #ifdef ARM11_HAVE_SDL
-        std::string werr;
-        auto win = Window::create(window_scale, "3ds-run", werr);
         if (!win) {
-            std::fprintf(stderr, "3ds-run: window: %s\n", werr.c_str());
-            return 2;
+            std::string werr;
+            win = Window::create(window_scale, "3ds-run", werr);
+            if (!win) {
+                std::fprintf(stderr, "3ds-run: window: %s\n", werr.c_str());
+                return 2;
+            }
         }
         std::atomic<bool> finished{false};
         std::atomic<int> result{0};
@@ -333,8 +372,16 @@ int run(int argc, char** argv, const arm11rt::Program& program) {
         while (!finished) {
             if (!win->pump()) break;
             mixer.set(1, win->input());
-            const bool have_top = kernel.read_screen(0, top), have_bottom = kernel.read_screen(1, bottom);
-            win->present(have_top ? &top : nullptr, have_bottom ? &bottom : nullptr);
+            if (win->uses_opengl()) {
+                float ww, wh;
+                win->size(ww, wh);
+                const ScreenLayout l = win->layout();
+                const ctrhle::pica::PresentRect rects[2] = {{l.top.x, l.top.y, l.top.w, l.top.h}, {l.bottom.x, l.bottom.y, l.bottom.w, l.bottom.h}};
+                kernel.present_screens(rects, uint32_t(ww), uint32_t(wh));
+            } else {
+                const bool have_top = kernel.read_screen(0, top), have_bottom = kernel.read_screen(1, bottom);
+                win->present(have_top ? &top : nullptr, have_bottom ? &bottom : nullptr);
+            }
             next += std::chrono::microseconds(16667);
             std::this_thread::sleep_until(next);
             if (next < std::chrono::steady_clock::now()) next = std::chrono::steady_clock::now();

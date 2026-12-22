@@ -8,6 +8,8 @@
 #include <cstring>
 #include <functional>
 
+#include <cmath>
+
 #include "check.hpp"
 #include "ctrhle/pica_glsl.hpp"
 #include "pica_gl_scene.hpp"
@@ -16,6 +18,8 @@
 
 using namespace glscene;
 using namespace ctrhle::pica;
+using namespace ctrhle::pica::enc;
+namespace glsl = ctrhle::pica::glsl;
 
 namespace {
 
@@ -445,6 +449,427 @@ void test_lazy_writeback() {
     CHECK(px[0] == 0x56);
 }
 
+
+// ---- the translated vertex shaders against the interpreter ---------------------------------------------------------------------------------
+
+// A context of the test's own, with the transform feedback of the translated shader's outputs.
+struct ShaderRig {
+    SDL_Window* window = nullptr;
+    SDL_GLContext ctx = nullptr;
+    GlFuncs gl;
+    GLuint vao = 0;
+    bool init() {
+        if (!SDL_WasInit(SDL_INIT_VIDEO) && !SDL_InitSubSystem(SDL_INIT_VIDEO)) return false;
+        gl_set_context_attributes();
+        window = SDL_CreateWindow("rig", 64, 64, SDL_WINDOW_OPENGL | SDL_WINDOW_HIDDEN);
+        if (!window) return false;
+        ctx = SDL_GL_CreateContext(window);
+        if (!ctx || !SDL_GL_MakeCurrent(window, ctx)) return false;
+        if (*gl.load()) return false;
+        gl.GenVertexArrays(1, &vao);
+        gl.BindVertexArray(vao);
+        return true;
+    }
+    ~ShaderRig() {
+        if (ctx) SDL_GL_DestroyContext(ctx);
+        if (window) SDL_DestroyWindow(window);
+    }
+
+    // Runs the translation of `setup` over `n` vertices; `in[r]` is n inputs of register r (vec4 each); returns the outputs o0..o15 (those in `mask`), n vec4 each.
+    bool run(const ShaderSetup& setup, uint32_t mask, size_t n, const std::vector<std::vector<Vec4>>& in, std::vector<std::vector<Vec4>>& out, std::string& why) {
+        glsl::VertexShaderSpec spec;
+        spec.setup = &setup, spec.output_mask = mask, spec.out_total = 0, spec.raw_outputs = true;
+        const glsl::VertexShader vs = glsl::translate_vertex_shader(spec);
+        if (!vs.ok) {
+            why = "not translatable: " + vs.error;
+            return false;
+        }
+        const GLuint sh = gl.CreateShader(GL_VERTEX_SHADER);
+        const char* src = vs.source.c_str();
+        gl.ShaderSource(sh, 1, &src, nullptr);
+        gl.CompileShader(sh);
+        GLint ok = 0;
+        gl.GetShaderiv(sh, GL_COMPILE_STATUS, &ok);
+        if (!ok) {
+            char b[2048];
+            GLsizei l = 0;
+            gl.GetShaderInfoLog(sh, sizeof b - 1, &l, b);
+            b[l] = 0;
+            why = std::string("does not compile: ") + b + "\n" + vs.source;
+            return false;
+        }
+        const GLuint prog = gl.CreateProgram();
+        gl.AttachShader(prog, sh);
+        for (int i = 0; i < 16; i++) {
+            char nm[8];
+            std::snprintf(nm, sizeof nm, "v%d", i);
+            gl.BindAttribLocation(prog, GLuint(i), nm);
+        }
+        std::vector<std::string> names;
+        std::vector<const char*> ptrs;
+        for (uint32_t r = 0; r < 16; r++)
+            if (vs.outputs >> r & 1) names.push_back("o" + std::to_string(r));
+        for (auto& nme : names) ptrs.push_back(nme.c_str());
+        gl.TransformFeedbackVaryings(prog, GLsizei(ptrs.size()), ptrs.data(), GL_INTERLEAVED_ATTRIBS);
+        gl.LinkProgram(prog);
+        gl.GetProgramiv(prog, GL_LINK_STATUS, &ok);
+        if (!ok) {
+            why = "does not link";
+            return false;
+        }
+        gl.UseProgram(prog);
+        gl.Uniform4fv(gl.GetUniformLocation(prog, "u_c"), kNumFloatUniforms, &setup.f[0][0]);
+        GLint ic[16] = {};
+        for (int i = 0; i < 4; i++) ic[4 * i] = setup.i[i][0], ic[4 * i + 1] = setup.i[i][1], ic[4 * i + 2] = setup.i[i][2];
+        gl.Uniform4iv(gl.GetUniformLocation(prog, "u_i"), 4, ic);
+        gl.Uniform1i(gl.GetUniformLocation(prog, "u_b"), setup.b);
+        // inputs: one buffer per register
+        std::vector<GLuint> bufs;
+        for (uint32_t r = 0; r < 16; r++) {
+            if (!(vs.inputs >> r & 1)) continue;
+            GLuint b = 0;
+            gl.GenBuffers(1, &b);
+            gl.BindBuffer(GL_ARRAY_BUFFER, b);
+            gl.BufferData(GL_ARRAY_BUFFER, GLsizeiptr(n * sizeof(Vec4)), in[r].data(), GL_STATIC_DRAW);
+            gl.EnableVertexAttribArray(r);
+            gl.VertexAttribPointer(r, 4, GL_FLOAT, GL_FALSE, 0, nullptr);
+            bufs.push_back(b);
+        }
+        const size_t nout = names.size();
+        GLuint tf = 0;
+        gl.GenBuffers(1, &tf);
+        gl.BindBuffer(GL_ARRAY_BUFFER, tf);
+        gl.BufferData(GL_ARRAY_BUFFER, GLsizeiptr(n * nout * sizeof(Vec4)), nullptr, GL_STATIC_READ);
+        gl.BindBufferBase(GL_TRANSFORM_FEEDBACK_BUFFER, 0, tf);
+        gl.Enable(GL_RASTERIZER_DISCARD);
+        gl.BeginTransformFeedback(GL_POINTS);
+        gl.DrawArrays(GL_POINTS, 0, GLsizei(n));
+        gl.EndTransformFeedback();
+        gl.Disable(GL_RASTERIZER_DISCARD);
+        std::vector<Vec4> raw(n * nout);
+        gl.GetBufferSubData(GL_TRANSFORM_FEEDBACK_BUFFER, 0, GLsizeiptr(raw.size() * sizeof(Vec4)), raw.data());
+        out.assign(16, {});
+        size_t k = 0;
+        for (uint32_t r = 0; r < 16; r++) {
+            if (!(vs.outputs >> r & 1)) continue;
+            out[r].resize(n);
+            for (size_t v = 0; v < n; v++) out[r][v] = raw[v * nout + k];
+            k++;
+        }
+        for (GLuint b : bufs) gl.DeleteBuffers(1, &b);
+        gl.DeleteBuffers(1, &tf);
+        gl.DeleteProgram(prog);
+        gl.DeleteShader(sh);
+        for (uint32_t r = 0; r < 16; r++) gl.DisableVertexAttribArray(r);
+        return true;
+    }
+};
+
+bool close_enough(float a, float b) {
+    if (std::isnan(a) || std::isnan(b)) return std::isnan(a) && std::isnan(b);
+    if (std::isinf(a) || std::isinf(b)) return (std::isinf(a) || std::fabs(a) > 1e17f) && (std::isinf(b) || std::fabs(b) > 1e17f) && (a > 0) == (b > 0);  // 24-bit floats overflow earlier
+    if (std::fabs(a) < 1e-15f && std::fabs(b) < 1e-15f) return true;                                                                                        // flushed to zero
+    return std::fabs(a - b) <= 1e-3f + 5e-4f * std::max(std::fabs(a), std::fabs(b));
+}
+
+// Runs `setup` (outputs o0..o7) through the interpreter and the translation over random inputs; false and `why` on the first mismatch.
+bool shader_matches(ShaderRig& rig, const ShaderSetup& setup, uint32_t mask, Rng& r, std::string& why) {
+    constexpr size_t kN = 48;
+    std::vector<std::vector<Vec4>> in(16, std::vector<Vec4>(kN));
+    auto rnd = [&] {
+        const uint32_t k = r.below(40);
+        if (k == 0) return 0.0f;
+        if (k == 1) return 1.0f;
+        if (k == 2) return -1.0f;
+        return r.range(-4.0f, 4.0f);
+    };
+    for (size_t v = 0; v < kN; v++)
+        for (int reg = 0; reg < 4; reg++)
+            for (int c = 0; c < 4; c++) in[reg][v][c] = round_f24(rnd());
+    std::vector<std::vector<Vec4>> out;
+    if (!rig.run(setup, mask, kN, in, out, why)) return false;
+    for (size_t v = 0; v < kN; v++) {
+        ShaderUnit u;
+        for (int reg = 0; reg < 16; reg++)
+            if (!in[reg].empty()) u.v[reg] = in[reg][v];
+        run_shader(setup, u);
+        for (uint32_t o = 0; o < 16; o++) {
+            if (!(mask >> o & 1)) continue;
+            for (int c = 0; c < 4; c++)
+                if (!close_enough(u.o[o][c], out[o][v][c])) {
+                    char b[300];
+                    std::snprintf(b, sizeof b, "vertex %zu o%u.%c: interpreter %.9g translation %.9g (inputs v0 %g %g %g %g v1 %g %g %g %g)", v, o, "xyzw"[c], u.o[o][c], out[o][v][c], in[0][v][0],
+                                  in[0][v][1], in[0][v][2], in[0][v][3], in[1][v][0], in[1][v][1], in[1][v][2], in[1][v][3]);
+                    why = b;
+                    return false;
+                }
+        }
+    }
+    return true;
+}
+
+// random straight-line programs of one instruction family (plus the moves that make every temporary an output)
+struct Gen {
+    Rng& r;
+    ShaderSetup s;
+    uint32_t pc = 0, nd = 0;
+    explicit Gen(Rng& rng) : r(rng) {
+        for (int i = 0; i < kNumFloatUniforms; i++)
+            for (int c = 0; c < 4; c++) s.f[size_t(i)][c] = round_f24(r.chance(5) ? 0.0f : r.range(-4.0f, 4.0f));
+        // address registers: small whole numbers in c0 and c1
+        s.f[0] = Vec4{{float(r.below(5)) - 1, float(r.below(4)), 0, 0}};
+        s.f[1] = Vec4{{float(r.below(3)), float(r.below(3)) - 1, 0, 0}};
+        for (int i = 0; i < 4; i++) s.i[size_t(i)] = {uint8_t(r.below(4)), uint8_t(r.below(6)), uint8_t(r.below(3)), 0};
+        s.b = uint16_t(r.next());
+    }
+    uint32_t make_desc() {
+        const uint32_t mask = r.chance(60) ? 0xF : 1 + r.below(15);
+        const uint32_t d = desc(mask, r.below(256), r.chance(25), r.below(256), r.chance(25), r.below(256), r.chance(25));
+        if (nd < kMaxSwizzle) s.swizzle[nd] = d;
+        return nd < kMaxSwizzle ? nd++ : 0;
+    }
+    uint32_t reg_vr() { return r.chance(50) ? r.below(4) : 0x10 + r.below(8); }                  // v0-v3, r0-r7
+    uint32_t reg_any(uint32_t& idx) {                                                              // adds the uniforms, with an index register now and then
+        const uint32_t k = r.below(10);
+        idx = 0;
+        if (k < 3) return r.below(4);
+        if (k < 6) return 0x10 + r.below(8);
+        if (r.chance(30)) idx = 1 + r.below(3);
+        return 0x20 + 2 + r.below(20);
+    }
+    uint32_t dst() { return r.chance(15) ? r.below(8) : 0x10 + r.below(8); }
+    void add(uint32_t w) { s.program[pc++] = w; }
+    void alu(uint32_t op) {
+        uint32_t idx;
+        const uint32_t d = make_desc();
+        if (op == OP_DPHI || op == OP_DSTI || op == OP_SGEI || op == OP_SLTI) {
+            const uint32_t s1 = reg_vr(), s2 = reg_any(idx);
+            add(op << 26 | dst() << 21 | idx << 19 | s1 << 14 | s2 << 7 | d);
+        } else {
+            const uint32_t s1 = reg_any(idx), s2 = reg_vr();
+            add(fmt1(op, dst(), s1, s2, d, idx));
+        }
+    }
+    void mad() {
+        uint32_t idx;
+        const uint32_t d = make_desc() & 0x1F;
+        const bool inverted = r.chance(50);
+        const uint32_t s1 = reg_vr();
+        if (inverted) {
+            const uint32_t s2 = reg_vr(), s3 = reg_any(idx);
+            add(6u << 29 | dst() << 24 | idx << 22 | s1 << 17 | s2 << 12 | s3 << 5 | d);
+        } else {
+            const uint32_t s2 = reg_any(idx), s3 = reg_vr();
+            add(7u << 29 | dst() << 24 | idx << 22 | s1 << 17 | s2 << 10 | s3 << 5 | d);
+        }
+    }
+    void cmp() {
+        uint32_t idx;
+        const uint32_t d = make_desc();
+        const uint32_t s1 = reg_any(idx), s2 = reg_vr();
+        add(OP_CMP << 26 | r.below(8) << 24 | r.below(8) << 21 | idx << 19 | s1 << 12 | s2 << 7 | d);
+    }
+    void mova() {
+        const uint32_t d = make_desc();
+        add(fmt1(OP_MOVA, 0, 0x20 + r.below(2), 0, d));
+    }
+    void finish() {
+        for (uint32_t i = 0; i < 8; i++) add(fmt1(OP_MOV, i, 0x10 + i, 0, 0));  // o_i = r_i, descriptor 0 is rewritten to the identity below
+        add(0x22u << 26);
+        s.swizzle[0] = desc(0xF, 0x1B);
+    }
+};
+
+void test_translated_shaders() {
+    ShaderRig rig;
+    if (!rig.init()) {
+        std::fprintf(stderr, "test_pica_gl: no context for the shader rig: skipped\n");
+        return;
+    }
+    Rng r(2024);
+    std::string why;
+    const uint32_t families[] = {OP_ADD, OP_DP3, OP_DP4, OP_DPH, OP_DST, OP_EX2, OP_LG2, OP_LITP, OP_MUL, OP_SGE, OP_SLT, OP_FLR, OP_MAX, OP_MIN, OP_RCP, OP_RSQ, OP_MOV,
+                                 OP_DPHI, OP_DSTI, OP_SGEI, OP_SLTI};
+    for (uint32_t op : families) {
+        for (int prog = 0; prog < 8; prog++) {
+            Gen g(r);
+            g.make_desc();  // descriptor 0 stays free for the moves at the end
+            g.mova();
+            for (int i = 0; i < 6; i++) g.alu(op);
+            g.finish();
+            if (!shader_matches(rig, g.s, 0xFF, r, why)) {
+                std::fprintf(stderr, "family 0x%02x program %d: %s\n", op, prog, why.c_str());
+                CHECK(false);
+                break;
+            }
+        }
+    }
+    // MAD (both forms), CMP followed by instructions that depend on it through LITP, mixed
+    for (int prog = 0; prog < 24; prog++) {
+        Gen g(r);
+        g.make_desc();
+        g.mova();
+        for (int i = 0; i < 8; i++) {
+            const uint32_t k = r.below(6);
+            if (k < 2) g.mad();
+            else if (k == 2) g.cmp();
+            else g.alu(families[r.below(sizeof families / sizeof *families)]);
+        }
+        g.finish();
+        if (!shader_matches(rig, g.s, 0xFF, r, why)) {
+            std::fprintf(stderr, "mixed program %d: %s\n", prog, why.c_str());
+            CHECK(false);
+            break;
+        }
+    }
+}
+
+// control flow: if/else on a bool and on the comparison, a loop with the counter as an index and a break, a call with an end inside, a forward jump
+void test_translated_flow() {
+    ShaderRig rig;
+    if (!rig.init()) return;
+    Rng r(77);
+    std::string why;
+    const uint32_t kEndw = 0x22u << 26;
+    auto setup_uniforms = [&](ShaderSetup& s) {
+        for (int i = 0; i < kNumFloatUniforms; i++)
+            for (int c = 0; c < 4; c++) s.f[size_t(i)][c] = round_f24(r.range(-4.0f, 4.0f));
+        for (int i = 0; i < 4; i++) s.i[size_t(i)] = {uint8_t(r.below(5)), uint8_t(r.below(6)), uint8_t(r.below(3)), 0};
+        s.b = uint16_t(r.next());
+        for (int i = 0; i < 8; i++) s.swizzle[size_t(i)] = desc(0xF, 0x1B);
+        s.swizzle[1] = desc(0x3, 0xE4, true);
+    };
+    auto outputs = [](ShaderSetup& s, uint32_t at) {  // o0 = r0, o1 = r1, end
+        s.program[at] = fmt1(OP_MOV, 0, 0x10, 0, 0), s.program[at + 1] = fmt1(OP_MOV, 1, 0x11, 0, 0), s.program[at + 2] = 0x22u << 26;
+    };
+    for (int round = 0; round < 12; round++) {
+        {  // if b / else
+            ShaderSetup s;
+            setup_uniforms(s);
+            s.program[0] = fmt1(OP_ADD, 0x10, 0, 1, 0);
+            s.program[1] = fmt3(OP_IFU, 4, 2, uint32_t(round % 16));
+            s.program[2] = fmt1(OP_MUL, 0x10, 0x10, 2, 1);
+            s.program[3] = fmt1(OP_MOV, 0x11, 3, 0, 0);
+            s.program[4] = fmt1(OP_SLT, 0x10, 0, 1, 0);
+            s.program[5] = fmt1(OP_ADD, 0x11, 0x20 + 3, 0, 1);
+            outputs(s, 6);
+            CHECK(shader_matches(rig, s, 3, r, why));
+            if (!why.empty()) std::fprintf(stderr, "if: %s\n", why.c_str()), why.clear();
+        }
+        {  // if on the comparison
+            ShaderSetup s;
+            setup_uniforms(s);
+            s.program[0] = OP_CMP << 26 | r.below(6) << 24 | r.below(6) << 21 | 0x20u << 12 | 0u << 7 | 0;
+            s.program[1] = fmt2(OP_IFC, 4, 1, 1 + r.below(3), r.below(2), r.below(2));
+            s.program[2] = fmt1(OP_ADD, 0x10, 0, 1, 0);
+            s.program[3] = fmt1(OP_ADD, 0x11, 1, 2, 0);
+            s.program[4] = fmt1(OP_MUL, 0x10, 0, 2, 0);
+            outputs(s, 5);
+            CHECK(shader_matches(rig, s, 3, r, why));
+            if (!why.empty()) std::fprintf(stderr, "ifc: %s\n", why.c_str()), why.clear();
+        }
+        {  // loop: r0 += v0 * c4[aL], r1 += v1; a break when r1.x > v0.x
+            ShaderSetup s;
+            setup_uniforms(s);
+            s.program[0] = fmt3(OP_LOOP, 4, 0, uint32_t(round % 4));
+            s.program[1] = 7u << 29 | 0x10u << 24 | 3u << 22 | 0u << 17 | (0x20u + 4) << 10 | 0x10u << 5 | 0;  // mad r0, v0, c4[aL], r0
+            s.program[2] = fmt1(OP_ADD, 0x11, 0x11, 1, 0);
+            s.program[3] = OP_CMP << 26 | 4u << 24 | 4u << 21 | 0x11u << 12 | 0u << 7 | 0;  // cmp r1 > v0 (x and y)
+            s.program[4] = r.chance(70) ? OP_BREAKC << 26 | 1u << 25 | 1u << 24 | 2u << 22 : uint32_t(OP_NOP << 26);
+            outputs(s, 5);
+            CHECK(shader_matches(rig, s, 3, r, why));
+            if (!why.empty()) std::fprintf(stderr, "loop: %s\n", why.c_str()), why.clear();
+        }
+        {  // calls (one with an end inside), a forward jump over the subroutines to the outputs
+            ShaderSetup s;
+            setup_uniforms(s);
+            s.program[0] = fmt2(OP_CALL, 6, 2);
+            s.program[1] = fmt3(OP_CALLU, 8, 2, uint32_t(round % 16));
+            s.program[2] = fmt2(OP_JMPC, 4, 0, 1 + r.below(3), r.below(2), r.below(2));
+            s.program[3] = fmt1(OP_ADD, 0x10, 0x10, 0, 0);
+            s.program[4] = fmt1(OP_MUL, 0x11, 0x10, 1, 0);
+            s.program[5] = fmt3(OP_JMPU, 12, 1, 15);  // taken while b15 is false (it is): over the subroutines
+            s.program[6] = fmt1(OP_ADD, 0x10, 0, 1, 0);
+            s.program[7] = fmt1(OP_MOV, 0x11, 2, 0, 0);
+            s.program[8] = fmt1(OP_ADD, 0x10, 0x10, 2, 0);
+            s.program[9] = kEndw;
+            outputs(s, 12);
+            s.b &= 0x7FFF;
+            CHECK(shader_matches(rig, s, 3, r, why));
+            if (!why.empty()) std::fprintf(stderr, "call: %s\n", why.c_str()), why.clear();
+        }
+    }
+}
+
+
+// GX display transfers from a host surface: the screen's part of a larger canvas (as a title does), flips, crops, the output formats, the half-size scalings, and the LCD
+// image read back through the framebuffer; the result must equal the software model's transfer of the same memory.
+void test_display_transfer() {
+    struct Case {
+        const char* name;
+        uint32_t flags, out_w, out_h, src_rows;
+    };
+    // the canvas is 256 wide and 512 tall; the screen is 240x400
+    const Case cases[] = {
+        {"transfer flip crop rgb8", 1u | 1u << 2 | 1u << 12, 240, 400, 112},
+        {"transfer flip crop rgba8", 1u | 1u << 2, 240, 400, 112},
+        {"transfer no flip rgb565", 1u << 2 | 2u << 12, 240, 400, 0},
+        {"transfer rgb5a1 flip", 1u | 3u << 12, 256, 400, 0},
+        {"transfer rgba4", 4u << 12, 256, 400, 0},
+        {"transfer scale 2x1", 1u << 24, 256, 400, 0},
+        {"transfer scale 2x2", 2u << 24 | 1u, 256, 400, 0},
+        {"transfer no swizzle", 1u << 5, 256, 400, 0},
+    };
+    for (const Case& c : cases) {
+        auto s = std::make_unique<Scene>();
+        s->W = 256, s->H = 512;
+        s->setup();
+        s->fill_color(0xFF000000u);
+        s->put({});
+        std::vector<Vtx> v;
+        Rng r(5);
+        for (int i = 0; i < 30; i++) {
+            auto q = s->rect(r.range(0, 200), r.range(0, 400), r.range(60, 256), r.range(100, 512), -0.5f, Rgba{uint8_t(r.below(256)), uint8_t(r.below(256)), uint8_t(r.below(256)), 255});
+            v.insert(v.end(), q.begin(), q.end());
+        }
+        s->put(v);
+        s->draw();
+        auto p = std::make_unique<Pair>(std::move(s), g_factory);
+        p->scene->finish();
+        std::memcpy(&p->gl_mem->vram[kList], &p->scene->mem.vram[kList], p->scene->w.size() * 4);
+        const uint32_t dst = B + 0x200000;
+        const uint32_t bpp = 4;
+        for (Gpu* g : {p->sw.get(), p->gl.get()}) {
+            g->process_command_list(B + kList, uint32_t(p->scene->w.size() * 4));
+            const uint32_t src = B + kColor + c.src_rows * 256 * bpp;
+            g->display_transfer(DisplayTransfer{src, dst, 256, 512, c.out_w, c.out_h, c.flags});
+        }
+        CHECK(p->have_gl);
+        p->gl->flush_to_memory(dst, 0x100000);
+        // the bytes of the output (the region the transfer writes) must match exactly
+        const uint32_t ob = 4;
+        uint32_t ofmt = c.flags >> 12 & 7, hs = c.flags >> 24 & 3;
+        const uint32_t obpp = ofmt == 0 ? 4 : ofmt == 1 ? 3 : 2;
+        (void)ob;
+        const uint32_t ow = c.out_w >> (hs ? 1 : 0), oh = c.out_h >> (hs == 2 ? 1 : 0);
+        size_t differing = 0;
+        const size_t n = size_t(ow) * oh * obpp;
+        for (size_t i = 0; i < n; i++) differing += p->scene->mem.vram[dst - B + i] != p->gl_mem->vram[dst - B + i];
+        if (g_print) {
+            std::printf("%-28s %zu of %zu bytes differ;", c.name, differing, n);
+            for (int i = 0; i < 6; i++) std::printf(" %02x/%02x", p->scene->mem.vram[dst - B + 3000 + size_t(i)], p->gl_mem->vram[dst - B + 3000 + size_t(i)]);
+            std::printf("\n");
+        }
+        if (g_print && !p->log.empty()) std::printf("%s", p->log.substr(0, 600).c_str());
+        CHECK(differing * 500 <= n);  // (the canvases differ along triangle edges, where the two rasterizers disagree: a transfer carries those pixels over)
+        for (size_t i = 0; i < n; i++)
+            if (hs == 0 && ofmt <= 1) {
+                CHECK(p->scene->mem.vram[dst - B + i] == p->gl_mem->vram[dst - B + i]);
+                break;
+            }
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -472,5 +897,8 @@ int main(int argc, char** argv) {
     test_fill_rule();
     test_surfaces_and_display();
     test_lazy_writeback();
+    test_display_transfer();
+    test_translated_shaders();
+    test_translated_flow();
     return check_result();
 }

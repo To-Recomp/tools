@@ -181,6 +181,11 @@ std::string Hle::gpu_summary() {
     return gsp_->gpu_summary();
 }
 
+std::string Hle::gpu_backend_summary() {
+    std::lock_guard<std::mutex> g(mu_);
+    return gsp_->gpu().backend_summary();
+}
+
 std::string Hle::dsp_summary() {
     std::lock_guard<std::mutex> g(dsp_mu_);
     return dsp_->model().describe();

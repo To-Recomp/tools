@@ -127,6 +127,7 @@ struct Options {
     std::string trace_ipc;     // log the requests of the services whose name starts with this (ctrhle::Config::trace_ipc)
     bool parallel = false;     // run guest threads truly in parallel instead of one at a time on the application core (see Baton)
     bool frame_thread = true;  // the 60 Hz display interrupt thread of gsp::Gpu
+    ctrhle::pica::BackendFactoryFn gpu_backend;  // the GPU backend (ctrhle::Config::gpu_backend); empty: the software model
 };
 
 class Kernel : private ctrhle::Env {
@@ -158,6 +159,9 @@ public:
     void log_draws(uint32_t n) { hle_->log_draws(n); }
     void set_gpu_dump_dir(const std::string& d) { hle_->set_gpu_dump_dir(d); }
     void set_gpu_threads(unsigned n) { hle_->set_gpu_threads(n); }
+    // Draws the screens through the GPU backend (see Hle::present_screens); false when the backend has no output of its own.
+    bool present_screens(const ctrhle::pica::PresentRect rects[2], uint32_t out_width, uint32_t out_height) { return hle_->present_screens(rects, out_width, out_height); }
+    const char* gpu_backend_name() const { return hle_->gpu_backend_name(); }
     uint64_t display_transfers() const { return hle_->display_transfers(); }
 
 private:

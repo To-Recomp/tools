@@ -8,6 +8,7 @@
 #include <condition_variable>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <map>
@@ -241,7 +242,7 @@ const char* kTransferFragment =
     "#version 330 core\n"
     "uniform sampler2D u_src;\n"
     "uniform ivec4 u_p;\n"
-    "uniform ivec2 u_q;\n"
+    "uniform ivec4 u_q;\n"
     "layout(location = 0) out vec4 fragColor;\n"
     "ivec4 px(int x, int m) { return ivec4(texelFetch(u_src, ivec2(x, u_q.x - 1 - m), 0) * 255.0 + 0.5); }\n"
     "int q5(int v) { v >>= 3; return v << 3 | v >> 2; }\n"
@@ -323,7 +324,7 @@ public:
         th_.call([&] { external_write(paddr, bytes); });
         sw_->memory_changed(paddr, bytes);
     }
-    void flush_to_memory(uint32_t paddr, uint32_t bytes) override { th_.call([&] { flush_range(paddr, bytes); }); }
+    void flush_to_memory(uint32_t paddr, uint32_t bytes) override { th_.call([&] { flush_range(paddr, bytes, "read by the guest"); }); }
     bool present(const ScreenRef screens[2], const PresentRect rects[2], uint32_t out_width, uint32_t out_height) override {
         if (own_window_) return false;
         th_.call([&] { do_present(screens, rects, out_width, out_height); });
@@ -340,6 +341,7 @@ public:
                           renderer_.c_str(), (unsigned long long)n_draws_, (unsigned long long)n_fallbacks_, (unsigned long long)n_readbacks_, double(readback_bytes_) / 1e6,
                           (unsigned long long)n_surface_loads_, (unsigned long long)n_texture_uploads_, double(texture_upload_bytes_) / 1e6, (unsigned long long)n_programs_);
             r = b;
+            for (const auto& k : readbacks_by_) r += "; readbacks (" + k.first + "): " + std::to_string(k.second);
         });
         return r;
     }
@@ -383,6 +385,12 @@ private:
     }
 
     void log(const std::string& s) { c_.log("gl: " + s); }
+    // CTRHLE_GL_DEBUG=1: look at glGetError after every operation of the backend (a debugging aid: it costs a round trip each)
+    bool debug_ = std::getenv("CTRHLE_GL_DEBUG") != nullptr;
+    void check_gl(const char* where) {
+        if (!debug_) return;
+        while (const GLenum e = gl.GetError()) log(std::string("GL error ") + std::to_string(e) + " after " + where);
+    }
 
     GLuint compile(GLenum type, const std::string& src) {
         const GLuint sh = gl.CreateShader(type);
@@ -481,7 +489,8 @@ private:
     }
 
     // Brings guest memory up to date with a dirty surface, leaving the bytes [keep_lo, keep_hi) (written by the guest since) alone.
-    void write_back(Surface& s, uint32_t keep_lo = 0, uint32_t keep_hi = 0) {
+    void write_back(Surface& s, const char* why, uint32_t keep_lo = 0, uint32_t keep_hi = 0) {
+        readbacks_by_[why]++;
         std::vector<uint8_t> img(s.bytes);
         const GLuint fbo = fbo_for_read(s);
         gl.BindFramebuffer(GL_READ_FRAMEBUFFER, fbo);
@@ -506,7 +515,7 @@ private:
         } else {
             std::vector<uint8_t> px(size_t(s.w) * s.h * 4);
             gl.ReadPixels(0, 0, GLsizei(s.w), GLsizei(s.h), GL_RGBA, GL_UNSIGNED_BYTE, px.data());
-            const PixelFormat f = color_format(s.fmt);
+            const PixelFormat f = s.kind == Surface::Display ? PixelFormat(s.fmt) : color_format(s.fmt);
             const uint32_t bpp = bytes_per_pixel(f);
             for (uint32_t r = 0; r < s.h; r++)
                 for (uint32_t x = 0; x < s.w; x++) {
@@ -524,6 +533,7 @@ private:
         } else {
             put(s.addr, end);
         }
+        check_gl("readback");
         s.dirty = false;
         invalidate_textures(s.addr, s.bytes);
     }
@@ -548,13 +558,13 @@ private:
     }
 
     // Writes every dirty surface that overlaps [addr, addr + bytes) back to memory.
-    void flush_range(uint32_t addr, uint64_t bytes) {
+    void flush_range(uint32_t addr, uint64_t bytes, const char* why) {
         for (auto& s : surfaces_)
-            if (s->dirty && overlaps(s->addr, s->bytes, addr, bytes)) write_back(*s);
+            if (s->dirty && overlaps(s->addr, s->bytes, addr, bytes)) write_back(*s, why);
     }
-    void flush_all() {
+    void flush_all(const char* why) {
         for (auto& s : surfaces_)
-            if (s->dirty) write_back(*s);
+            if (s->dirty) write_back(*s, why);
     }
 
     // Surfaces over [addr, addr + bytes) are stale (memory was written there): dropped. `preserve`: the guest wrote these bytes after the surface was
@@ -566,7 +576,7 @@ private:
                 i++;
                 continue;
             }
-            if (s.dirty && preserve) write_back(s, addr, uint32_t(std::min<uint64_t>(addr + bytes, 0xFFFFFFFFu)));
+            if (s.dirty && preserve) write_back(s, "guest wrote over it", addr, uint32_t(std::min<uint64_t>(addr + bytes, 0xFFFFFFFFu)));
             destroy(&s);
         }
         invalidate_textures(addr, bytes);
@@ -600,7 +610,7 @@ private:
                 i++;
                 continue;
             }
-            if (o.dirty) write_back(o);
+            if (o.dirty) write_back(o, "another surface over the same memory");
             destroy(&o);
         }
         std::vector<uint8_t> raw;
@@ -608,6 +618,7 @@ private:
             raw.resize(bytes);
             if (!c_.mem.read(addr, raw.data(), bytes)) return nullptr;
         }
+        check_gl("before making a surface");
         auto s = std::make_unique<Surface>();
         s->kind = kind, s->addr = addr, s->w = w, s->h = h, s->fmt = fmt, s->bytes = bytes, s->used = ++tick_;
         if (kind == Surface::Depth) {
@@ -629,6 +640,7 @@ private:
             if (load) px = decode_color(raw.data(), color_format(fmt), w, h);
             s->tex = new_texture(GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, w, h, load ? px.data() : nullptr);
         }
+        check_gl("making a surface");
         n_surface_loads_ += load;
         remember(kind, addr, w, h, fmt);
         if (surfaces_.size() >= 96) evict_one();
@@ -641,7 +653,7 @@ private:
         for (auto& s : surfaces_)
             if (!victim || s->used < victim->used) victim = s.get();
         if (!victim) return;
-        if (victim->dirty) write_back(*victim);
+        if (victim->dirty) write_back(*victim, "evicted");
         destroy(victim);
     }
 
@@ -691,6 +703,7 @@ private:
             gl.ColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
             gl.ClearBufferfv(GL_COLOR, 0, rgba);
         }
+        check_gl("clear");
         s.dirty = true;
         invalidate_textures(s.addr, s.bytes);
         return true;
@@ -719,7 +732,7 @@ private:
                 if (!others && clear_surface(*target, f)) return;
             }
         }
-        flush_range(f.start, f.end > f.start ? f.end - f.start : 0);
+        flush_range(f.start, f.end > f.start ? f.end - f.start : 0, "memory fill");
         const Written w = blit_memory_fill(c_.mem, c_.log, f);
         if (w.bytes) drop_range(w.addr, w.bytes, false);
         sw_->memory_changed(f.start, f.end > f.start ? f.end - f.start : 0);
@@ -729,8 +742,21 @@ private:
         const uint32_t flags = d.flags;
         const bool flip = flags & 1, linear_in = flags >> 1 & 1, crop = flags >> 2 & 1, no_swizzle = flags >> 5 & 1;
         const uint32_t ifmt = flags >> 8 & 7, ofmt = flags >> 12 & 7, scaling = flags >> 24 & 3;
+        // The source is a render target, or the part of one from a whole row of tiles on (a title renders into a canvas larger than the screen and
+        // transfers the screen's part of it: the canvas is 256x512, the screen 240x400 from tile row 14 on).
         Surface* src = nullptr;
-        if (!linear_in && d.in_width && d.in_height && ifmt <= 4 && ofmt <= 4 && scaling <= 2 && d.out_width && d.out_height) src = find_exact(Surface::Color, d.src, d.in_width, d.in_height, register_format(ifmt));
+        uint32_t row0 = 0;
+        if (!linear_in && d.in_width && d.in_height && ifmt <= 4 && ofmt <= 4 && scaling <= 2 && d.out_width && d.out_height) {
+            for (auto& s : surfaces_) {
+                if (s->kind != Surface::Color || s->w != d.in_width || s->fmt != register_format(ifmt) || d.src < s->addr || d.src >= s->addr + s->bytes) continue;
+                const uint32_t row_bytes = s->w * bytes_per_pixel(color_format(s->fmt));
+                if ((d.src - s->addr) % (row_bytes * 8) == 0) {
+                    src = s.get();
+                    row0 = (d.src - s->addr) / row_bytes;
+                    break;
+                }
+            }
+        }
         if (src) {
             const uint32_t hs = scaling ? 1 : 0, vs = scaling == 2 ? 1 : 0;
             const uint32_t ow = d.out_width >> hs, oh = d.out_height >> vs, ob = bytes_per_pixel(PixelFormat(ofmt));
@@ -738,18 +764,18 @@ private:
             if (flip && crop) dst += (d.in_width - d.out_width) * (d.out_height - 1) * ob;
             const uint32_t bytes = ow * oh * ob;
             // the source has to cover what the shader reads
-            if (ow && oh && ow << hs <= src->w && oh << vs <= src->h && ow <= 2048 && oh <= 2048 && uint64_t(dst) + bytes <= 0x30000000ull) {
+            if (ow && oh && ow << hs <= src->w && row0 + (oh << vs) <= src->h && ow <= 2048 && oh <= 2048 && uint64_t(dst) + bytes <= 0x30000000ull) {
                 // memory the destination covers is replaced: other surfaces over it are stale (the source is not one of them: that would be an in-place transfer)
                 if (!overlaps(dst, bytes, src->addr, src->bytes)) {
                     Surface* out = acquire_display(dst, ow, oh, ofmt, no_swizzle, bytes);
                     drop_range(dst, bytes, false, out);
-                    transfer_blit(*src, *out, hs, vs, flip, ofmt);
+                    transfer_blit(*src, row0, *out, hs, vs, flip, ofmt);
                     return;
                 }
             }
         }
         // anything else: through guest memory
-        flush_range(d.src, uint64_t(d.in_width) * d.in_height * 4);
+        flush_range(d.src, uint64_t(d.in_width) * d.in_height * 4, "display transfer source");
         const Written w = blit_display_transfer(c_.mem, c_.log, d);
         if (w.bytes) drop_range(w.addr, w.bytes, false);
         sw_->memory_changed(w.addr, w.bytes);
@@ -769,7 +795,7 @@ private:
         return surfaces_.back().get();
     }
 
-    void transfer_blit(Surface& src, Surface& out, uint32_t hs, uint32_t vs, bool flip, uint32_t ofmt) {
+    void transfer_blit(Surface& src, uint32_t row0, Surface& out, uint32_t hs, uint32_t vs, bool flip, uint32_t ofmt) {
         gl.BindFramebuffer(GL_DRAW_FRAMEBUFFER, fbo_for_read(out));
         gl.Disable(GL_SCISSOR_TEST), gl.Disable(GL_DEPTH_TEST), gl.Disable(GL_BLEND), gl.Disable(GL_STENCIL_TEST), gl.Disable(GL_CULL_FACE);
         gl.Disable(GL_COLOR_LOGIC_OP), gl.Disable(GL_CLIP_DISTANCE0);
@@ -781,15 +807,16 @@ private:
         gl.BindSampler(0, 0);
         gl.Uniform1i(gl.GetUniformLocation(blit_, "u_src"), 0);
         gl.Uniform4i(gl.GetUniformLocation(blit_, "u_p"), GLint(hs), GLint(vs), flip ? 1 : 0, GLint(out.h));
-        gl.Uniform4i(gl.GetUniformLocation(blit_, "u_q"), GLint(src.h), GLint(ofmt), 0, 0);
+        gl.Uniform4i(gl.GetUniformLocation(blit_, "u_q"), GLint(src.h - row0), GLint(ofmt), 0, 0);
         gl.DrawArrays(GL_TRIANGLES, 0, 3);
+        check_gl("display transfer");
         out.dirty = true;
         src.used = tick_;
     }
 
     void do_copy(const TextureCopy& t) {
         const uint64_t span_in = uint64_t(t.size) + (uint64_t(t.size) / std::max<uint32_t>(t.in_width * 16, 16) + 1) * t.in_gap * 16;
-        flush_range(t.src, span_in);
+        flush_range(t.src, span_in, "texture copy source");
         const Written w = blit_texture_copy(c_.mem, c_.log, t);
         if (w.bytes) drop_range(w.addr, w.bytes, false);
         sw_->memory_changed(w.addr, w.bytes);
@@ -818,7 +845,7 @@ private:
                     tex = s->tex, s->used = ++tick_;
                 }
             if (!tex) {  // the screen was not made by a display transfer on the host: whatever memory holds
-                flush_range(r.paddr, uint64_t(r.stride) * r.width);
+                flush_range(r.paddr, uint64_t(r.stride) * r.width, "screen not from a display transfer");
                 Image img;
                 if (!read_lcd_framebuffer(c_.mem, r.paddr, r.format, r.stride, r.width, r.height, img)) continue;
                 if (!screen_tex_[i]) screen_tex_[i] = new_texture(GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, r.width, r.height, img.rgba.data());
@@ -837,6 +864,7 @@ private:
             gl.Uniform1i(gl.GetUniformLocation(present_, "u_kind"), kind);
             gl.DrawArrays(GL_TRIANGLES, 0, 3);
         }
+        check_gl("present");
         SDL_GL_SwapWindow(window_);
     }
 
@@ -873,7 +901,7 @@ private:
                     return s->tex;
                 }
         const uint32_t bytes = texture_chain_bytes(u.fmt, u.w, u.h, u.levels);
-        flush_range(u.addr, bytes);
+        flush_range(u.addr, bytes, "texture over a render target");
         const std::array<uint32_t, 5> key{u.addr, u.fmt, u.w, u.h, u.levels};
         TexEntry& e = textures_[key];
         if (e.tex && e.epoch == epoch_) {
@@ -1001,7 +1029,7 @@ private:
     void fallback(bool indexed, bool verbose, const std::string& why) {
         c_.note_unsupported(("host GPU, drawn by the software model: " + why).c_str(), 1);
         n_fallbacks_++;
-        flush_all();
+        flush_all("software fallback draw");
         sw_->memory_changed(0, 0xFFFFFFFFu);
         sw_->draw(indexed, verbose);
         sw_->command_list(false);  // stored to memory at once
@@ -1013,6 +1041,7 @@ private:
     }
 
     void do_draw(bool indexed, bool verbose) {
+        check_gl("whatever came before the draw");
         const uint32_t* R = c_.regs;
         Stats& st = c_.stats;
         if (bits(R[R_USE_GS], 0, 2) == 2) return fallback(indexed, verbose, "geometry shader stage");
@@ -1108,6 +1137,8 @@ private:
             return;
         }
 
+        auto check = [&](const char* where) { check_gl(where); };
+        check("texture upload");
         gl.BindFramebuffer(GL_FRAMEBUFFER, fbo_for(color, depth));
         gl.Viewport(0, 0, GLsizei(w), GLsizei(h));
         gl.Enable(GL_DEPTH_CLAMP);
@@ -1172,6 +1203,7 @@ private:
             }
         }
 
+        check("pipeline state");
         // vertex data
         gl.BindVertexArray(vao_);
         gl.BindBuffer(GL_ARRAY_BUFFER, vbo_);
@@ -1188,6 +1220,7 @@ private:
         gl.BindBuffer(GL_ELEMENT_ARRAY_BUFFER, ebo_);
         gl.BufferData(GL_ELEMENT_ARRAY_BUFFER, GLsizeiptr(slot.size() * 4), slot.data(), GL_STREAM_DRAW);
 
+        check("vertex data");
         // uniforms
         gl.UseProgram(prog->id);
         gl.Uniform4fv(prog->c, kNumFloatUniforms, &c_.vs.f[0][0]);
@@ -1231,6 +1264,7 @@ private:
             gl.Uniform4i(prog->sc, GLint(bits(R[R_SCISSOR + 1], 0, 10)), GLint(bits(R[R_SCISSOR + 1], 16, 10)), GLint(bits(R[R_SCISSOR + 2], 0, 10)) + 1,
                          GLint(bits(R[R_SCISSOR + 2], 16, 10)) + 1);
 
+        check("uniforms and textures");
         if (verbose) {
             char b[256];
             std::snprintf(b, sizeof b, "gpu: draw %u vertices (%zu distinct)%s topology %u target %ux%u fmt %u @0x%08x depth fmt %u @0x%08x on the host GPU", count, first.size(),
@@ -1239,9 +1273,7 @@ private:
         }
         gl.DrawElements(topo == 1 ? GL_TRIANGLE_STRIP : topo == 2 ? GL_TRIANGLE_FAN : GL_TRIANGLES, GLsizei(slot.size()), GL_UNSIGNED_INT, nullptr);
         n_draws_++;
-        if (verbose) {
-            if (const GLenum e = gl.GetError()) log("GL error " + std::to_string(e) + " after a draw");
-        }
+        check_gl("the draw call");
         if (color_write) color->dirty = true, invalidate_textures(color->addr, color->bytes);
         if (depth && (depth_write || stencil_on)) depth->dirty = true;
     }
@@ -1262,6 +1294,7 @@ private:
     std::map<std::array<uint32_t, 5>, TexEntry> textures_;
     std::unordered_map<std::string, Program> programs_;
     uint64_t epoch_ = 1, tick_ = 0, texture_bytes_total_ = 0;
+    std::map<std::string, uint64_t> readbacks_by_;
     uint64_t n_draws_ = 0, n_fallbacks_ = 0, n_readbacks_ = 0, readback_bytes_ = 0, n_surface_loads_ = 0, n_texture_uploads_ = 0, texture_upload_bytes_ = 0, n_programs_ = 0;
 };
 

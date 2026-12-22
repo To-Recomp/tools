@@ -488,7 +488,7 @@ std::string generate_fragment_shader(const FragmentKey& k) {
             else
                 s += "    ivec3 cr = " + combine(st.cop, cin[0], cin[1], cin[2], true) + ";\n";
             s += "    int ar = " + (st.cop == 7 ? std::string("cr.x") : combine(st.aop, ain[0], ain[1], ain[2], false)) + ";\n";
-            s += fmt("    outv = ivec4(clamp(cr * %u, 0, 255), clamp(ar * %u, 0, 255));\n", st.cscale, st.ascale);
+            s += fmt("    outv = ivec4(clamp(cr * %u, 0, 255), clamp(ar * %u, 0, 255));\n", unsigned(st.cscale), unsigned(st.ascale));
             s += "  }\n";
         }
         s += "  bufv = nextv;\n";
