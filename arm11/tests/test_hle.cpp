@@ -767,6 +767,19 @@ void test_cfg() {
     uint8_t lang = 99;
     r.env.read(kScratch, &lang, 1);
     CHECK_EQ(lang, 1);  // English
+    // the stereo display settings (block 0x00050005, 0x20 bytes of floats): a title computes its camera from them and divides by the screen height
+    // (46.08 mm at +0xC); zeros there made every vertex of a 3D scene NaN
+    auto st = r.call(*cfg, {0x00010082, 0x20, 0x00050005, desc_buffer_write(0x20), kScratch});
+    CHECK_EQ(st[1], 0u);
+    float stereo[8] = {};
+    r.env.read(kScratch, stereo, sizeof stereo);
+    CHECK(stereo[0] == 62.0f && stereo[1] == 289.0f && stereo[2] == 76.80f && stereo[3] == 46.08f);
+    CHECK(stereo[4] == 10.0f && stereo[5] == 5.0f && stereo[6] == 55.58f && stereo[7] == 21.57f);
+    // the sound output mode is stereo (1)
+    CHECK_EQ(r.call(*cfg, {0x00010082, 1, 0x00070001, desc_buffer_write(1), kScratch})[1], 0u);
+    uint8_t mode = 99;
+    r.env.read(kScratch, &mode, 1);
+    CHECK_EQ(mode, 1);
     // an unknown block is an error, not zeros
     CHECK(r.call(*cfg, {0x00010082, 4, 0x00123456, desc_buffer_write(4), kScratch})[1] != 0);
     CHECK(r.env.logged("block 0x00123456"));

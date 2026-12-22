@@ -135,11 +135,13 @@ public:
     // (size, share of non-black pixels). False when the title has not handed over a framebuffer yet.
     bool screenshot(const std::string& file);
     // Logs `words` guest words from `addr` (a debugging aid: what a polling thread is waiting for).
-    void peek(uint32_t addr, uint32_t words);
+    void peek(uint32_t addr, uint32_t words, bool deref = false, uint32_t offset = 0);
     // Writes `len` guest bytes from `addr` to `file` (unmapped pages as zeros); false when the file cannot be written.
     bool dump(uint32_t addr, uint32_t len, const std::string& file);
     // The keys the title sees held (3dbrew HID bits).
     void set_buttons(uint32_t held) { hle_->set_buttons(held); }
+    void log_draws(uint32_t n) { hle_->log_draws(n); }
+    void set_gpu_dump_dir(const std::string& d) { hle_->set_gpu_dump_dir(d); }
 
 private:
     arm11rt::System& sys_;

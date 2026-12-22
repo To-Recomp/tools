@@ -20,6 +20,12 @@ foreach(t dsp y2r pica_shader pica_gpu)
   add_test(NAME arm11_${t} COMMAND test_${t})
 endforeach()
 
+# The invalid-VFP-operation debugging hook of the runtime.
+add_executable(test_invalid_op test_invalid_op.cpp)
+target_link_libraries(test_invalid_op PRIVATE arm11_testlib arm11rt)
+target_include_directories(test_invalid_op PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include)
+add_test(NAME arm11_invalid_op COMMAND test_invalid_op)
+
 # CLI end to end on a synthetic image written by the test itself.
 add_executable(test_cli_image test_cli_image.cpp)
 target_link_libraries(test_cli_image PRIVATE arm11_testlib)

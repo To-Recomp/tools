@@ -12,6 +12,7 @@
 #include <thread>
 
 #include "ctrhle/pica.hpp"
+#include "ctrhle/png.hpp"
 #include "pica_texture.hpp"
 
 namespace ctrhle::pica {
@@ -188,6 +189,25 @@ struct Gpu::Impl {
             g.mem_.write(t.depth_addr, dr.data(), uint32_t(dr.size()));
         }
         t.dirty = false;
+    }
+
+    // debugging aid: the render target as a PNG (see Gpu::set_dump_dir)
+    void dump_target(const std::string& dir, uint32_t seq) {
+        if (!t.valid) return;
+        std::vector<uint8_t> rgba(size_t(t.w) * t.h * 4);
+        for (size_t i = 0; i < size_t(t.w) * t.h; i++) rgba[4 * i] = t.color[i].r, rgba[4 * i + 1] = t.color[i].g, rgba[4 * i + 2] = t.color[i].b, rgba[4 * i + 3] = 255;
+        char name[64];
+        std::snprintf(name, sizeof name, "/draw-%06u.png", seq);
+        write_png(dir + name, t.w, t.h, rgba.data());
+    }
+
+    // the cached render target is stale when memory under it was written by something else (the title clears its depth buffer with a GX fill)
+    void invalidate(uint32_t start, uint32_t bytes) {
+        if (!t.valid) return;
+        auto overlaps = [&](uint32_t a, uint64_t n) { return a < uint64_t(start) + bytes && start < uint64_t(a) + n; };
+        const uint64_t cb = uint64_t(t.w) * t.h * bytes_per_pixel(color_format(t.cfmt));
+        const uint64_t db = t.depth_addr ? uint64_t(t.w) * t.h * depth_bytes(t.dfmt) : 0;
+        if (overlaps(t.color_addr, cb) || (db && overlaps(t.depth_addr, db))) t = Target{};
     }
 
     bool bind() {
@@ -514,13 +534,24 @@ struct Gpu::Impl {
     }
 
     void triangle(const Vertex& v0, const Vertex& v1, const Vertex& v2) {
+        g.stats_.triangles_in++;
         std::vector<Vertex> poly{v0, v1, v2};
-        bool inside = true;
-        for (const auto& v : poly) inside = inside && v.a[S_POS + 2] + v.a[S_POS + 3] >= 0 && v.a[S_POS + 3] > 1e-6f;
+        bool inside = true, finite = true;
+        for (const auto& v : poly) {
+            inside = inside && v.a[S_POS + 2] + v.a[S_POS + 3] >= 0 && v.a[S_POS + 3] > 1e-6f;
+            for (int k = 0; k < 4; k++) finite = finite && std::isfinite(v.a[S_POS + k]);
+        }
+        if (!finite) {
+            g.stats_.tri_nonfinite++;
+            return;
+        }
         if (!inside) {
             g.stats_.triangles_clipped++;
             clip_near(poly);
-            if (poly.size() < 3) return;
+            if (poly.size() < 3) {
+                g.stats_.tri_clip_dropped++;
+                return;
+            }
         }
         for (size_t i = 1; i + 1 < poly.size(); i++) raster(to_screen(poly[0]), to_screen(poly[i]), to_screen(poly[i + 1]));
     }
@@ -532,11 +563,21 @@ struct Gpu::Impl {
         const uint32_t cull = bits(g.regs_[R_CULL], 0, 2);
         int64_t area = edge(a, b, c.x, c.y);
         if (cull == 0 || cull == 3) {
-            if (area == 0) return;
+            if (area == 0) {
+                g.stats_.tri_degenerate++;
+                return;
+            }
             if (area < 0) std::swap(b, c), area = -area;
         } else {
             if (cull == 1) std::swap(b, c), area = edge(a, b, c.x, c.y);  // keep clockwise: turn it around
-            if (area <= 0) return;
+            if (area == 0) {
+                g.stats_.tri_degenerate++;
+                return;
+            }
+            if (area < 0) {
+                g.stats_.tri_culled++;
+                return;
+            }
         }
         g.stats_.triangles++;
         // bounding box in pixels
@@ -547,7 +588,10 @@ struct Gpu::Impl {
         const int64_t sx1 = bits(g.regs_[R_SCISSOR + 1], 0, 10), sy1 = bits(g.regs_[R_SCISSOR + 1], 16, 10), sx2 = bits(g.regs_[R_SCISSOR + 2], 0, 10),
                       sy2 = bits(g.regs_[R_SCISSOR + 2], 16, 10);
         if (smode == 3) x0 = std::max(x0, sx1), x1 = std::min(x1, sx2 + 1), y0 = std::max(y0, sy1), y1 = std::min(y1, sy2 + 1);
-        if (x0 >= x1 || y0 >= y1) return;
+        if (x0 >= x1 || y0 >= y1) {
+            g.stats_.tri_outside++;
+            return;
+        }
         const int64_t bias0 = top_left(b, c) ? 0 : -1, bias1 = top_left(c, a) ? 0 : -1, bias2 = top_left(a, b) ? 0 : -1;
         const float depth_scale = f24_to_f32(g.regs_[R_VP_DEPTH_RANGE]), depth_offset = f24_to_f32(g.regs_[R_VP_DEPTH_NEAR]);
         const bool wbuffer = bits(g.regs_[R_DEPTHMAP], 0, 1) == 0;
@@ -573,7 +617,11 @@ struct Gpu::Impl {
                     const int64_t px = x * 16 + 8, py = y * 16 + 8;
                     const int64_t w0 = edge(b, c, px, py) + bias0, w1 = edge(c, a, px, py) + bias1, w2 = edge(a, b, px, py) + bias2;
                     if (w0 < 0 || w1 < 0 || w2 < 0) continue;
-                    if (smode == 1 && x >= sx1 && x <= sx2 && y >= sy1 && y <= sy2) continue;
+                    if (smode == 1 && x >= sx1 && x <= sx2 && y >= sy1 && y <= sy2) {
+                        L.covered++;
+                        L.fate.scissor++;
+                        continue;
+                    }
                     const float f0 = float(w0), f1 = float(w1), f2 = float(w2), sum = f0 + f1 + f2;
                     if (sum <= 0) continue;
                     const float iw = f0 * a.inv_w + f1 * b.inv_w + f2 * c.inv_w;
@@ -621,6 +669,7 @@ struct Gpu::Impl {
             shade(y0, y1, total);
         }
         if (total.covered) finish_fragments(total);
+        else g.stats_.tri_no_coverage++;
     }
 
     static constexpr int64_t kParallelPixels = 8192, kBandRows = 8;
@@ -630,7 +679,14 @@ struct Gpu::Impl {
         uint64_t covered = 0;  // pixels inside the triangle, each one a fragment (or one more "not implemented" note)
         bool dirty = false;    // the render target was written
         float lod_grad[3][4] = {};  // per texture coordinate set: du/dx, dv/dx, du/dy, dv/dy of the current fragment
-        void merge(const FragLocal& o) { covered += o.covered, dirty = dirty || o.dirty; }
+        struct Fate {
+            uint64_t scissor = 0, alpha = 0, stencil = 0, depth = 0, no_color_write = 0, written = 0, black = 0, transparent = 0;
+        } fate;
+        void merge(const FragLocal& o) {
+            covered += o.covered, dirty = dirty || o.dirty;
+            fate.scissor += o.fate.scissor, fate.alpha += o.fate.alpha, fate.stencil += o.fate.stencil, fate.depth += o.fate.depth;
+            fate.no_color_write += o.fate.no_color_write, fate.written += o.fate.written, fate.black += o.fate.black, fate.transparent += o.fate.transparent;
+        }
     };
 
     void finish_fragments(const FragLocal& L) {
@@ -639,6 +695,9 @@ struct Gpu::Impl {
             return;
         }
         g.stats_.fragments += L.covered;
+        g.stats_.frag_scissor += L.fate.scissor, g.stats_.frag_alpha += L.fate.alpha, g.stats_.frag_stencil += L.fate.stencil, g.stats_.frag_depth += L.fate.depth;
+        g.stats_.frag_no_color_write += L.fate.no_color_write, g.stats_.frag_written += L.fate.written, g.stats_.frag_written_black += L.fate.black;
+        g.stats_.frag_written_transparent += L.fate.transparent;
         for (const char* what : fragment_notes_) g.note_unsupported(what, L.covered);
         if (L.dirty) t.dirty = true;
     }
@@ -764,7 +823,10 @@ struct Gpu::Impl {
 
         // alpha test
         const uint32_t at_reg = g.regs_[R_OM + 4];
-        if (at_reg & 1 && !compare(bits(at_reg, 4, 3), uint32_t(out.a), bits(at_reg, 8, 8))) return;
+        if (at_reg & 1 && !compare(bits(at_reg, 4, 3), uint32_t(out.a), bits(at_reg, 8, 8))) {
+            L.fate.alpha++;
+            return;
+        }
 
         const size_t i = size_t(y) * t.w + x;
         // depth and stencil
@@ -795,12 +857,14 @@ struct Gpu::Impl {
             const uint32_t in_mask = bits(stencil_func, 24, 8), ref = bits(stencil_func, 16, 8);
             if (!compare(bits(stencil_func, 4, 3), ref & in_mask, old_stencil & in_mask)) {
                 stencil_apply(bits(stencil_op, 0, 3));
+                L.fate.stencil++;
                 return;
             }
         }
         if (has_depth && (depth_color_mask & 1)) {
             if (!compare(bits(depth_color_mask, 4, 3), new_depth, t.depth[i])) {
                 if (stencil_on) stencil_apply(bits(stencil_op, 4, 3));
+                L.fate.depth++;
                 return;
             }
         }
@@ -809,7 +873,10 @@ struct Gpu::Impl {
             t.depth[i] = new_depth;
             L.dirty = true;
         }
-        if (!bits(g.regs_[R_FB_ALLOW_COLOR], 0, 4)) return;
+        if (!bits(g.regs_[R_FB_ALLOW_COLOR], 0, 4)) {
+            L.fate.no_color_write++;
+            return;
+        }
         const Rgba d = t.color[i];
         const Color4 dst{d.r, d.g, d.b, d.a};
         Color4 res = out;
@@ -825,6 +892,9 @@ struct Gpu::Impl {
         if (depth_color_mask >> 11 & 1) o.a = uint8_t(res.a);
         t.color[i] = o;
         L.dirty = true;
+        L.fate.written++;
+        if (res.r == 0 && res.g == 0 && res.b == 0) L.fate.black++;
+        if (res.a == 0) L.fate.transparent++;
     }
 
     static Color4 logic_op(const Color4& s, const Color4& d, uint32_t op) {
@@ -979,7 +1049,7 @@ struct Gpu::Impl {
     }
 
     // drawing -----------------------------------------------------------------------------------------------------------------------------
-    void draw(bool indexed) {
+    void draw(bool indexed, bool verbose) {
         Stats& st = g.stats_;
         st.draws++;
         const bool use_gs = bits(g.regs_[R_USE_GS], 0, 2) == 2;
@@ -990,9 +1060,15 @@ struct Gpu::Impl {
         }
         if (bits(g.regs_[R_VS_INPUT_CFG], 24, 8) != 0xA0 && bits(g.regs_[R_VS_INPUT_CFG], 24, 8) != 0x00) g.note_unsupported("unknown shader mode");
         const uint32_t count = g.regs_[R_NUM_VERTICES];
-        if (!count || count > 0x10000) return;
-        if (!bind()) return;
-        if (g.verbose_) {
+        if (!count || count > 0x10000) {
+            st.draws_empty++;
+            return;
+        }
+        if (!bind()) {
+            st.draws_no_target++;
+            return;
+        }
+        if (verbose) {
             char b[600];
             const uint32_t main = g.regs_[R_TEX_MAIN];
             std::snprintf(b, sizeof b,
@@ -1014,6 +1090,7 @@ struct Gpu::Impl {
             std::vector<uint8_t> raw(size_t(count) * (shorts ? 2 : 1));
             if (!g.mem_.read(base + off, raw.data(), uint32_t(raw.size()))) {
                 g.log_("gpu: index buffer outside physical memory: draw skipped");
+                st.draws_bad_buffer++;
                 return;
             }
             for (uint32_t i = 0; i < count; i++) idx[i] = shorts ? raw[2 * i] | raw[2 * i + 1] << 8 : raw[i];
@@ -1032,11 +1109,15 @@ struct Gpu::Impl {
             idx = std::move(vertex_idx);
         }
         std::vector<Attrs> outs;
-        if (!run_vertices(idx, outs)) return;
+        if (!run_vertices(idx, outs)) {
+            st.draws_bad_buffer++;
+            return;
+        }
+        st.draws_assembled++;
         st.vertices += count;
         Assembler as;
         as.topo = bits(g.regs_[R_TOPOLOGY], 8, 2);
-        if (g.verbose_) {
+        if (verbose) {
             for (size_t i = 0; i < outs.size() && i < 8; i++) {
                 const auto& v = to_vertex(outs[i].data()).a;
                 char b[300];
@@ -1070,7 +1151,31 @@ void Gpu::note_unsupported(const char* what, uint64_t times) {
     }
 }
 
-void Gpu::draw(bool indexed) { impl_->draw(indexed); }
+void Gpu::memory_changed(uint32_t paddr, uint32_t bytes) { impl_->invalidate(paddr, bytes); }
+
+void Gpu::draw(bool indexed) {
+    bool verbose = verbose_;
+    for (uint32_t n = log_draws_; !verbose && n > 0;) verbose = log_draws_.compare_exchange_weak(n, n - 1);
+    Stats before;
+    if (verbose) before = stats_;
+    impl_->draw(indexed, verbose);
+    if (!verbose) return;
+    if (!dump_dir_.empty() && stats_.frag_written != before.frag_written) impl_->dump_target(dump_dir_, dump_seq_);
+    dump_seq_++;
+    char b[400];
+    std::snprintf(b, sizeof b,
+                  "gpu:   -> triangles %llu: %llu non-finite, %llu clipped away, %llu degenerate, %llu culled, %llu outside, %llu without pixel; fragments %llu: %llu scissor, %llu alpha test, "
+                  "%llu stencil, %llu depth, %llu colour mask, %llu written (%llu black)",
+                  (unsigned long long)(stats_.triangles_in - before.triangles_in), (unsigned long long)(stats_.tri_nonfinite - before.tri_nonfinite),
+                  (unsigned long long)(stats_.tri_clip_dropped - before.tri_clip_dropped), (unsigned long long)(stats_.tri_degenerate - before.tri_degenerate),
+                  (unsigned long long)(stats_.tri_culled - before.tri_culled), (unsigned long long)(stats_.tri_outside - before.tri_outside),
+                  (unsigned long long)(stats_.tri_no_coverage - before.tri_no_coverage), (unsigned long long)(stats_.fragments - before.fragments),
+                  (unsigned long long)(stats_.frag_scissor - before.frag_scissor), (unsigned long long)(stats_.frag_alpha - before.frag_alpha),
+                  (unsigned long long)(stats_.frag_stencil - before.frag_stencil), (unsigned long long)(stats_.frag_depth - before.frag_depth),
+                  (unsigned long long)(stats_.frag_no_color_write - before.frag_no_color_write), (unsigned long long)(stats_.frag_written - before.frag_written),
+                  (unsigned long long)(stats_.frag_written_black - before.frag_written_black));
+    log_(b);
+}
 
 void Gpu::write_register(uint32_t index, uint32_t value, uint32_t byte_mask) {
     if (index >= kNumRegs) return;

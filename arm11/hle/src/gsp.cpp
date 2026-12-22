@@ -66,7 +66,7 @@ bool Gsp::read_screen(uint32_t screen, pica::Image& img) {
 
 std::string Gsp::gpu_summary() const {
     const pica::Stats& s = gpu_->stats();
-    char b[800];
+    char b[1600];
     std::snprintf(b, sizeof b,
                   "gpu: %llu command lists, %llu register writes, %llu draws (%llu indexed), %llu vertices, %llu triangles (%llu clipped), %llu fragments, %llu shader runs "
                   "(%llu steps, %llu faults), %llu geometry draws, %llu geometry shader runs, %llu fills, %llu display transfers, %llu texture copies",
@@ -76,6 +76,18 @@ std::string Gsp::gpu_summary() const {
                   (unsigned long long)s.geometry_draws, (unsigned long long)s.geometry_runs, (unsigned long long)s.fills,
                   (unsigned long long)s.display_transfers, (unsigned long long)s.texture_copies);
     std::string r = b;
+    std::snprintf(b, sizeof b,
+                  "; gpu fate: draws %llu = %llu empty + %llu no target + %llu bad buffer + %llu assembled; triangles %llu = %llu non-finite + %llu clipped away + %llu degenerate + %llu culled "
+                  "+ %llu outside the screen/scissor + %llu without covered pixel + %llu drawn; fragments %llu = %llu excluded by the scissor + %llu alpha test + %llu stencil + %llu depth "
+                  "+ %llu colour mask + %llu written (%llu black, %llu alpha 0)",
+                  (unsigned long long)s.draws, (unsigned long long)s.draws_empty, (unsigned long long)s.draws_no_target, (unsigned long long)s.draws_bad_buffer,
+                  (unsigned long long)s.draws_assembled, (unsigned long long)s.triangles_in, (unsigned long long)s.tri_nonfinite, (unsigned long long)s.tri_clip_dropped,
+                  (unsigned long long)s.tri_degenerate, (unsigned long long)s.tri_culled, (unsigned long long)s.tri_outside, (unsigned long long)s.tri_no_coverage,
+                  (unsigned long long)(s.triangles_in - s.tri_nonfinite - s.tri_clip_dropped - s.tri_degenerate - s.tri_culled - s.tri_outside - s.tri_no_coverage),
+                  (unsigned long long)s.fragments, (unsigned long long)s.frag_scissor, (unsigned long long)s.frag_alpha, (unsigned long long)s.frag_stencil,
+                  (unsigned long long)s.frag_depth, (unsigned long long)s.frag_no_color_write, (unsigned long long)s.frag_written, (unsigned long long)s.frag_written_black,
+                  (unsigned long long)s.frag_written_transparent);
+    r += b;
     for (const auto& u : s.unsupported) r += "; not implemented: " + u.first + " x" + std::to_string(u.second);
     return r;
 }
@@ -148,6 +160,7 @@ void Gsp::gx_command(uint32_t client, const uint32_t* w) {
             if (log) hle_->logf("hle: gx RequestDma src 0x%08x dst 0x%08x size 0x%x flush %u", w[1], w[2], w[3], w[7]);
             std::vector<uint8_t> buf(w[3]);
             if (!hle_->env().read(w[1], buf.data(), w[3]) || !hle_->env().write(w[2], buf.data(), w[3])) hle_->logf("hle: gx RequestDma outside mapped memory ignored");
+            else if (v2p(w[2], a)) gpu_->memory_changed(a, w[3]);
             queue_interrupt(client, DMA);
             break;
         }

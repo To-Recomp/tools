@@ -143,6 +143,9 @@ bool Hle::screenshot(uint32_t screen, pica::Image& img) {
     return gsp_->read_screen(screen, img);
 }
 
+void Hle::set_gpu_dump_dir(const std::string& d) { gsp_->set_gpu_dump_dir(d); }
+void Hle::log_draws(uint32_t n) { gsp_->log_draws(n); }  // no lock: an atomic, and the GPU model holds the lock for a whole command list
+
 std::string Hle::gpu_summary() {
     std::lock_guard<std::mutex> g(mu_);
     return gsp_->gpu_summary();

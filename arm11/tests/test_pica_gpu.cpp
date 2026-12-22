@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <vector>
 
@@ -505,6 +506,116 @@ void test_png() {
     CHECK_EQ(p[i + 7], 0);  // filter byte of row 0
     CHECK(std::memcmp(&p[i + 8], img, 8) == 0);
 }
+
+// ---- where draws, triangles and fragments go (the exit summary's `gpu fate`) -------------------------------------------------------------
+
+// One draw of the triangle (a, b, c) on the 16x16 target of `Scene`, after `setup` wrote more registers; returns the statistics.
+template <class F>
+Stats fate_of(const std::array<float, 8>& a, const std::array<float, 8>& b, const std::array<float, 8>& c, F setup) {
+    Scene s({a, b, c});
+    setup(s.w);
+    s.draw(3);
+    return s.g.stats();
+}
+void none(std::vector<uint32_t>&) {}
+void check_partition(const Stats& st) {  // (no triangle here is split by clipping, which would count one triangle in as several)
+    CHECK_EQ(st.triangles_in, st.tri_nonfinite + st.tri_clip_dropped + st.tri_degenerate + st.tri_culled + st.triangles);
+    CHECK_EQ(st.fragments, st.frag_scissor + st.frag_alpha + st.frag_stencil + st.frag_depth + st.frag_no_color_write + st.frag_written);
+}
+
+void test_fate_counters() {
+    const auto a = red_at(-1, -1), b = red_at(1, -1), c = red_at(-1, 1);  // the lower-left half of the target
+    // drawn: every covered pixel is written, none black or transparent
+    Stats st = fate_of(a, b, c, none);
+    CHECK_EQ(st.draws_assembled, uint64_t(1));
+    CHECK_EQ(st.triangles_in, uint64_t(1));
+    CHECK(st.fragments > 100);
+    CHECK_EQ(st.frag_written, st.fragments);
+    CHECK_EQ(st.frag_written_black, uint64_t(0));
+    check_partition(st);
+    // the same triangle wound the other way: with one cull mode it is drawn, with the other it is culled (and the other way round for the swapped one)
+    const uint64_t kept1 = fate_of(a, b, c, [](auto& w) { cl(w, 0x40, {1}); }).triangles, kept2 = fate_of(a, b, c, [](auto& w) { cl(w, 0x40, {2}); }).triangles;
+    CHECK_EQ(kept1 + kept2, uint64_t(1));
+    const Stats culled = fate_of(a, b, c, [&](auto& w) { cl(w, 0x40, {kept1 ? 2u : 1u}); });
+    CHECK_EQ(culled.tri_culled, uint64_t(1));
+    CHECK_EQ(culled.fragments, uint64_t(0));
+    check_partition(culled);
+    // a NaN coordinate
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    st = fate_of(a, b, {nan, 1, -0.5f, 1, 1, 0, 0, 1}, none);
+    CHECK_EQ(st.tri_nonfinite, uint64_t(1));
+    CHECK_EQ(st.fragments, uint64_t(0));
+    // three points on a line
+    st = fate_of(red_at(-1, -1), red_at(0, 0), red_at(1, 1), none);
+    CHECK_EQ(st.tri_degenerate, uint64_t(1));
+    // wholly outside the screen (x beyond +1)
+    st = fate_of(red_at(2, -1), red_at(3, -1), red_at(2, 1), none);
+    CHECK_EQ(st.tri_outside, uint64_t(1));
+    // wholly behind the near plane (z + w < 0)
+    st = fate_of({-1, -1, -3, 1, 1, 0, 0, 1}, {1, -1, -3, 1, 1, 0, 0, 1}, {-1, 1, -3, 1, 1, 0, 0, 1}, none);
+    CHECK_EQ(st.tri_clip_dropped, uint64_t(1));
+    CHECK_EQ(st.triangles_clipped, uint64_t(1));
+    // inside a point-sized sliver between pixel centres: covers no pixel
+    st = fate_of(red_at(-1, -1), red_at(-1 + 1.0f / 64, -1), red_at(-1, -1 + 1.0f / 64), none);
+    CHECK_EQ(st.tri_no_coverage, uint64_t(1));
+    check_partition(st);
+    // alpha test that never passes (func 0 = never)
+    st = fate_of(a, b, c, [](auto& w) { cl(w, 0x104, {1}); });
+    CHECK(st.frag_alpha > 100);
+    CHECK_EQ(st.frag_alpha, st.fragments);
+    CHECK_EQ(st.frag_written, uint64_t(0));
+    // colour writes masked off
+    st = fate_of(a, b, c, [](auto& w) { cl(w, 0x113, {0}); });
+    CHECK_EQ(st.frag_no_color_write, st.fragments);
+    CHECK(st.fragments > 100);
+    // scissor excluding the whole target
+    st = fate_of(a, b, c, [](auto& w) { cl(w, 0x65, {1}); cl(w, 0x66, {0}); cl(w, 0x67, {15u | 15u << 16}); });
+    CHECK_EQ(st.frag_scissor, st.fragments);
+    CHECK(st.fragments > 100);
+    check_partition(st);
+    // output written black (a colour of 0 blended in): counted as written and as black
+    st = fate_of(red_at(-1, -1), red_at(1, -1), red_at(-1, 1), none);
+    CHECK_EQ(st.frag_written_black, uint64_t(0));
+    st = fate_of({-1, -1, -0.5f, 1, 0, 0, 0, 1}, {1, -1, -0.5f, 1, 0, 0, 0, 1}, {-1, 1, -0.5f, 1, 0, 0, 0, 1}, none);
+    CHECK_EQ(st.frag_written_black, st.frag_written);
+    CHECK(st.frag_written > 100);
+}
+
+// A GX memory fill that clears the buffers a draw has just used: the model must not paint its cached copy of them back (the title clears its depth
+// buffer with a fill between two draws of the same scene; the second draw showed only where it was nearer than the first)
+void test_fill_between_draws() {
+    constexpr uint32_t depth_at = B + 0x10000;
+    auto setup = [](std::vector<uint32_t>& w) {
+        cl(w, 0x116, {3});                   // D24S8
+        cl(w, 0x11C, {depth_at >> 3});
+        cl(w, 0x115, {3});                   // depth writes allowed
+        cl(w, 0x107, {1 | 5 << 4 | 1 << 12 | 0xF << 8});  // depth test on, LEQUAL, write, colour channels
+    };
+    const auto tri = [](float z, float r, float g) {
+        return std::vector<std::array<float, 8>>{{-1, -1, z, 1, r, g, 0, 1}, {1, -1, z, 1, r, g, 0, 1}, {-1, 1, z, 1, r, g, 0, 1}};
+    };
+    Scene s(tri(0.2f, 1, 0));
+    s.g.memory_fill({depth_at, depth_at + 1024, 0x00FFFFFF, false, true});
+    setup(s.w);
+    s.draw(3);
+    CHECK(s.px(2, 2).r == 255 && s.px(2, 2).g == 0);  // the first draw: red
+    s.g.memory_fill({B, B + 1024, 0, false, true});
+    s.g.memory_fill({depth_at, depth_at + 1024, 0x00FFFFFF, false, true});
+    CHECK_EQ(s.px(2, 2).a, 0);                          // memory is clear now
+    const auto green = tri(0.8f, 0, 1);                  // farther than the first draw: only visible when the depth buffer was cleared
+    std::memcpy(&s.m.vram[0x4000], green.data(), green.size() * 32);
+    s.draw(3);
+    CHECK(s.px(2, 2).r == 0 && s.px(2, 2).g == 255 && s.px(2, 2).a == 255);
+    // a display transfer into the colour buffer is picked up too
+    for (uint32_t i = 0; i < 16 * 16; i++) encode_pixel(PixelFormat::RGBA8, Rgba{0, 0, 255, 255}, &s.m.vram[0x20000 + i * 4]);
+    s.g.display_transfer({B + 0x20000, B, 16, 16, 16, 16, 1u << 1 | 1u << 5});  // linear in, no swizzle: a plain copy
+    const auto red = tri(0.9f, 1, 0);
+    std::memcpy(&s.m.vram[0x4000], red.data(), red.size() * 32);
+    s.g.memory_fill({depth_at, depth_at + 1024, 0x00FFFFFF, false, true});
+    s.draw(3);
+    CHECK(s.px(2, 2).r == 255 && s.px(2, 2).g == 0);
+    CHECK(s.px(14, 2).b == 255);  // outside the triangle the blue the transfer wrote is still there
+}
 }  // namespace
 
 int main() {
@@ -522,5 +633,7 @@ int main() {
     test_texture_mipmaps();
     test_texture_through_gpu();
     test_png();
+    test_fate_counters();
+    test_fill_between_draws();
     return check_result();
 }

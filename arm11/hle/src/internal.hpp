@@ -81,6 +81,8 @@ public:
     // The screen (0 top, 1 bottom) as the LCD shows it now: the active framebuffer the title handed over, read from physical memory.
     bool read_screen(uint32_t screen, pica::Image& img);
     std::string gpu_summary() const;
+    void log_draws(uint32_t n) { gpu_->log_draws(n); }
+    void set_gpu_dump_dir(const std::string& d) { gpu_->set_dump_dir(d); }
     uint64_t frames() const { return frames_; }
 
     static constexpr uint32_t kMaxClients = 4;

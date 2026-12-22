@@ -66,8 +66,14 @@ private:
         switch (id) {
             case 0x000A0002: d = {uint8_t(language_)}; return true;                     // language
             case 0x000B0000: d = {uint8_t(region_ == 0 ? 1 : region_ == 1 ? 49 : 110), 0, 0, 0}; return true;  // country info: JP, US, GB (country code)
-            case 0x00070001: d = {0x00, 0x00, 0x00, 0x00}; return true;                  // EULA version (never accepted)
-            case 0x00050005: d = {0x00, 0x00, 0x00, 0x00}; return true;                  // sound output mode: stereo
+            case 0x000D0000: d = {0x00, 0x00, 0x00, 0x00}; return true;                  // EULA version agreed to (none) and the latest version
+            case 0x00070001: d = {0x01}; return true;                                    // sound output mode: stereo
+            case 0x00050005: {  // stereo display settings, "hard-coded in the cfg module" (3dbrew): eye distance, screen distance and size, in mm
+                const float f[8] = {62.0f, 289.0f, 76.80f, 46.08f, 10.0f, 5.0f, 55.58f, 21.57f};
+                d.resize(sizeof f);
+                std::memcpy(d.data(), f, sizeof f);
+                return true;
+            }
             default: return false;
         }
     }

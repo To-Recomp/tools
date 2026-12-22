@@ -79,6 +79,7 @@ void Gpu::memory_fill(const MemoryFill& f) {
         for (uint32_t i = 0; i + 2 <= n; i += 2) buf[i] = uint8_t(f.value), buf[i + 1] = uint8_t(f.value >> 8);
     }
     if (!mem_.write(f.start, buf.data(), n)) log_("gpu: memory fill outside physical memory ignored");
+    memory_changed(f.start, n);
 }
 
 void Gpu::texture_copy(const TextureCopy& t) {
@@ -108,6 +109,7 @@ void Gpu::texture_copy(const TextureCopy& t) {
         if (!ri) ri = in_w, src += in_gap;
         if (!ro) ro = out_w, dst += out_gap;
     }
+    memory_changed(t.dst, uint32_t(std::min<uint64_t>(uint64_t(dst) - t.dst, 0xFFFFFFFFu)));
 }
 
 void Gpu::display_transfer(const DisplayTransfer& d) {
@@ -157,6 +159,7 @@ void Gpu::display_transfer(const DisplayTransfer& d) {
         }
     }
     if (!mem_.write(dst, out.data(), uint32_t(out.size()))) log_("gpu: display transfer destination outside physical memory ignored");
+    memory_changed(dst, uint32_t(out.size()));
 }
 
 bool read_lcd_framebuffer(PhysicalMemory& mem, uint32_t paddr, PixelFormat f, uint32_t stride, uint32_t width, uint32_t height, Image& out) {

@@ -14,6 +14,7 @@
 // shadow rendering, cube and projective texture types (treated as 2D), texture units 1-2 coordinate quirks, clip planes
 // beyond near, per-draw timing and hardware error behaviour (a command that would hang the GPU is skipped).
 #pragma once
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -62,6 +63,13 @@ struct Stats {
     uint64_t geometry_draws = 0, geometry_runs = 0;                         // draws with the geometry stage on, geometry shader runs
     uint64_t fills = 0, display_transfers = 0, texture_copies = 0;
     uint64_t texture_reads = 0;
+    // Where draws, triangles and fragments went (a debugging aid: each draw, triangle and fragment is counted under exactly one reason).
+    // draws = draws_empty + draws_no_target + draws_bad_buffer + draws_assembled; triangles_in = tri_nonfinite + tri_clip_dropped + tri_degenerate + tri_culled +
+    // tri_outside + tri_no_coverage + triangles_with_pixels (= `triangles` minus the culled and degenerate ones); `fragments` = the pixels inside a drawn triangle.
+    uint64_t draws_empty = 0, draws_no_target = 0, draws_bad_buffer = 0, draws_assembled = 0;
+    uint64_t triangles_in = 0, tri_nonfinite = 0, tri_clip_dropped = 0, tri_degenerate = 0, tri_culled = 0, tri_outside = 0, tri_no_coverage = 0;
+    uint64_t frag_scissor = 0, frag_alpha = 0, frag_stencil = 0, frag_depth = 0, frag_no_color_write = 0, frag_written = 0, frag_written_black = 0,
+             frag_written_transparent = 0;
     std::map<std::string, uint64_t> unsupported;  // feature name -> times a draw asked for it
 };
 
@@ -81,6 +89,9 @@ public:
     Gpu(const Gpu&) = delete;
     Gpu& operator=(const Gpu&) = delete;
 
+    // Something other than the GPU wrote `bytes` bytes at `paddr` (a DMA, a fill, a transfer): a render target held in the model that overlaps is
+    // read again from memory at the next draw.
+    void memory_changed(uint32_t paddr, uint32_t bytes);
     void memory_fill(const MemoryFill& f);
     void display_transfer(const DisplayTransfer& t);
     void texture_copy(const TextureCopy& t);
@@ -91,6 +102,11 @@ public:
     void write_register(uint32_t index, uint32_t value, uint32_t byte_mask = 0xF);
     // Log every draw (target, viewport, vertices, textures, blending) and every command list.
     void set_verbose(bool v) { verbose_ = v; }
+    // Log the next `n` draws like set_verbose does (callable from any thread: the run is a few seconds long, the log is not).
+    void log_draws(uint32_t n) { log_draws_ = n; }
+    // With a directory set, every logged draw that wrote pixels also saves the render target as `DIR/draw-NNNNNN.png` (the target as the
+    // GPU holds it: width x height of the framebuffer registers, columns of the LCD as rows).
+    void set_dump_dir(const std::string& dir) { dump_dir_ = dir; }
     uint32_t reg(uint32_t index) const { return index < kNumRegs ? regs_[index] : 0; }
     const Stats& stats() const { return stats_; }
     const ShaderSetup& vertex_shader() const { return vs_.setup; }
@@ -116,6 +132,9 @@ private:
     Vec4 default_attr_[16];
     uint32_t depth_ = 0;
     bool verbose_ = false;
+    std::atomic<uint32_t> log_draws_{0};
+    std::string dump_dir_;
+    uint32_t dump_seq_ = 0;
     std::map<std::string, bool> reported_;
 
     void on_write(uint32_t index, uint32_t value);

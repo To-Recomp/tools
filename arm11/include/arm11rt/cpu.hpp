@@ -181,6 +181,11 @@ private:
 [[noreturn]] void data_abort(Cpu& c, uint32_t addr, unsigned size, bool write);
 std::string guest_backtrace(const Cpu& c);
 
+// Debugging aid (3ds-run --trap-invalid): called for every VFP operation on two non-NaN operands that gives the default NaN (0/0, inf - inf, 0 * inf,
+// sqrt of a negative number), with the thread's Cpu and the operands. Null: not called.
+extern void (*invalid_op_hook)(Cpu& c, double a, double b);
+extern thread_local Cpu* current_cpu;  // the Cpu of the guest code running on this host thread
+
 // Runs the function at `key` as the outermost guest frame of this thread; its return address is the LR the caller set.
 void run_function(Cpu& c, uint32_t key);
 
