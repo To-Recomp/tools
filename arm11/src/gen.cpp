@@ -982,6 +982,10 @@ GenResult generate(const Image& img, const Analysis& an, const GenOptions& opt, 
         "  target_compile_definitions(3ds-run PRIVATE _CRT_SECURE_NO_WARNINGS NOMINMAX)\n"
         "else()\n"
         "  target_compile_options(3ds-run PRIVATE -Wall -ffp-contract=off ${ARM11_GEN_OPT})\n"
+        "endif()\n"
+        "if(WIN32 AND NOT MSVC)\n"
+        "  # MinGW toolchains: no libc++/libstdc++/libunwind DLLs next to the executable\n"
+        "  target_link_options(3ds-run PRIVATE -static)\n"
         "endif()\n";
 
     res.files.insert(res.files.begin(), GenFile{"arm11_decls.hpp", decls});
