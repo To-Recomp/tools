@@ -104,19 +104,24 @@ uint32_t texture_chain_bytes(uint32_t fmt, uint32_t w, uint32_t h, uint32_t leve
 }
 
 namespace {
-int32_t to_int(float f) {  // floor, saturating; NaN reads as 0
+int32_t to_int(float f) {  // floor, saturating; NaN reads as 0 (no libm call: the build targets plain x86-64, where floorf is one)
     if (!(f == f)) return 0;
-    f = std::floor(f);
-    return f >= 2e9f ? 2000000000 : f <= -2e9f ? -2000000000 : int32_t(f);
+    if (f >= 2e9f) return 2000000000;
+    if (f <= -2e9f) return -2000000000;
+    int32_t i = int32_t(f);  // truncates toward zero
+    return i - (float(i) > f);
 }
 
 struct Texel {
     float c[4];
 };
 
-// the texel of `level` at integer position (x, y), y counting up from the bottom row; wrap modes decide what lies outside
-Texel fetch(const TextureSampler& s, uint32_t level, uint32_t offset, int32_t x, int32_t y) {
-    const int32_t lw = int32_t(std::max(s.w >> level, 1u)), lh = int32_t(std::max(s.h >> level, 1u));
+// the texel of `level` (lw x lh texels) at integer position (x, y), y counting up from the bottom row; wrap modes decide what lies outside
+Texel fetch(const TextureSampler& s, uint32_t level, uint32_t offset, int32_t lw, int32_t lh, int32_t x, int32_t y) {
+    if (uint32_t(x) < uint32_t(lw) && uint32_t(y) < uint32_t(lh)) {  // inside: every wrap mode leaves the coordinate alone
+        const Rgba c = s.cache ? s.cache->texel(level, uint32_t(x), uint32_t(lh - 1 - y)) : decode_texel(s.fmt, s.data + offset, s.size - offset, uint32_t(lw), uint32_t(x), uint32_t(lh - 1 - y));
+        return {{float(c.r), float(c.g), float(c.b), float(c.a)}};
+    }
     if ((s.wrap_s == 1 && (x < 0 || x >= lw)) || (s.wrap_s == 5 && x >= lw) || (s.wrap_t == 1 && (y < 0 || y >= lh)) || (s.wrap_t == 5 && y >= lh))
         return {{float(s.border.r), float(s.border.g), float(s.border.b), float(s.border.a)}};
     x = wrap_coord(s.wrap_s, x, lw);
@@ -133,14 +138,15 @@ Texel filtered(const TextureSampler& s, uint32_t level, bool linear, float u, fl
         for (uint32_t l = 0; l < level; l++) offset += texture_bytes(s.fmt, std::max(s.w >> l, 1u), std::max(s.h >> l, 1u));
     }
     if (offset >= s.size) return {{0, 0, 0, 255}};
-    const float fw = float(std::max(s.w >> level, 1u)), fh = float(std::max(s.h >> level, 1u));
-    if (!linear) return fetch(s, level, offset, to_int(u * fw), to_int(v * fh));
+    const int32_t lw = int32_t(std::max(s.w >> level, 1u)), lh = int32_t(std::max(s.h >> level, 1u));
+    const float fw = float(lw), fh = float(lh);
+    if (!linear) return fetch(s, level, offset, lw, lh, to_int(u * fw), to_int(v * fh));
     // bilinear: the texel centres lie half a texel in from the edges
     const float sx = u * fw - 0.5f, sy = v * fh - 0.5f;
     const int32_t x0 = to_int(sx), y0 = to_int(sy);
     const float fx = sx - float(x0), fy = sy - float(y0);
-    const Texel t00 = fetch(s, level, offset, x0, y0), t10 = fetch(s, level, offset, x0 + 1, y0), t01 = fetch(s, level, offset, x0, y0 + 1),
-                t11 = fetch(s, level, offset, x0 + 1, y0 + 1);
+    const Texel t00 = fetch(s, level, offset, lw, lh, x0, y0), t10 = fetch(s, level, offset, lw, lh, x0 + 1, y0), t01 = fetch(s, level, offset, lw, lh, x0, y0 + 1),
+                t11 = fetch(s, level, offset, lw, lh, x0 + 1, y0 + 1);
     Texel r;
     for (int k = 0; k < 4; k++)
         r.c[k] = (t00.c[k] * (1 - fx) + t10.c[k] * fx) * (1 - fy) + (t01.c[k] * (1 - fx) + t11.c[k] * fx) * fy;
@@ -176,7 +182,13 @@ Rgba sample_texture(const TextureSampler& s, float u, float v, const float* grad
             t = filtered(s, std::min(uint32_t(l + 0.5f), s.max_level), linear, u, v);
         }
     }
-    auto q = [](float x) { return uint8_t(std::clamp(int(std::lround(x)), 0, 255)); };
+    // round half away from zero and clamp to a byte (what lround and clamp make of it; NaN and negatives are 0)
+    auto q = [](float x) {
+        if (!(x > 0)) return uint8_t(0);
+        if (x >= 255.5f) return uint8_t(255);
+        const int i = int(x);
+        return uint8_t(i + (x - float(i) >= 0.5f));
+    };
     return Rgba{q(t.c[0]), q(t.c[1]), q(t.c[2]), q(t.c[3])};
 }
 

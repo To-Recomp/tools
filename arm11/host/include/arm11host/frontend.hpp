@@ -10,24 +10,27 @@
 
 namespace arm11host {
 
-// Input given on the command line: keys, circle pad and touch held for a time span from a time on (seconds since the start of the run).
+// Input given on the command line or in a script file: keys, circle pad and touch held for a time span from a time on. Times are seconds since the
+// start of the run, or (`frames` set) frames of the title: the number of GX display transfers it has issued so far, which does not depend on how fast
+// the model runs, so a script in frames plays the same game on every machine.
 class InputScript {
 public:
-    void add_key(uint32_t bit, double at, double duration) { events_.push_back({Kind::Key, at, duration, bit, 0, 0}); }
-    void add_stick(int x, int y, double at, double duration) { events_.push_back({Kind::Stick, at, duration, 0, x, y}); }
-    void add_touch(int x, int y, double at, double duration) { events_.push_back({Kind::Touch, at, duration, 0, x, y}); }
+    void add_key(uint32_t bit, double at, double duration, bool frames = false) { events_.push_back({Kind::Key, at, duration, bit, 0, 0, frames}); }
+    void add_stick(int x, int y, double at, double duration, bool frames = false) { events_.push_back({Kind::Stick, at, duration, 0, x, y, frames}); }
+    void add_touch(int x, int y, double at, double duration, bool frames = false) { events_.push_back({Kind::Touch, at, duration, 0, x, y, frames}); }
     bool empty() const { return events_.empty(); }
     // Adds the lines of a script (the text of a `--script` file). One event per line, the same words as the command line options:
     //   press KEY AT DURATION            stick X Y AT DURATION            touch X Y AT DURATION
-    // each optionally followed by `every PERIOD until END`: the event repeats at AT, AT + PERIOD, ... while the start is before END.
-    // `#` starts a comment; blank lines are ignored. Times are guest seconds since the start of the run. On a malformed line nothing of the
-    // text is kept and `error` says which ("line N: ...").
+    // each optionally followed by `every PERIOD until END`: the event repeats at AT, AT + PERIOD, ... while the start is not after END.
+    // A time is seconds ("12.5") or frames ("300f"); AT, DURATION, PERIOD and END of one line use the same unit. `#` starts a comment; blank lines
+    // are ignored. On a malformed line nothing of the text is kept and `error` says which ("line N: ...").
     bool parse(const std::string& text, std::string& error);
     // The input held at time `t`: an event holds from `at` up to, not including, `at + duration`. Overlapping keys are OR-ed; of overlapping
     // sticks (or touches) the one that started last wins.
-    ctrhle::Input at(double t) const;
-    // When the last event ends.
+    ctrhle::Input at(double seconds, uint64_t frames = 0) const;
+    // When the last event timed in seconds / in frames ends (0 when there is none).
     double end() const;
+    uint64_t end_frames() const;
 
 private:
     enum class Kind { Key, Stick, Touch };
@@ -36,6 +39,7 @@ private:
         double at, duration;
         uint32_t bit;
         int x, y;
+        bool frames;
     };
     std::vector<Event> events_;
 };

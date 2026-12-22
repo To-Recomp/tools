@@ -434,7 +434,7 @@ void test_gs_variable_primitive() {
     CHECK_EQ(run({4, 0, 1, 2, 3})->coverage(), 256);
     auto both = run({3, 0, 1, 2, 4, 0, 1, 2, 3});
     CHECK_EQ(both->coverage(), 256);
-    CHECK_EQ(both->g.stats().shader_invocations, uint64_t(7 + 2));  // seven vertices, two batches
+    CHECK_EQ(both->g.stats().shader_invocations, uint64_t(4 + 2));  // seven vertices of which four distinct (the vertex shader runs once per distinct index), two batches
     CHECK_EQ(both->g.stats().triangles, uint64_t(3));
 }
 

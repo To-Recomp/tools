@@ -281,7 +281,10 @@ struct Gpu::Impl {
     using Attrs = std::array<Vec4, 16>;
 
     // runs the vertex shader for each requested vertex index and appends its compacted outputs
-    bool run_vertices(const std::vector<uint32_t>& indices, std::vector<Attrs>& out) {
+    // Runs the vertex shader once for each distinct index (the PICA200 has a vertex cache too): `uniq` holds the outputs in order of first use and
+    // `slot[i]` says which one belongs to indices[i]. Every vertex starts from clear registers, so its outputs do not depend on the vertices before it and
+    // the vertices can be shaded in any order, on several threads.
+    bool run_vertices(const std::vector<uint32_t>& indices, std::vector<Attrs>& uniq, std::vector<uint32_t>& slot) {
         const uint32_t base = (g.regs_[R_ATTR_BASE] & 0x1FFFFFFE) * 8;
         Loader ld[12];
         AttrSrc src[12];
@@ -328,10 +331,17 @@ struct Gpu::Impl {
             }
         }
 
-        ShaderUnit u;
-        out.reserve(out.size() + indices.size());
-        for (uint32_t idx : indices) {
-            for (uint32_t a = 0; a < 16; a++) u.v[a] = Vec4{};
+        std::vector<uint32_t> first;  // the index of each distinct vertex
+        std::vector<int32_t> seen(size_t(hi_idx - lo_idx) + 1, -1);
+        slot.resize(indices.size());
+        for (size_t k = 0; k < indices.size(); k++) {
+            int32_t& at = seen[indices[k] - lo_idx];
+            if (at < 0) at = int32_t(first.size()), first.push_back(indices[k]);
+            slot[k] = uint32_t(at);
+        }
+        uniq.resize(first.size());
+        auto shade_vertex = [&](uint32_t idx, Attrs& o, ShaderStats& ss) {
+            ShaderUnit u;
             for (uint32_t a = 0; a < nattr && a < 12; a++) {
                 const uint32_t reg = uint32_t(map >> (4 * a) & 0xF);
                 Vec4 v{{0, 0, 0, 1}};
@@ -357,15 +367,30 @@ struct Gpu::Impl {
                 u.v[reg] = v;
             }
             run_shader(g.vs_.setup, u);
-            count_run(u);
-            Attrs o;
+            ss.runs++, ss.steps += u.steps, ss.faults += u.faulted;
             uint32_t n = 0;
             for (uint32_t r = 0; r < 16; r++)
                 if (g.regs_[R_VS_OUTPUT_MASK] >> r & 1) o[n++] = u.o[r];
-            out.push_back(o);
+        };
+        constexpr size_t kChunk = 32;
+        ShaderStats total;
+        if (first.size() >= 4 * kChunk && workers() > 0) {
+            const size_t chunks = (first.size() + kChunk - 1) / kChunk;
+            std::vector<ShaderStats> per(chunks);
+            pool->run(chunks, [&](size_t c) {
+                for (size_t k = c * kChunk; k < std::min(first.size(), (c + 1) * kChunk); k++) shade_vertex(first[k], uniq[k], per[c]);
+            });
+            for (const ShaderStats& ss : per) total.runs += ss.runs, total.steps += ss.steps, total.faults += ss.faults;
+        } else {
+            for (size_t k = 0; k < first.size(); k++) shade_vertex(first[k], uniq[k], total);
         }
+        g.stats_.shader_invocations += total.runs, g.stats_.shader_steps += total.steps, g.stats_.shader_faults += total.faults;
         return true;
     }
+
+    struct ShaderStats {
+        uint64_t runs = 0, steps = 0, faults = 0;
+    };
 
     void count_run(const ShaderUnit& u) {
         g.stats_.shader_invocations++;
@@ -975,6 +1000,7 @@ struct Gpu::Impl {
             st.pass = st.csrc[0] == 15 && st.cmod[0] == 0 && st.cop == 0 && st.asrc[0] == 15 && st.amod[0] == 0 && st.aop == 0 && st.cscale == 1 && st.ascale == 1;
             if (!st.pass) tev_count_ = i + 1;
         }
+        decode_fragment_state();
     }
 
     Color4 sample(const UnitState& u, float u_, float v_, const FragLocal& L) {
@@ -991,96 +1017,143 @@ struct Gpu::Impl {
         return i + (y - float(i) >= 0.5f);
     }
 
-    void fragment(uint32_t x, uint32_t y, float depth, const float* at, FragLocal& L) {
-        if (fragment_mode_ != 0) return;  // counted as not implemented by finish_fragments
-        const uint32_t main = g.regs_[R_TEX_MAIN];
-        Color4 tex[4];
-        for (uint32_t i = 0; i < 3; i++) {
-            if (!(main >> i & 1)) continue;
-            const uint32_t coord = units_[i].coord;
-            const float u = coord == 0 ? at[S_TC0] : coord == 1 ? at[S_TC1] : at[S_TC2], v = coord == 0 ? at[S_TC0 + 1] : coord == 1 ? at[S_TC1 + 1] : at[S_TC2 + 1];
-            tex[i] = sample(units_[i], u, v, L);
-        }
-        const Color4 primary{to_byte(at[S_COLOR]), to_byte(at[S_COLOR + 1]), to_byte(at[S_COLOR + 2]), to_byte(at[S_COLOR + 3])};
-        const Color4 out_ = tev(tex, primary);
+    // What every fragment of a draw reads from the registers, decoded once by prepare_fragments().
+    struct FragState {
+        uint32_t main = 0;
+        uint32_t units_needed = 0;  // texture units a combiner stage reads (bit n = unit n)
+        bool alpha_test = false;
+        uint32_t alpha_func = 0, alpha_ref = 0;
+        bool has_depth = false, depth_test = false, depth_write = false, has_stencil_buf = false, stencil_on = false;
+        uint32_t depth_func = 0, dmax = 0;
+        uint32_t stencil_func = 0, stencil_ref = 0, stencil_wmask = 0, stencil_in_mask = 0, stencil_fail = 0, stencil_zfail = 0, stencil_zpass = 0;
+        bool color_write = false, blend = false;
+        uint32_t logic_op = 0, color_mask = 0;  // colour mask: bit n = channel n (r, g, b, a)
+        uint32_t eq_rgb = 0, eq_a = 0, fsrc_rgb = 0, fdst_rgb = 0, fsrc_a = 0, fdst_a = 0;
+        int blend_color[4] = {};
+    } fs_;
 
-        // alpha test
+    void decode_fragment_state() {
+        FragState& f = fs_;
+        f = FragState{};
+        f.main = g.regs_[R_TEX_MAIN];
         const uint32_t at_reg = g.regs_[R_OM + 4];
-        if (at_reg & 1 && !compare(bits(at_reg, 4, 3), uint32_t(out_.a), bits(at_reg, 8, 8))) {
-            L.fate.alpha++;
-            return;
+        f.alpha_test = at_reg & 1, f.alpha_func = bits(at_reg, 4, 3), f.alpha_ref = bits(at_reg, 8, 8);
+        f.has_depth = !t.depth.empty();
+        f.dmax = t.dfmt == 0 ? 0xFFFFu : 0xFFFFFFu;
+        const uint32_t dcm = g.regs_[R_OM + 7];
+        f.depth_test = f.has_depth && (dcm & 1), f.depth_func = bits(dcm, 4, 3);
+        f.depth_write = f.has_depth && bits(g.regs_[R_FB_ALLOW_DEPTH], 0, 2) && (dcm >> 12 & 1);
+        f.color_mask = bits(dcm, 8, 4);
+        const uint32_t sf = g.regs_[R_OM + 5], so = g.regs_[R_OM + 6];
+        f.has_stencil_buf = f.has_depth && t.dfmt == 3;
+        f.stencil_on = f.has_stencil_buf && (sf & 1);
+        f.stencil_func = bits(sf, 4, 3), f.stencil_ref = bits(sf, 16, 8), f.stencil_wmask = bits(sf, 8, 8), f.stencil_in_mask = bits(sf, 24, 8);
+        f.stencil_fail = bits(so, 0, 3), f.stencil_zfail = bits(so, 4, 3), f.stencil_zpass = bits(so, 8, 3);
+        f.color_write = bits(g.regs_[R_FB_ALLOW_COLOR], 0, 4);
+        f.blend = g.regs_[R_OM] >> 8 & 1;
+        f.logic_op = bits(g.regs_[R_OM + 2], 0, 4);
+        const uint32_t ab = g.regs_[R_OM + 1], bc = g.regs_[R_OM + 3];
+        f.eq_rgb = bits(ab, 0, 3), f.eq_a = bits(ab, 8, 3), f.fsrc_rgb = bits(ab, 16, 4), f.fdst_rgb = bits(ab, 20, 4), f.fsrc_a = bits(ab, 24, 4), f.fdst_a = bits(ab, 28, 4);
+        f.blend_color[0] = int(bc & 0xFF), f.blend_color[1] = int(bc >> 8 & 0xFF), f.blend_color[2] = int(bc >> 16 & 0xFF), f.blend_color[3] = int(bc >> 24);
+        // the units the combiner stages read (a stage's colour and alpha inputs: selector 3, 4, 5 are the units)
+        for (uint32_t s = 0; s < tev_count_; s++) {
+            const TevStage& st = stages_[s];
+            if (st.pass) continue;
+            for (int k = 0; k < 3; k++) {
+                if ((st.cuse >> k & 1) && st.csrc[k] >= 3 && st.csrc[k] <= 5) f.units_needed |= 1u << (st.csrc[k] - 3);
+                if ((st.ause >> k & 1) && st.asrc[k] >= 3 && st.asrc[k] <= 5) f.units_needed |= 1u << (st.asrc[k] - 3);
+            }
         }
+        f.units_needed &= f.main;  // a unit that is not enabled reads as transparent black, whatever a stage asks
+    }
 
-        Color4 out = out_;
-        if (fog_.mode) {  // after the alpha test, which only reads alpha: fog leaves alpha alone
-            const int f = fog_factor(depth);
-            out.r = (out.r * f + fog_.color[0] * (255 - f) + 127) / 255;
-            out.g = (out.g * f + fog_.color[1] * (255 - f) + 127) / 255;
-            out.b = (out.b * f + fog_.color[2] * (255 - f) + 127) / 255;
-        }
-
-        const size_t i = size_t(y) * t.w + x;
-        // depth and stencil
-        const bool has_depth = !t.depth.empty();
-        const uint32_t dmax = t.dfmt == 0 ? 0xFFFFu : 0xFFFFFFu;
-        const uint32_t new_depth = uint32_t(depth * float(dmax));
-        const uint32_t depth_color_mask = g.regs_[R_OM + 7];
-        const uint32_t stencil_func = g.regs_[R_OM + 5], stencil_op = g.regs_[R_OM + 6];
-        const bool stencil_on = has_depth && t.dfmt == 3 && (stencil_func & 1);
-        uint8_t old_stencil = has_depth && t.dfmt == 3 ? t.stencil[i] : 0;
+    // The stencil and depth tests of one fragment, with their effects on the buffers; false when the fragment is rejected (and counted).
+    bool depth_stencil(size_t i, uint32_t new_depth, FragLocal& L) {
+        const FragState& f = fs_;
+        uint8_t old_stencil = f.has_stencil_buf ? t.stencil[i] : 0;
         auto stencil_apply = [&](uint32_t action) {
-            const uint32_t ref = bits(stencil_func, 16, 8), wmask = bits(stencil_func, 8, 8);
             uint32_t r = old_stencil;
             switch (action) {
                 case 0: break;
                 case 1: r = 0; break;
-                case 2: r = ref; break;
+                case 2: r = f.stencil_ref; break;
                 case 3: r = old_stencil == 255 ? 255 : old_stencil + 1u; break;
                 case 4: r = old_stencil == 0 ? 0 : old_stencil - 1u; break;
                 case 5: r = uint8_t(~old_stencil); break;
                 case 6: r = uint8_t(old_stencil + 1); break;
                 default: r = uint8_t(old_stencil - 1); break;
             }
-            t.stencil[i] = uint8_t((old_stencil & ~wmask) | (r & wmask));
+            t.stencil[i] = uint8_t((old_stencil & ~f.stencil_wmask) | (r & f.stencil_wmask));
             L.dirty = true;
         };
-        if (stencil_on) {
-            const uint32_t in_mask = bits(stencil_func, 24, 8), ref = bits(stencil_func, 16, 8);
-            if (!compare(bits(stencil_func, 4, 3), ref & in_mask, old_stencil & in_mask)) {
-                stencil_apply(bits(stencil_op, 0, 3));
+        if (f.stencil_on) {
+            if (!compare(f.stencil_func, f.stencil_ref & f.stencil_in_mask, old_stencil & f.stencil_in_mask)) {
+                stencil_apply(f.stencil_fail);
                 L.fate.stencil++;
-                return;
+                return false;
             }
         }
-        if (has_depth && (depth_color_mask & 1)) {
-            if (!compare(bits(depth_color_mask, 4, 3), new_depth, t.depth[i])) {
-                if (stencil_on) stencil_apply(bits(stencil_op, 4, 3));
-                L.fate.depth++;
-                return;
-            }
+        if (f.depth_test && !compare(f.depth_func, new_depth, t.depth[i])) {
+            if (f.stencil_on) stencil_apply(f.stencil_zfail);
+            L.fate.depth++;
+            return false;
         }
-        if (stencil_on) stencil_apply(bits(stencil_op, 8, 3));
-        if (has_depth && bits(g.regs_[R_FB_ALLOW_DEPTH], 0, 2) && (depth_color_mask >> 12 & 1)) {
+        if (f.stencil_on) stencil_apply(f.stencil_zpass);
+        if (f.depth_write) {
             t.depth[i] = new_depth;
             L.dirty = true;
         }
-        if (!bits(g.regs_[R_FB_ALLOW_COLOR], 0, 4)) {
-            L.fate.no_color_write++;
-            return;
+        return true;
+    }
+
+    // Alpha test, then stencil and depth, then the colour write. The depth and stencil tests do not read the fragment's colour, so without an alpha test
+    // (which comes first and does) they run before the textures are sampled and the combiners run: a rejected fragment costs almost nothing.
+    void fragment(uint32_t x, uint32_t y, float depth, const float* at, FragLocal& L) {
+        if (fragment_mode_ != 0) return;  // counted as not implemented by finish_fragments
+        const FragState& f = fs_;
+        const size_t i = size_t(y) * t.w + x;
+        const uint32_t new_depth = uint32_t(depth * float(f.dmax));
+        if (!f.alpha_test) {
+            if (!depth_stencil(i, new_depth, L)) return;
+            if (!f.color_write) {
+                L.fate.no_color_write++;
+                return;
+            }
+        }
+        Color4 tex[4];
+        for (uint32_t u = 0; u < 3; u++) {
+            if (!(f.units_needed >> u & 1)) continue;
+            const uint32_t coord = units_[u].coord;
+            const float uu = coord == 0 ? at[S_TC0] : coord == 1 ? at[S_TC1] : at[S_TC2], vv = coord == 0 ? at[S_TC0 + 1] : coord == 1 ? at[S_TC1 + 1] : at[S_TC2 + 1];
+            tex[u] = sample(units_[u], uu, vv, L);
+        }
+        const Color4 primary{to_byte(at[S_COLOR]), to_byte(at[S_COLOR + 1]), to_byte(at[S_COLOR + 2]), to_byte(at[S_COLOR + 3])};
+        Color4 out = tev(tex, primary);
+        if (f.alpha_test) {
+            if (!compare(f.alpha_func, uint32_t(out.a), f.alpha_ref)) {
+                L.fate.alpha++;
+                return;
+            }
+            if (!depth_stencil(i, new_depth, L)) return;
+            if (!f.color_write) {
+                L.fate.no_color_write++;
+                return;
+            }
+        }
+        if (fog_.mode) {  // after the alpha test, which only reads alpha: fog leaves alpha alone
+            const int fg = fog_factor(depth);
+            out.r = (out.r * fg + fog_.color[0] * (255 - fg) + 127) / 255;
+            out.g = (out.g * fg + fog_.color[1] * (255 - fg) + 127) / 255;
+            out.b = (out.b * fg + fog_.color[2] * (255 - fg) + 127) / 255;
         }
         const Rgba d = t.color[i];
         const Color4 dst{d.r, d.g, d.b, d.a};
-        Color4 res = out;
-        if (g.regs_[R_OM] >> 8 & 1) {
-            res = blend(out, dst);
-        } else {
-            res = logic_op(out, dst, bits(g.regs_[R_OM + 2], 0, 4));
-        }
+        const Color4 res = f.blend ? blend(out, dst) : logic_op(out, dst, f.logic_op);
         Rgba o = d;
-        if (depth_color_mask >> 8 & 1) o.r = uint8_t(res.r);
-        if (depth_color_mask >> 9 & 1) o.g = uint8_t(res.g);
-        if (depth_color_mask >> 10 & 1) o.b = uint8_t(res.b);
-        if (depth_color_mask >> 11 & 1) o.a = uint8_t(res.a);
+        if (f.color_mask & 1) o.r = uint8_t(res.r);
+        if (f.color_mask & 2) o.g = uint8_t(res.g);
+        if (f.color_mask & 4) o.b = uint8_t(res.b);
+        if (f.color_mask & 8) o.a = uint8_t(res.a);
         t.color[i] = o;
         L.dirty = true;
         L.fate.written++;
@@ -1112,26 +1185,26 @@ struct Gpu::Impl {
         return {f(s.r, d.r), f(s.g, d.g), f(s.b, d.b), f(s.a, d.a)};
     }
 
-    Color4 blend(const Color4& s, const Color4& d) {
-        const uint32_t ab = g.regs_[R_OM + 1], bc = g.regs_[R_OM + 3];
-        const Color4 cc{int(bc & 0xFF), int(bc >> 8 & 0xFF), int(bc >> 16 & 0xFF), int(bc >> 24)};
-        auto factor = [&](uint32_t f, int ch) -> int {
-            const int sv[4] = {s.r, s.g, s.b, s.a}, dv[4] = {d.r, d.g, d.b, d.a}, cv[4] = {cc.r, cc.g, cc.b, cc.a};
-            switch (f) {
+    static int channel(const Color4& c, int ch) { return ch == 0 ? c.r : ch == 1 ? c.g : ch == 2 ? c.b : c.a; }
+
+    Color4 blend(const Color4& s, const Color4& d) const {
+        const FragState& f = fs_;
+        auto factor = [&](uint32_t fn, int ch) -> int {
+            switch (fn) {
                 case 0: return 0;
                 case 1: return 255;
-                case 2: return sv[ch];
-                case 3: return 255 - sv[ch];
-                case 4: return dv[ch];
-                case 5: return 255 - dv[ch];
+                case 2: return channel(s, ch);
+                case 3: return 255 - channel(s, ch);
+                case 4: return channel(d, ch);
+                case 5: return 255 - channel(d, ch);
                 case 6: return s.a;
                 case 7: return 255 - s.a;
                 case 8: return d.a;
                 case 9: return 255 - d.a;
-                case 10: return cv[ch];
-                case 11: return 255 - cv[ch];
-                case 12: return cc.a;
-                case 13: return 255 - cc.a;
+                case 10: return f.blend_color[ch];
+                case 11: return 255 - f.blend_color[ch];
+                case 12: return f.blend_color[3];
+                case 13: return 255 - f.blend_color[3];
                 default: return ch == 3 ? 255 : std::min(s.a, 255 - d.a);
             }
         };
@@ -1145,84 +1218,70 @@ struct Gpu::Impl {
                 default: return std::max(sv, dv);
             }
         };
-        const uint32_t erg = bits(ab, 0, 3), ea = bits(ab, 8, 3), fsr = bits(ab, 16, 4), fdr = bits(ab, 20, 4), fsa = bits(ab, 24, 4), fda = bits(ab, 28, 4);
         Color4 r;
-        r.r = eq(erg, s.r, factor(fsr, 0), d.r, factor(fdr, 0));
-        r.g = eq(erg, s.g, factor(fsr, 1), d.g, factor(fdr, 1));
-        r.b = eq(erg, s.b, factor(fsr, 2), d.b, factor(fdr, 2));
-        r.a = eq(ea, s.a, factor(fsa, 3), d.a, factor(fda, 3));
+        r.r = eq(f.eq_rgb, s.r, factor(f.fsrc_rgb, 0), d.r, factor(f.fdst_rgb, 0));
+        r.g = eq(f.eq_rgb, s.g, factor(f.fsrc_rgb, 1), d.g, factor(f.fdst_rgb, 1));
+        r.b = eq(f.eq_rgb, s.b, factor(f.fsrc_rgb, 2), d.b, factor(f.fdst_rgb, 2));
+        r.a = eq(f.eq_a, s.a, factor(f.fsrc_a, 3), d.a, factor(f.fdst_a, 3));
         return r;
     }
 
     // texture environment -------------------------------------------------------------------------------------------------------------
-    Color4 tev(const Color4* tex, const Color4& primary) {
+    static void color_operand(const Color4& c, uint32_t mod, int* v) {
+        switch (mod) {
+            case 0: v[0] = c.r, v[1] = c.g, v[2] = c.b; break;
+            case 1: v[0] = 255 - c.r, v[1] = 255 - c.g, v[2] = 255 - c.b; break;
+            case 2: v[0] = v[1] = v[2] = c.a; break;
+            case 3: v[0] = v[1] = v[2] = 255 - c.a; break;
+            case 4: v[0] = v[1] = v[2] = c.r; break;
+            case 5: v[0] = v[1] = v[2] = 255 - c.r; break;
+            case 8: v[0] = v[1] = v[2] = c.g; break;
+            case 9: v[0] = v[1] = v[2] = 255 - c.g; break;
+            case 12: v[0] = v[1] = v[2] = c.b; break;
+            case 13: v[0] = v[1] = v[2] = 255 - c.b; break;
+            default: v[0] = c.r, v[1] = c.g, v[2] = c.b; break;
+        }
+    }
+    static int alpha_operand(const Color4& c, uint32_t mod) {
+        switch (mod) {
+            case 0: return c.a;
+            case 1: return 255 - c.a;
+            case 2: return c.r;
+            case 3: return 255 - c.r;
+            case 4: return c.g;
+            case 5: return 255 - c.g;
+            case 6: return c.b;
+            default: return 255 - c.b;
+        }
+    }
+    static int combine(uint32_t op, int a, int b, int c) {
+        switch (op) {
+            case 0: return a;
+            case 1: return a * b / 255;
+            case 2: return sat(a + b);
+            case 3: return sat(a + b - 128);
+            case 4: return (a * c + b * (255 - c)) / 255;
+            case 5: return std::max(a - b, 0);
+            case 8: return sat(a * b / 255 + c);
+            case 9: return sat(a + b) * c / 255;
+            default: return a;
+        }
+    }
+
+    Color4 tev(const Color4* tex, const Color4& primary) const {
         const uint32_t bufc = tev_buf_color_, upd = tev_update_;
         Color4 out{}, buffer{}, next{int(bufc & 0xFF), int(bufc >> 8 & 0xFF), int(bufc >> 16 & 0xFF), int(bufc >> 24)};
+        Color4 sel[16] = {};  // the combiner sources by selector; the lighting colours and the unused numbers read as zero
+        sel[0] = primary, sel[3] = tex[0], sel[4] = tex[1], sel[5] = tex[2], sel[6] = tex[3];
         for (uint32_t s = 0; s < tev_count_; s++) {  // the stages after the last real one leave the result alone
             const TevStage& st = stages_[s];
             if (!st.pass) {
-                const Color4 constant{st.constant[0], st.constant[1], st.constant[2], st.constant[3]};
-                auto get = [&](uint32_t sel) -> Color4 {
-                    switch (sel) {
-                        case 0: return primary;
-                        case 1: case 2: return Color4{};  // fragment lighting colours (lighting is not implemented)
-                        case 3: return tex[0];
-                        case 4: return tex[1];
-                        case 5: return tex[2];
-                        case 6: return tex[3];
-                        case 13: return buffer;
-                        case 14: return constant;
-                        case 15: return out;
-                        default: return Color4{};
-                    }
-                };
+                sel[13] = buffer, sel[14] = Color4{st.constant[0], st.constant[1], st.constant[2], st.constant[3]}, sel[15] = out;
                 int cin[3][3] = {}, ain[3] = {};
                 for (int k = 0; k < 3; k++) {
-                    if (st.cuse >> k & 1) {
-                        const Color4 c = get(st.csrc[k]);
-                        int v[3];
-                        switch (st.cmod[k]) {
-                            case 0: v[0] = c.r, v[1] = c.g, v[2] = c.b; break;
-                            case 1: v[0] = 255 - c.r, v[1] = 255 - c.g, v[2] = 255 - c.b; break;
-                            case 2: v[0] = v[1] = v[2] = c.a; break;
-                            case 3: v[0] = v[1] = v[2] = 255 - c.a; break;
-                            case 4: v[0] = v[1] = v[2] = c.r; break;
-                            case 5: v[0] = v[1] = v[2] = 255 - c.r; break;
-                            case 8: v[0] = v[1] = v[2] = c.g; break;
-                            case 9: v[0] = v[1] = v[2] = 255 - c.g; break;
-                            case 12: v[0] = v[1] = v[2] = c.b; break;
-                            case 13: v[0] = v[1] = v[2] = 255 - c.b; break;
-                            default: v[0] = c.r, v[1] = c.g, v[2] = c.b; break;
-                        }
-                        for (int j = 0; j < 3; j++) cin[k][j] = v[j];
-                    }
-                    if (st.ause >> k & 1) {
-                        const Color4 ca = get(st.asrc[k]);
-                        switch (st.amod[k]) {
-                            case 0: ain[k] = ca.a; break;
-                            case 1: ain[k] = 255 - ca.a; break;
-                            case 2: ain[k] = ca.r; break;
-                            case 3: ain[k] = 255 - ca.r; break;
-                            case 4: ain[k] = ca.g; break;
-                            case 5: ain[k] = 255 - ca.g; break;
-                            case 6: ain[k] = ca.b; break;
-                            default: ain[k] = 255 - ca.b; break;
-                        }
-                    }
+                    if (st.cuse >> k & 1) color_operand(sel[st.csrc[k]], st.cmod[k], cin[k]);
+                    if (st.ause >> k & 1) ain[k] = alpha_operand(sel[st.asrc[k]], st.amod[k]);
                 }
-                auto combine = [](uint32_t op, int a, int b, int c) -> int {
-                    switch (op) {
-                        case 0: return a;
-                        case 1: return a * b / 255;
-                        case 2: return sat(a + b);
-                        case 3: return sat(a + b - 128);
-                        case 4: return (a * c + b * (255 - c)) / 255;
-                        case 5: return std::max(a - b, 0);
-                        case 8: return sat(a * b / 255 + c);
-                        case 9: return sat(a + b) * c / 255;
-                        default: return a;
-                    }
-                };
                 const uint32_t cop = st.cop, aop = st.aop;
                 int res[3];
                 if (cop == 6 || cop == 7) {
@@ -1304,8 +1363,9 @@ struct Gpu::Impl {
             }
             idx = std::move(vertex_idx);
         }
-        std::vector<Attrs> outs;
-        if (!run_vertices(idx, outs)) {
+        std::vector<Attrs> uniq;
+        std::vector<uint32_t> slot;
+        if (!run_vertices(idx, uniq, slot)) {
             st.draws_bad_buffer++;
             return;
         }
@@ -1314,8 +1374,8 @@ struct Gpu::Impl {
         Assembler as;
         as.topo = bits(g.regs_[R_TOPOLOGY], 8, 2);
         if (verbose) {
-            for (size_t i = 0; i < outs.size() && i < 8; i++) {
-                const auto& v = to_vertex(outs[i].data()).a;
+            for (size_t i = 0; i < slot.size() && i < 8; i++) {
+                const auto& v = to_vertex(uniq[slot[i]].data()).a;
                 char b[300];
                 std::snprintf(b, sizeof b, "gpu:   v%zu idx %u pos %.3f %.3f %.3f %.3f color %.2f %.2f %.2f %.2f tc0 %.3f %.3f", i, idx[i], v[0], v[1], v[2], v[3], v[8], v[9], v[10], v[11],
                               v[12], v[13]);
@@ -1324,9 +1384,15 @@ struct Gpu::Impl {
         }
         if (use_gs) {
             st.geometry_draws++;
+            std::vector<Attrs> outs;
+            outs.reserve(slot.size());
+            for (const uint32_t k : slot) outs.push_back(uniq[k]);
             run_geometry(outs, counts, as);
         } else {
-            for (const Attrs& a : outs) submit(as, to_vertex(a.data()));
+            std::vector<Vertex> verts;
+            verts.reserve(uniq.size());
+            for (const Attrs& a : uniq) verts.push_back(to_vertex(a.data()));
+            for (const uint32_t k : slot) submit(as, verts[k]);
         }
         flush_triangles();
     }

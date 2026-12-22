@@ -55,7 +55,10 @@ int main(int argc, char** argv) {
         CHECK_EQ(a.stats.frag_written_black, b.stats.frag_written_black);
         CHECK_EQ(a.stats.tri_no_coverage, b.stats.tri_no_coverage);
         CHECK_EQ(a.stats.triangles, b.stats.triangles);
+        CHECK_EQ(a.stats.shader_invocations, b.stats.shader_invocations);
+        CHECK_EQ(a.stats.shader_steps, b.stats.shader_steps);
 #endif
+        CHECK(a.stats.shader_invocations < a.stats.vertices);  // the meshes share vertices: each distinct index is shaded once
         if (a.stats.frag_written > 0) drawn_scenes++;
     }
     CHECK(drawn_scenes >= 30);  // the scenes draw something: the comparison means something

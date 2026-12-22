@@ -160,6 +160,8 @@ bool Hle::screenshot(uint32_t screen, pica::Image& img) {
 }
 
 void Hle::set_gpu_dump_dir(const std::string& d) { gsp_->set_gpu_dump_dir(d); }
+void Hle::set_gpu_threads(unsigned n) { gsp_->gpu().set_worker_threads(n); }
+uint64_t Hle::display_transfers() const { return gsp_->transfers(); }
 void Hle::log_draws(uint32_t n) { gsp_->log_draws(n); }  // no lock: an atomic, and the GPU model holds the lock for a whole command list
 
 std::string Hle::gpu_summary() {

@@ -41,7 +41,7 @@ void usage() {
         "  --timeout S  stop the process after S seconds (exit status 124)\n"
         "  --screenshot N FILE  N seconds after the start write both LCD framebuffers as FILE-top.png and FILE-bottom.png (repeatable)\n"
         "  --press KEY AT DURATION  hold a key (A B X Y L R ZL ZR START SELECT UP DOWN LEFT RIGHT) from AT seconds for DURATION seconds (repeatable)\n"
-        "  --script FILE  input script: lines `press KEY AT DURATION`, `stick X Y AT DURATION`, `touch X Y AT DURATION`, each optionally `every PERIOD until END`; `#` comments (repeatable, merged with the options above)\n"
+        "  --script FILE  input script: lines `press KEY AT DURATION`, `stick X Y AT DURATION`, `touch X Y AT DURATION`, each optionally `every PERIOD until END`; times in seconds or frames (300f = the title's 300th GX display transfer); `#` comments (repeatable, merged with the options above)\n"
         "  --stick X Y AT DURATION  hold the circle pad at X Y (-156..156, y up) from AT seconds for DURATION seconds (repeatable)\n"
         "  --touch X Y AT DURATION  touch the bottom screen at pixel X Y (0..319, 0..239) from AT seconds for DURATION seconds (repeatable)\n"
         "  --window [SCALE]     show both screens in a window (SDL3, if built with it) and take keyboard, game controller and mouse input (see arm11host/window.hpp); SCALE sizes it (default 2)\n"
@@ -51,6 +51,7 @@ void usage() {
         "  --mute               no audio device, even with --window\n"
         "  --gpu-draws AT N     AT seconds after the start log the next N GPU draws in detail (target, viewport, state, first vertices; debugging aid; repeatable)\n"
         "  --trap-invalid AT N  from AT seconds on log the next N invalid VFP operations (a NaN made from numbers: 0/0, 0*inf, inf-inf, sqrt(-x)) with the thread, operands and guest call chain (debugging aid)\n"
+        "  --gpu-threads N      worker threads of the GPU model besides the calling one (default: the host's cores up to 8, less one; 0 = single thread; the image does not depend on it)\n"
         "  --gpu-dump-dir DIR   with --gpu-draws, also save the render target as DIR/draw-NNNNNN.png after every logged draw that wrote pixels\n"
         "  --peek ADDR N        with every screenshot (and at the end) log N guest words from ADDR; *ADDR+OFF reads from the pointer stored at ADDR (debugging aid; repeatable)\n"
         "  --parallel   run guest threads truly in parallel (default: one at a time on the one application core, switching when a thread blocks or is preempted)\n"
@@ -83,6 +84,7 @@ int run(int argc, char** argv, const arm11rt::Program& program) {
     static std::atomic<int> trap_invalid{0};
     std::vector<std::pair<double, int>> trap_logs;
     std::string gpu_dump_dir;
+    int gpu_threads = -1;
     InputScript script;
     bool use_window = false, want_audio = false, mute = false;
     std::string wav_path, aac_dump_path;
@@ -149,6 +151,8 @@ int run(int argc, char** argv, const arm11rt::Program& program) {
         } else if (a == "--trap-invalid" && i + 2 < argc) {
             trap_logs.emplace_back(std::atof(argv[i + 1]), std::atoi(argv[i + 2]));
             i += 2;
+        } else if (a == "--gpu-threads" && i + 1 < argc) {
+            gpu_threads = std::atoi(argv[++i]);
         } else if (a == "--gpu-dump-dir" && i + 1 < argc) {
             gpu_dump_dir = argv[++i];
         } else if (a == "--gpu-draws" && i + 2 < argc) {
@@ -228,6 +232,7 @@ int run(int argc, char** argv, const arm11rt::Program& program) {
             std::fflush(aac_dump);
         });
     }
+    if (gpu_threads >= 0) kernel.set_gpu_threads(unsigned(gpu_threads));
     // the audio outputs: a WAV file and/or the audio device (kept for the life of the process, which ends with _exit)
     static std::unique_ptr<WavWriter> wav;
     if (!wav_path.empty()) {
@@ -262,12 +267,14 @@ int run(int argc, char** argv, const arm11rt::Program& program) {
             const auto t0 = std::chrono::steady_clock::now();
             ctrhle::Input last;
             const double end = script.end();
+            const uint64_t end_frames = script.end_frames();
             for (;;) {
                 const double t = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-                const ctrhle::Input in = script.at(t);
+                const uint64_t frames = kernel.display_transfers();
+                const ctrhle::Input in = script.at(t, frames);
                 if (in != last) mixer.set(0, in);
                 last = in;
-                if (t >= end) break;
+                if (t >= end && frames >= end_frames) break;
                 std::this_thread::sleep_for(std::chrono::milliseconds(2));
             }
         }).detach();

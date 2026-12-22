@@ -56,6 +56,21 @@ void test_script_text() {
     CHECK_EQ(s.at(9.05).buttons, key_bit("START"));
     CHECK_EQ(s.at(11.05).buttons, 0u);
     CHECK_EQ(s.end(), 9.1);
+    // frames: the title's own count, whatever the wall clock says
+    InputScript f;
+    CHECK(f.parse("press A 100f 5f every 50f until 200f\nstick 10 20 1 1\n", why));
+    CHECK_EQ(f.at(0, 99).buttons, 0u);
+    CHECK_EQ(f.at(1000, 100).buttons, key_bit("A"));  // seconds do not matter to an event in frames
+    CHECK_EQ(f.at(0, 104).buttons, key_bit("A"));
+    CHECK_EQ(f.at(0, 105).buttons, 0u);
+    CHECK_EQ(f.at(0, 150).buttons, key_bit("A"));
+    CHECK_EQ(f.at(0, 200).buttons, key_bit("A"));
+    CHECK_EQ(f.at(0, 250).buttons, 0u);
+    CHECK_EQ(f.at(1.5, 5000).circle_x, 10);  // and frames do not matter to one in seconds
+    CHECK_EQ(f.end(), 2.0);
+    CHECK_EQ(f.end_frames(), uint64_t(205));
+    CHECK(!f.parse("press A 100f 5\n", why) && why.find("both") != std::string::npos);
+    CHECK(!f.parse("press A 1 1 every 5f until 9\n", why));
     // a malformed line keeps nothing of the text and names the line
     InputScript bad;
     CHECK(bad.parse("press A 1 1\n", why));

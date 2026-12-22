@@ -186,6 +186,7 @@ void Gsp::gx_command(uint32_t client, const uint32_t* w) {
             }
             break;
         case 3: {  // DisplayTransfer
+            transfers_.fetch_add(1, std::memory_order_relaxed);
             if (log) hle_->logf("hle: gx DisplayTransfer src 0x%08x dst 0x%08x in dim 0x%08x out dim 0x%08x flags 0x%08x", w[1], w[2], w[3], w[4], w[5]);
             if (v2p(w[1], a) && v2p(w[2], b))
                 gpu_->display_transfer(pica::DisplayTransfer{a, b, w[3] & 0xFFFF, w[3] >> 16, w[4] & 0xFFFF, w[4] >> 16, w[5]});
