@@ -3,8 +3,11 @@
 
 #include <SDL3/SDL.h>
 
+#include "ctrhle/pica_gl.hpp"
+
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <map>
 #include <vector>
 
@@ -61,6 +64,7 @@ Control button_control(SDL_GamepadButton b, bool& known) {
 struct Window::Impl {
     SDL_Window* window = nullptr;
     SDL_Renderer* renderer = nullptr;
+    bool opengl = false;
     SDL_Texture* tex[2] = {nullptr, nullptr};
     ControllerState pad;
     std::map<SDL_JoystickID, SDL_Gamepad*> gamepads;
@@ -123,7 +127,7 @@ struct Window::Impl {
             }
             case SDL_EVENT_MOUSE_BUTTON_DOWN: case SDL_EVENT_MOUSE_BUTTON_UP:
                 if (e.button.button != SDL_BUTTON_LEFT) break;
-                SDL_ConvertEventToRenderCoordinates(renderer, &e);
+                if (renderer) SDL_ConvertEventToRenderCoordinates(renderer, &e);
                 if (e.button.down) {
                     update_touch(e.button.x, e.button.y, true);
                 } else if (mouse_down) {
@@ -133,7 +137,7 @@ struct Window::Impl {
                 break;
             case SDL_EVENT_MOUSE_MOTION:
                 if (!mouse_down) break;
-                SDL_ConvertEventToRenderCoordinates(renderer, &e);
+                if (renderer) SDL_ConvertEventToRenderCoordinates(renderer, &e);
                 update_touch(e.motion.x, e.motion.y, false);
                 break;
             default: break;
@@ -141,7 +145,7 @@ struct Window::Impl {
     }
 };
 
-std::unique_ptr<Window> Window::create(int scale, const std::string& title, std::string& err) {
+std::unique_ptr<Window> Window::create(int scale, const std::string& title, std::string& err, bool opengl) {
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD)) {
         err = std::string("SDL_Init: ") + SDL_GetError();
         return nullptr;
@@ -149,18 +153,22 @@ std::unique_ptr<Window> Window::create(int scale, const std::string& title, std:
     scale = std::max(1, scale);
     std::unique_ptr<Window> w(new Window(new Impl));
     Impl& i = *w->impl_;
-    i.window = SDL_CreateWindow(title.c_str(), 400 * scale, 480 * scale, SDL_WINDOW_RESIZABLE);
+    i.opengl = opengl;
+    if (opengl) ctrhle::pica::gl_set_context_attributes();
+    i.window = SDL_CreateWindow(title.c_str(), 400 * scale, 480 * scale, SDL_WINDOW_RESIZABLE | (opengl ? SDL_WINDOW_OPENGL : 0));
     if (!i.window) {
         err = std::string("SDL_CreateWindow: ") + SDL_GetError();
         return nullptr;
     }
-    i.renderer = SDL_CreateRenderer(i.window, nullptr);
-    if (!i.renderer) {
-        err = std::string("SDL_CreateRenderer: ") + SDL_GetError();
-        return nullptr;
+    if (!opengl) {
+        i.renderer = SDL_CreateRenderer(i.window, nullptr);
+        if (!i.renderer) {
+            err = std::string("SDL_CreateRenderer: ") + SDL_GetError();
+            return nullptr;
+        }
+        SDL_SetRenderVSync(i.renderer, 1);
     }
-    SDL_SetRenderVSync(i.renderer, 1);
-    for (int s = 0; s < 2; s++) {
+    for (int s = 0; s < 2 && !opengl; s++) {
         i.tex[s] = SDL_CreateTexture(i.renderer, SDL_PIXELFORMAT_RGBA32, SDL_TEXTUREACCESS_STREAMING, s ? 320 : 400, 240);
         if (!i.tex[s]) {
             err = std::string("SDL_CreateTexture: ") + SDL_GetError();
@@ -202,10 +210,16 @@ bool Window::pump() {
     return !quit;
 }
 
+void* Window::native_window() const { return impl_->window; }
+bool Window::uses_opengl() const { return impl_->opengl; }
+ScreenLayout Window::layout() const { return impl_->layout; }
+void Window::size(float& w, float& h) const { impl_->window_size(w, h); }
+
 ctrhle::Input Window::input() const { return impl_->pad.input(); }
 
-void Window::present(const ctrhle::pica::Image* top, const ctrhle::pica::Image* bottom) {
+void Window::present(const ctrhle::pica::Image* top, const ctrhle::pica::Image* bottom, ctrhle::pica::Image* capture) {
     Impl& i = *impl_;
+    if (i.opengl) return;  // the GPU backend draws into the window
     const ctrhle::pica::Image* imgs[2] = {top, bottom};
     SDL_SetRenderDrawColor(i.renderer, 0, 0, 0, 255);
     SDL_RenderClear(i.renderer);
@@ -216,6 +230,16 @@ void Window::present(const ctrhle::pica::Image* top, const ctrhle::pica::Image* 
         SDL_UpdateTexture(i.tex[s], nullptr, img->rgba.data(), int(img->width * 4));
         const SDL_FRect dst{rects[s]->x, rects[s]->y, rects[s]->w, rects[s]->h};
         SDL_RenderTexture(i.renderer, i.tex[s], nullptr, &dst);
+    }
+    if (capture) {
+        if (SDL_Surface* raw = SDL_RenderReadPixels(i.renderer, nullptr)) {
+            if (SDL_Surface* s = SDL_ConvertSurface(raw, SDL_PIXELFORMAT_RGBA32)) {
+                capture->width = uint32_t(s->w), capture->height = uint32_t(s->h), capture->rgba.resize(size_t(s->w) * size_t(s->h) * 4);
+                for (int y = 0; y < s->h; y++) std::memcpy(&capture->rgba[size_t(y) * size_t(s->w) * 4], static_cast<uint8_t*>(s->pixels) + size_t(y) * size_t(s->pitch), size_t(s->w) * 4);
+                SDL_DestroySurface(s);
+            }
+            SDL_DestroySurface(raw);
+        }
     }
     SDL_RenderPresent(i.renderer);
 }

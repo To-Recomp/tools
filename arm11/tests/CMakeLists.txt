@@ -13,12 +13,26 @@ add_executable(test_hle test_hle.cpp)
 target_link_libraries(test_hle PRIVATE arm11_testlib ctrhle)
 target_include_directories(test_hle PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../hle/src)
 add_test(NAME arm11_hle COMMAND test_hle)
-foreach(t dsp aac y2r pica_shader pica_gpu pica_scenes)
+foreach(t dsp aac y2r pica_shader pica_glsl pica_gpu pica_scenes)
   add_executable(test_${t} test_${t}.cpp)
   target_link_libraries(test_${t} PRIVATE arm11_testlib ctrhle)
   target_include_directories(test_${t} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../hle/src)
   add_test(NAME arm11_${t} COMMAND test_${t})
 endforeach()
+
+# The host GPU backend against the software model, on a real or offscreen OpenGL 3.3 core context (skipped, exit code 77, when none can be made).
+if(TARGET SDL3::SDL3)
+  add_executable(test_pica_gl test_pica_gl.cpp)
+  target_link_libraries(test_pica_gl PRIVATE arm11_testlib ctrhle SDL3::SDL3)
+  target_include_directories(test_pica_gl PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../hle/src)
+  add_test(NAME arm11_pica_gl COMMAND test_pica_gl)
+  set_tests_properties(arm11_pica_gl PROPERTIES ENVIRONMENT "SDL_VIDEODRIVER=offscreen" SKIP_RETURN_CODE 77)
+  add_executable(test_window_gl test_window_gl.cpp)
+  target_link_libraries(test_window_gl PRIVATE arm11_testlib ctrhle arm11host SDL3::SDL3)
+  target_include_directories(test_window_gl PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../hle/src ${CMAKE_CURRENT_SOURCE_DIR}/../host/include)
+  add_test(NAME arm11_window_gl COMMAND test_window_gl)
+  set_tests_properties(arm11_window_gl PROPERTIES ENVIRONMENT "SDL_VIDEODRIVER=offscreen;SDL_AUDIODRIVER=dummy" SKIP_RETURN_CODE 77)
+endif()
 
 # Rasterizer benchmark (not a test, not built by default): cmake --build . --target bench_pica
 add_executable(bench_pica EXCLUDE_FROM_ALL bench_pica.cpp)
@@ -86,6 +100,7 @@ foreach(t basic threads syscore mutex_exit arbiter hle_srv hle_gsp hle_errf unim
     ARM11_TEST_HOST_LIBS="$<TARGET_FILE:arm11host> $<TARGET_FILE:ctrhle> $<TARGET_FILE:arm11rt> $<TARGET_FILE:arm11>${SDL_TEST_LIBS}")
   add_dependencies(test_host_${t} arm11-gen arm11host ctrhle)
   add_test(NAME arm11_host_${t} COMMAND test_host_${t} ${t})
+  set_tests_properties(arm11_host_${t} PROPERTIES ENVIRONMENT "SDL_VIDEODRIVER=offscreen;SDL_AUDIODRIVER=dummy")
 endforeach()
 
 # arm11-gen command line, and the CMake project it writes

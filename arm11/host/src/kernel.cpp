@@ -51,6 +51,9 @@ Kernel::Kernel(rt::System& sys, const arm11::Executable& exe, const rt::Program&
     serialize_ = !opt.parallel;
     cfg.trace = sys.trace;
     cfg.trace_ipc = opt.trace_ipc;
+    cfg.gpu_backend = opt.gpu_backend;
+    cfg.gpu_shadow = opt.gpu_shadow;
+    cfg.gpu_shadow_dir = opt.gpu_shadow_dir;
     hle_ = std::make_unique<ctrhle::Hle>(static_cast<ctrhle::Env&>(*this), std::move(cfg));
     install();
 }
@@ -230,6 +233,8 @@ void Kernel::dump_arbiters() {
 
 void Kernel::log_service_summary() {
     hostlog(sys_, "hle: %s", hle_->gpu_summary().c_str());
+    if (const std::string b = hle_->gpu_backend_summary(); !b.empty()) hostlog(sys_, "hle: %s", b.c_str());
+    if (const std::string b = hle_->gpu_shadow_summary(); !b.empty()) hostlog(sys_, "hle: %s", b.c_str());
     hostlog(sys_, "hle: %s", hle_->dsp_summary().c_str());
     std::string last;
     for (const auto& r : hle_->requests()) {
@@ -260,7 +265,10 @@ bool Kernel::screenshot(const std::string& file) {
                 100.0 * double(lit) / double(img.width * img.height));
         any = true;
     }
-    if (any) hostlog(sys_, "%s", hle_->gpu_summary().c_str());
+    if (any) {
+        hostlog(sys_, "%s", hle_->gpu_summary().c_str());
+        if (const std::string b = hle_->gpu_backend_summary(); !b.empty()) hostlog(sys_, "%s", b.c_str());
+    }
     return any;
 }
 

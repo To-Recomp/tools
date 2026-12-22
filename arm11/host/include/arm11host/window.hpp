@@ -16,8 +16,9 @@ namespace arm11host {
 
 class Window {
 public:
-    // `scale` sizes the initial window (integer multiples of 400x480); empty `err` on success.
-    static std::unique_ptr<Window> create(int scale, const std::string& title, std::string& err);
+    // `scale` sizes the initial window (integer multiples of 400x480); empty `err` on success. With `opengl` the window is made for the OpenGL GPU
+    // backend (it draws the screens itself, see `native_window` and `Hle::present_screens`): `present` then does nothing.
+    static std::unique_ptr<Window> create(int scale, const std::string& title, std::string& err, bool opengl = false);
     ~Window();
     Window(const Window&) = delete;
     Window& operator=(const Window&) = delete;
@@ -26,8 +27,13 @@ public:
     bool pump();
     // What the keyboard, controller and mouse hold now.
     ctrhle::Input input() const;
-    // Draws the screens (null: black).
-    void present(const ctrhle::pica::Image* top, const ctrhle::pica::Image* bottom);
+    // The SDL_Window (for the OpenGL backend), and where the two screens are in it (window units, as `ctrhle::pica::PresentRect`).
+    void* native_window() const;
+    bool uses_opengl() const;
+    ScreenLayout layout() const;
+    void size(float& w, float& h) const;
+    // Draws the screens (null: black). `capture` receives the window's pixels as shown (RGBA, top row first).
+    void present(const ctrhle::pica::Image* top, const ctrhle::pica::Image* bottom, ctrhle::pica::Image* capture = nullptr);
 
 private:
     struct Impl;

@@ -6,7 +6,7 @@
 
 #include <chrono>
 
-#include "ctrhle/pica.hpp"
+#include "pica_blit.hpp"
 
 namespace ctrhle::pica {
 
@@ -65,22 +65,10 @@ uint32_t tiled_offset(uint32_t x, uint32_t y, uint32_t width, uint32_t bpp) {
     return ((xl[x & 7] + yl[y & 7] + (x & ~7u) * 8) + (y & ~7u) * width) * bpp;
 }
 
-namespace {
-// adds the wall time of a scope to a counter
-struct BlitTimer {
-    uint64_t& ns;
-    std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
-    explicit BlitTimer(uint64_t& n) : ns(n) {}
-    ~BlitTimer() { ns += uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count()); }
-};
-}  // namespace
-
-void Gpu::memory_fill(const MemoryFill& f) {
-    BlitTimer timer(stats_.blit_ns);
-    stats_.fills++;
+Written blit_memory_fill(PhysicalMemory& mem_, const LogFn& log_, const MemoryFill& f) {
     if (f.end <= f.start) {
         log_("gpu: memory fill with an empty range ignored");
-        return;
+        return {};
     }
     const uint32_t n = f.end - f.start;
     std::vector<uint8_t> buf(n);
@@ -92,22 +80,20 @@ void Gpu::memory_fill(const MemoryFill& f) {
         for (uint32_t i = 0; i + 2 <= n; i += 2) buf[i] = uint8_t(f.value), buf[i + 1] = uint8_t(f.value >> 8);
     }
     if (!mem_.write(f.start, buf.data(), n)) log_("gpu: memory fill outside physical memory ignored");
-    memory_changed(f.start, n);
+    return {f.start, n};
 }
 
-void Gpu::texture_copy(const TextureCopy& t) {
-    BlitTimer timer(stats_.blit_ns);
-    stats_.texture_copies++;
+Written blit_texture_copy(PhysicalMemory& mem_, const LogFn& log_, const TextureCopy& t) {
     const uint32_t size = t.size & ~15u;
     if (!size) {
         log_("gpu: texture copy of size 0 ignored (the hardware hangs)");
-        return;
+        return {};
     }
     const uint32_t in_gap = t.in_gap * 16, out_gap = t.out_gap * 16;
     const uint32_t in_w = in_gap == 0 ? size : t.in_width * 16, out_w = out_gap == 0 ? size : t.out_width * 16;
     if (!in_w || !out_w) {
         log_("gpu: texture copy with a zero line width ignored");
-        return;
+        return {};
     }
     uint32_t left = size, src = t.src, dst = t.dst, ri = in_w, ro = out_w;
     // copy in pieces bounded by the line ends of both sides
@@ -117,24 +103,33 @@ void Gpu::texture_copy(const TextureCopy& t) {
         piece.resize(n);
         if (!mem_.read(src, piece.data(), n) || !mem_.write(dst, piece.data(), n)) {
             log_("gpu: texture copy outside physical memory stopped");
-            return;
+            return {};
         }
         src += n, dst += n, ri -= n, ro -= n, left -= n;
         if (!ri) ri = in_w, src += in_gap;
         if (!ro) ro = out_w, dst += out_gap;
     }
-    memory_changed(t.dst, uint32_t(std::min<uint64_t>(uint64_t(dst) - t.dst, 0xFFFFFFFFu)));
+    return {t.dst, uint32_t(std::min<uint64_t>(uint64_t(dst) - t.dst, 0xFFFFFFFFu))};
 }
 
-void Gpu::display_transfer(const DisplayTransfer& d) {
-    BlitTimer timer(stats_.blit_ns);
-    stats_.display_transfers++;
+Written display_transfer_extent(const DisplayTransfer& d) {
+    const uint32_t flags = d.flags;
+    const bool flip = flags & 1, linear_in = flags >> 1 & 1, crop = flags >> 2 & 1;
+    const uint32_t ifmt_raw = flags >> 8 & 7, ofmt_raw = flags >> 12 & 7, scaling = flags >> 24 & 3;
+    if (!d.in_width || !d.in_height || !d.out_width || !d.out_height || ifmt_raw > 4 || ofmt_raw > 4 || scaling > 2 || (linear_in && scaling)) return {};
+    const uint32_t ob = bytes_per_pixel(PixelFormat(ofmt_raw));
+    uint32_t dst = d.dst;
+    if (flip && crop) dst += (d.in_width - d.out_width) * (d.out_height - 1) * ob;
+    return {dst, (d.out_width >> (scaling ? 1 : 0)) * (d.out_height >> (scaling == 2 ? 1 : 0)) * ob};
+}
+
+Written blit_display_transfer(PhysicalMemory& mem_, const LogFn& log_, const DisplayTransfer& d) {
     const uint32_t flags = d.flags;
     const bool flip = flags & 1, linear_in = flags >> 1 & 1, crop = flags >> 2 & 1, no_swizzle = flags >> 5 & 1;
     const uint32_t ifmt_raw = flags >> 8 & 7, ofmt_raw = flags >> 12 & 7, scaling = flags >> 24 & 3;
     if (!d.in_width || !d.in_height || !d.out_width || !d.out_height || ifmt_raw > 4 || ofmt_raw > 4 || scaling > 2 || (linear_in && scaling)) {
         log_("gpu: display transfer with unsupported parameters ignored");
-        return;
+        return {};
     }
     const PixelFormat ifmt = PixelFormat(ifmt_raw), ofmt = PixelFormat(ofmt_raw);
     const uint32_t ib = bytes_per_pixel(ifmt), ob = bytes_per_pixel(ofmt);
@@ -145,7 +140,7 @@ void Gpu::display_transfer(const DisplayTransfer& d) {
     std::vector<uint8_t> in(size_t(d.in_width) * d.in_height * ib), out(size_t(ow) * oh * ob);
     if (!mem_.read(d.src, in.data(), uint32_t(in.size()))) {
         log_("gpu: display transfer source outside physical memory ignored");
-        return;
+        return {};
     }
     // the output is read first so that parts the transfer does not cover (a crop) keep their content
     mem_.read(dst, out.data(), uint32_t(out.size()));
@@ -174,7 +169,7 @@ void Gpu::display_transfer(const DisplayTransfer& d) {
         }
     }
     if (!mem_.write(dst, out.data(), uint32_t(out.size()))) log_("gpu: display transfer destination outside physical memory ignored");
-    memory_changed(dst, uint32_t(out.size()));
+    return {dst, uint32_t(out.size())};
 }
 
 bool read_lcd_framebuffer(PhysicalMemory& mem, uint32_t paddr, PixelFormat f, uint32_t stride, uint32_t width, uint32_t height, Image& out) {

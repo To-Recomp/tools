@@ -159,6 +159,18 @@ bool Hle::screenshot(uint32_t screen, pica::Image& img) {
     return gsp_->read_screen(screen, img);
 }
 
+bool Hle::present_screens(const pica::PresentRect rects[2], uint32_t out_width, uint32_t out_height, pica::Image* capture) {
+    // the framebuffer info is read under the lock; the drawing is not, so that the guest keeps submitting command lists meanwhile
+    pica::ScreenRef refs[2];
+    {
+        std::lock_guard<std::mutex> g(mu_);
+        gsp_->screen_refs(refs);
+    }
+    return gsp_->gpu().present(refs, rects, out_width, out_height, capture);
+}
+
+const char* Hle::gpu_backend_name() const { return gsp_->gpu().backend_name(); }
+
 void Hle::set_gpu_dump_dir(const std::string& d) { gsp_->set_gpu_dump_dir(d); }
 void Hle::set_gpu_threads(unsigned n) { gsp_->gpu().set_worker_threads(n); }
 uint64_t Hle::display_transfers() const { return gsp_->transfers(); }
@@ -167,6 +179,16 @@ void Hle::log_draws(uint32_t n) { gsp_->log_draws(n); }  // no lock: an atomic, 
 std::string Hle::gpu_summary() {
     std::lock_guard<std::mutex> g(mu_);
     return gsp_->gpu_summary();
+}
+
+std::string Hle::gpu_backend_summary() {
+    std::lock_guard<std::mutex> g(mu_);
+    return gsp_->gpu().backend_summary();
+}
+
+std::string Hle::gpu_shadow_summary() {
+    std::lock_guard<std::mutex> g(mu_);
+    return gsp_->shadow_summary();
 }
 
 std::string Hle::dsp_summary() {
