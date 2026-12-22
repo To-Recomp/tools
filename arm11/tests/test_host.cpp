@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // 3ds-run end to end: a program assembled from host_programs/<name>.s is wrapped in a synthetic NCCH, arm11-gen turns it into C++,
 // the host compiler builds it with the 3ds-run host library, and the resulting 3ds-run is started on the image.
-// Usage: test_host <basic|threads|mutex_exit|arbiter|hle_srv|hle_gsp|hle_errf|unimplemented_svc|spin|bad_call|timer>
+// Usage: test_host <basic|threads|mutex_exit|arbiter|hle_srv|hle_gsp|hle_errf|unimplemented_svc|spin|bad_call|timer|thread_gone>
 #include <cstring>
 #include <fstream>
 
@@ -16,6 +16,7 @@
 #include "host_programs/mutex_exit.inc"
 #include "host_programs/spin.inc"
 #include "host_programs/timer.inc"
+#include "host_programs/thread_gone.inc"
 #include "host_programs/threads.inc"
 #include "host_programs/unimplemented_svc.inc"
 #include "synth.hpp"
@@ -55,6 +56,7 @@ int main(int argc, char** argv) {
     else if (name == "unimplemented_svc") text = bytes_of(kHostUnimplementedSvcWords, sizeof kHostUnimplementedSvcWords / 4);
     else if (name == "spin") text = bytes_of(kHostSpinWords, sizeof kHostSpinWords / 4);
     else if (name == "timer") text = bytes_of(kHostTimerWords, sizeof kHostTimerWords / 4);
+    else if (name == "thread_gone") text = bytes_of(kHostThreadGoneWords, sizeof kHostThreadGoneWords / 4);
     else if (name == "arbiter") text = bytes_of(kHostArbiterWords, sizeof kHostArbiterWords / 4);
     else if (name == "bad_call") text = bytes_of(kHostBadCallWords, sizeof kHostBadCallWords / 4);
     else return 2;
@@ -149,6 +151,11 @@ int main(int argc, char** argv) {
             rc = run("--timeout 1", out);
             CHECK_EQ(rc, 124);
             CHECK(has(out, "timeout after 1 s"));
+        } else if (name == "thread_gone") {
+            rc = run("--timeout 2", out);
+            CHECK_EQ(rc, 124);
+            CHECK(has(out, "thread 0: "));
+            CHECK(!has(out, "thread 1: "));  // it has ended: its Cpu was freed, the dump must not read it
         } else if (name == "bad_call") {
             rc = run("--timeout 20", out);
             CHECK_EQ(rc, 70);

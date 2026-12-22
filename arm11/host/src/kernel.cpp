@@ -50,6 +50,7 @@ Kernel::Kernel(rt::System& sys, const arm11::Executable& exe, const rt::Program&
     cfg.vblank_thread = opt.frame_thread;
     serialize_ = !opt.parallel;
     cfg.trace = sys.trace;
+    cfg.trace_ipc = opt.trace_ipc;
     hle_ = std::make_unique<ctrhle::Hle>(static_cast<ctrhle::Env&>(*this), std::move(cfg));
     install();
 }
@@ -132,10 +133,21 @@ void Kernel::thread_main(std::shared_ptr<Cpu> cpu, uint32_t entry_key, std::shar
             std::fprintf(stderr, "3ds-run: guest fault: %s\n", f.what());
             std::fflush(stderr);
         }
+        // what the registers point at: eight words each, for the registers that hold a mapped address
+        for (int i = 0; i < 14; i++) {
+            uint32_t probe;
+            if (cpu->r[i] >= 0x1000 && sys_.mem.read(cpu->r[i], &probe, 4)) peek(cpu->r[i], 8);
+        }
+        dump_threads();  // what the other threads were doing
         request_exit(70);
     } catch (const std::exception& e) {
         hostlog(sys_, "internal error on guest thread %u: %s", cpu->thread_id, e.what());
         request_exit(70);
+    }
+    {
+        // the Cpu dies with this function: the dump of a timeout or a fault must not find it any more
+        std::lock_guard<std::mutex> g(tinfo_mu_);
+        if (cpu->thread_id < kMaxThreads) tinfo_[cpu->thread_id].cpu = nullptr;
     }
     std::lock_guard<std::mutex> g(mu_);
     // a thread that ends releases every mutex it still owns (a thread waiting for one would wait for ever)
@@ -180,6 +192,7 @@ int Kernel::wait(double timeout_s) {
 void Kernel::dump_threads() {
     for (uint32_t t = 0; t < kMaxThreads; t++) {
         ThreadInfo& ti = tinfo_[t];
+        std::lock_guard<std::mutex> tg(tinfo_mu_);  // a thread that ends clears its entry under this lock, before its Cpu is freed
         Cpu* cpu = ti.cpu;
         if (!cpu) continue;
         std::string waiting;
@@ -262,6 +275,21 @@ void Kernel::peek(uint32_t addr, uint32_t words) {
         line += b;
     }
     hostlog(sys_, "peek 0x%08x:%s", addr, line.c_str());
+}
+
+bool Kernel::dump(uint32_t addr, uint32_t len, const std::string& file) {
+    std::FILE* f = std::fopen(file.c_str(), "wb");
+    if (!f) return false;
+    std::vector<uint8_t> page(rt::kPageSize);
+    bool ok = true;
+    for (uint32_t done = 0; done < len && ok; done += rt::kPageSize) {
+        const uint32_t n = std::min<uint32_t>(rt::kPageSize, len - done);
+        if (!sys_.mem.read(addr + done, page.data(), n)) std::fill(page.begin(), page.end(), 0);
+        ok = std::fwrite(page.data(), 1, n, f) == n;
+    }
+    ok = std::fclose(f) == 0 && ok;
+    hostlog(sys_, "dump 0x%08x + 0x%x -> %s", addr, len, file.c_str());
+    return ok;
 }
 
 // ---- handles and waiting ------------------------------------------------------------------------------------------------
@@ -389,6 +417,7 @@ void Kernel::svc_control_memory(Cpu& c) {
             if (!sys_.mem.map(a, len, uint8_t(perm), linear ? 7 : 5)) { c.r[0] = sys_.mem.range_free(a, len) ? kResultOutOfMemory : kResultBadAddress; return; }
             if (a + len > cursor && a >= cursor) cursor = a + len;
             committed_ += len;
+            hostlog(sys_, "svcControlMemory commit %s 0x%08x + 0x%x (committed %llu)", linear ? "linear" : "heap", a, len, (unsigned long long)committed_);
             c.r[0] = kResultSuccess;
             c.r[1] = a;
             return;

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+#include <algorithm>
 #include <cfenv>
 #include <cstdarg>
 #include <cstring>
@@ -39,7 +40,7 @@ std::unique_ptr<Cpu> System::new_cpu(uint32_t thread_id) {
     c->pg_r = mem.read_table();
     c->pg_w = mem.write_table();
     c->thread_id = thread_id;
-    c->budget = trace ? 0 : kPollBudget;  // with tracing every function entry takes the slow path
+    c->budget = slow_entries() ? 0 : kPollBudget;  // with tracing every function entry takes the slow path
     return c;
 }
 
@@ -184,13 +185,13 @@ void run_function(Cpu& c, uint32_t key) {
 }
 
 void poll_slow(Cpu& c) {
-    c.budget = c.sys->trace ? 0 : kPollBudget;
+    c.budget = c.sys->slow_entries() ? 0 : kPollBudget;
     if (c.sys->stop.load(std::memory_order_relaxed)) throw ProcessExit{124};
     if (c.sys->poll_hook) c.sys->poll_hook(c);
 }
 
 void enter_slow(Cpu& c, uint32_t addr) {
-    if (c.sys->trace) {
+    if (c.sys->trace || std::find(c.sys->watch.begin(), c.sys->watch.end(), addr & ~1u) != c.sys->watch.end()) {
         std::lock_guard<std::mutex> g(c.sys->log_mu);
         std::fprintf(c.sys->trace_out, "[t%u] %08x depth=%u r0=%08x r1=%08x r2=%08x r3=%08x sp=%08x lr=%08x\n", c.thread_id, addr, c.depth, c.r[0], c.r[1],
                      c.r[2], c.r[3], c.r[13], c.r[14]);

@@ -156,6 +156,8 @@ struct System {
     Memory mem;
     bool trace = false;
     std::FILE* trace_out = stderr;
+    std::vector<uint32_t> watch;  // function entries logged like --trace does, and only those (every entry takes the slow path while this is not empty)
+    bool slow_entries() const { return trace || !watch.empty(); }
     std::atomic<bool> stop{false};  // set by the host (timeout): guest code unwinds at the next poll
     std::function<void(Cpu&, uint32_t imm)> svc_handlers[256];
     std::function<void(Cpu&)> poll_hook;  // called at every slow poll

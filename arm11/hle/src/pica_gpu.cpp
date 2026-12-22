@@ -2,9 +2,14 @@
 // PICA200 GPU in software: see ctrhle/pica.hpp for what is and is not implemented.
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <condition_variable>
+#include <functional>
+#include <mutex>
+#include <thread>
 
 #include "ctrhle/pica.hpp"
 #include "pica_texture.hpp"
@@ -85,10 +90,78 @@ bool compare(uint32_t func, uint32_t lhs, uint32_t rhs) {
 
 }  // namespace
 
+// Runs the tasks of a parallel loop on a few worker threads and the calling one. The rows of a triangle are independent of each other, so the
+// image is the same whatever the number of threads.
+class TaskPool {
+public:
+    explicit TaskPool(unsigned workers) {
+        for (unsigned i = 0; i < workers; i++) threads_.emplace_back([this] { loop(); });
+    }
+    ~TaskPool() {
+        {
+            std::lock_guard<std::mutex> lk(m_);
+            quit_ = true;
+        }
+        cv_.notify_all();
+        for (auto& t : threads_) t.join();
+    }
+    unsigned workers() const { return unsigned(threads_.size()); }
+    void run(size_t tasks, const std::function<void(size_t)>& fn) {
+        {
+            std::lock_guard<std::mutex> lk(m_);
+            fn_ = &fn, count_ = tasks, next_ = 0, active_ = 0, generation_++;
+        }
+        cv_.notify_all();
+        work();
+        std::unique_lock<std::mutex> lk(m_);
+        done_.wait(lk, [&] { return next_ >= count_ && active_ == 0; });
+        fn_ = nullptr;
+    }
+
+private:
+    void work() {
+        for (;;) {
+            size_t i;
+            {
+                std::lock_guard<std::mutex> lk(m_);
+                if (!fn_ || next_ >= count_) return;
+                i = next_++;
+                active_++;
+            }
+            (*fn_)(i);
+            {
+                std::lock_guard<std::mutex> lk(m_);
+                active_--;
+            }
+            done_.notify_all();
+        }
+    }
+    void loop() {
+        uint64_t seen = 0;
+        for (;;) {
+            {
+                std::unique_lock<std::mutex> lk(m_);
+                cv_.wait(lk, [&] { return quit_ || generation_ != seen; });
+                if (quit_) return;
+                seen = generation_;
+            }
+            work();
+        }
+    }
+    std::mutex m_;
+    std::condition_variable cv_, done_;
+    std::vector<std::thread> threads_;
+    const std::function<void(size_t)>* fn_ = nullptr;
+    size_t count_ = 0, next_ = 0, active_ = 0;
+    uint64_t generation_ = 0;
+    bool quit_ = false;
+};
+
 struct Gpu::Impl {
     Gpu& g;
     Target t;
     std::map<uint32_t, std::vector<uint8_t>> tex_cache;  // by physical address and size, dropped at the end of a command list
+    std::unique_ptr<TaskPool> pool;                       // created at the first large triangle
 
     explicit Impl(Gpu& gpu) : g(gpu) {}
 
@@ -452,6 +525,9 @@ struct Gpu::Impl {
         for (size_t i = 1; i + 1 < poly.size(); i++) raster(to_screen(poly[0]), to_screen(poly[i]), to_screen(poly[i + 1]));
     }
 
+    // the interpolated attributes the fragment pipeline reads: colour and the three texture coordinate pairs (no lighting, no projective textures yet)
+    static constexpr int kFragmentAttrs[] = {S_COLOR, S_COLOR + 1, S_COLOR + 2, S_COLOR + 3, S_TC0, S_TC0 + 1, S_TC1, S_TC1 + 1, S_TC2, S_TC2 + 1};
+
     void raster(ScreenVertex a, ScreenVertex b, ScreenVertex c) {
         const uint32_t cull = bits(g.regs_[R_CULL], 0, 2);
         int64_t area = edge(a, b, c.x, c.y);
@@ -476,6 +552,7 @@ struct Gpu::Impl {
         const float depth_scale = f24_to_f32(g.regs_[R_VP_DEPTH_RANGE]), depth_offset = f24_to_f32(g.regs_[R_VP_DEPTH_NEAR]);
         const bool wbuffer = bits(g.regs_[R_DEPTHMAP], 0, 1) == 0;
         // the level of detail needs the coordinate gradients; they are worked out only when some enabled unit's result depends on it
+        fragments_prepared_ = false;
         lod_needed_ = false;
         for (uint32_t i = 0; i < 3; i++) {
             if (!(g.regs_[R_TEX_MAIN] >> i & 1)) continue;
@@ -487,37 +564,83 @@ struct Gpu::Impl {
             const float f0 = float(edge(b, c, px, py) + bias0), f1 = float(edge(c, a, px, py) + bias1), f2 = float(edge(a, b, px, py) + bias2);
             const float iw = f0 * a.inv_w + f1 * b.inv_w + f2 * c.inv_w;
             const float rw = iw == 0 ? 0.0f : 1.0f / iw;
-            for (int i = 4; i < S_COUNT; i++) at[i] = (a.a[i] * f0 + b.a[i] * f1 + c.a[i] * f2) * rw;
+            for (const int i : kFragmentAttrs) at[i] = (a.a[i] * f0 + b.a[i] * f1 + c.a[i] * f2) * rw;
         };
-        for (int64_t y = y0; y < y1; y++) {
-            for (int64_t x = x0; x < x1; x++) {
-                const int64_t px = x * 16 + 8, py = y * 16 + 8;
-                const int64_t w0 = edge(b, c, px, py) + bias0, w1 = edge(c, a, px, py) + bias1, w2 = edge(a, b, px, py) + bias2;
-                if (w0 < 0 || w1 < 0 || w2 < 0) continue;
-                if (smode == 1 && x >= sx1 && x <= sx2 && y >= sy1 && y <= sy2) continue;
-                const float f0 = float(w0), f1 = float(w1), f2 = float(w2), sum = f0 + f1 + f2;
-                if (sum <= 0) continue;
-                const float iw = f0 * a.inv_w + f1 * b.inv_w + f2 * c.inv_w;
-                if (iw == 0) continue;
-                const float rw = 1.0f / iw;
-                float z = (a.z * f0 + b.z * f1 + c.z * f2) / sum * depth_scale + depth_offset;
-                if (wbuffer) z *= rw * sum;
-                z = z < 0 ? 0 : z > 1 ? 1 : z;
-                float at[S_COUNT];
-                for (int i = 4; i < S_COUNT; i++) at[i] = (a.a[i] * f0 + b.a[i] * f1 + c.a[i] * f2) * rw;
-                if (lod_needed_) {
-                    float ax[S_COUNT], ay[S_COUNT];
-                    interpolate(px + 16, py, ax);
-                    interpolate(px, py + 16, ay);
-                    for (int k = 0; k < 3; k++) {
-                        const int tc = k == 0 ? S_TC0 : k == 1 ? S_TC1 : S_TC2;
-                        lod_grad_[k][0] = ax[tc] - at[tc], lod_grad_[k][1] = ax[tc + 1] - at[tc + 1];
-                        lod_grad_[k][2] = ay[tc] - at[tc], lod_grad_[k][3] = ay[tc + 1] - at[tc + 1];
+        // the pixels of the rows [ya, yb): what the fragment stage needs per pixel is worked out here
+        auto shade = [&](int64_t ya, int64_t yb, FragLocal& L) {
+            for (int64_t y = ya; y < yb; y++) {
+                for (int64_t x = x0; x < x1; x++) {
+                    const int64_t px = x * 16 + 8, py = y * 16 + 8;
+                    const int64_t w0 = edge(b, c, px, py) + bias0, w1 = edge(c, a, px, py) + bias1, w2 = edge(a, b, px, py) + bias2;
+                    if (w0 < 0 || w1 < 0 || w2 < 0) continue;
+                    if (smode == 1 && x >= sx1 && x <= sx2 && y >= sy1 && y <= sy2) continue;
+                    const float f0 = float(w0), f1 = float(w1), f2 = float(w2), sum = f0 + f1 + f2;
+                    if (sum <= 0) continue;
+                    const float iw = f0 * a.inv_w + f1 * b.inv_w + f2 * c.inv_w;
+                    if (iw == 0) continue;
+                    const float rw = 1.0f / iw;
+                    float z = (a.z * f0 + b.z * f1 + c.z * f2) / sum * depth_scale + depth_offset;
+                    if (wbuffer) z *= rw * sum;
+                    z = z < 0 ? 0 : z > 1 ? 1 : z;
+                    float at[S_COUNT];
+                    for (const int i : kFragmentAttrs) at[i] = (a.a[i] * f0 + b.a[i] * f1 + c.a[i] * f2) * rw;
+                    if (lod_needed_) {
+                        float ax[S_COUNT], ay[S_COUNT];
+                        interpolate(px + 16, py, ax);
+                        interpolate(px, py + 16, ay);
+                        for (int k = 0; k < 3; k++) {
+                            const int tc = k == 0 ? S_TC0 : k == 1 ? S_TC1 : S_TC2;
+                            L.lod_grad[k][0] = ax[tc] - at[tc], L.lod_grad[k][1] = ax[tc + 1] - at[tc + 1];
+                            L.lod_grad[k][2] = ay[tc] - at[tc], L.lod_grad[k][3] = ay[tc + 1] - at[tc + 1];
+                        }
                     }
+                    L.covered++;
+                    fragment(uint32_t(x), uint32_t(y), z, at, L);
                 }
-                fragment(uint32_t(x), uint32_t(y), z, at);
             }
+        };
+        FragLocal total;
+        const int64_t rows = y1 - y0;
+        const bool large = rows * (x1 - x0) >= kParallelPixels && rows >= 2 * kBandRows;
+        if (large) {
+            if (!pool) {
+                const unsigned hw = std::thread::hardware_concurrency();
+                pool = std::make_unique<TaskPool>(hw > 2 ? std::min(hw, 4u) - 1 : 0);
+            }
+            if (!fragments_prepared_) prepare_fragments();  // the workers only read what it sets up
         }
+        if (large && pool->workers() > 0) {
+            const size_t bands = size_t((rows + kBandRows - 1) / kBandRows);
+            std::vector<FragLocal> locals(bands);
+            pool->run(bands, [&](size_t i) {
+                const int64_t ya = y0 + int64_t(i) * kBandRows;
+                shade(ya, std::min(ya + kBandRows, y1), locals[i]);
+            });
+            for (const FragLocal& L : locals) total.merge(L);
+        } else {
+            shade(y0, y1, total);
+        }
+        if (total.covered) finish_fragments(total);
+    }
+
+    static constexpr int64_t kParallelPixels = 8192, kBandRows = 8;
+
+    // What the fragment stage of one thread collected; merged by the thread that drew the triangle.
+    struct FragLocal {
+        uint64_t covered = 0;  // pixels inside the triangle, each one a fragment (or one more "not implemented" note)
+        bool dirty = false;    // the render target was written
+        float lod_grad[3][4] = {};  // per texture coordinate set: du/dx, dv/dx, du/dy, dv/dy of the current fragment
+        void merge(const FragLocal& o) { covered += o.covered, dirty = dirty || o.dirty; }
+    };
+
+    void finish_fragments(const FragLocal& L) {
+        if (fragment_mode_ != 0) {
+            g.note_unsupported("shadow/gas fragment operation mode", L.covered);
+            return;
+        }
+        g.stats_.fragments += L.covered;
+        for (const char* what : fragment_notes_) g.note_unsupported(what, L.covered);
+        if (L.dirty) t.dirty = true;
     }
 
     // fragment pipeline -------------------------------------------------------------------------------------------------------------
@@ -536,53 +659,107 @@ struct Gpu::Impl {
     }
 
     bool lod_needed_ = false;
-    float lod_grad_[3][4] = {};  // per texture coordinate set: du/dx, dv/dx, du/dy, dv/dy of the current fragment
 
-    // `coord` is the coordinate set (0-2) the unit reads
-    Color4 sample(uint32_t unit, uint32_t coord, float u, float v) {
-        const uint32_t cfg = unit == 0 ? R_TEX0 : unit == 1 ? R_TEX1 : R_TEX2;
+    // The sampling state of a texture unit is the same for every fragment of a triangle: decoded once, by prepare_fragments().
+    struct UnitState {
+        bool constant = true;       // the unit reads nothing (no address, no size, unknown format): opaque black
+        bool note_type = false;     // texture type other than 2D: noted for every fragment of unit 0
+        uint32_t coord = 0;         // the coordinate set (0-2) the unit reads
         TextureSampler s;
-        s.fmt = bits(g.regs_[unit == 0 ? R_TEX0_FMT : unit == 1 ? R_TEX1_FMT : R_TEX2_FMT], 0, 4);
-        const uint32_t addr = bits(g.regs_[cfg + 4], 0, 28) * 8;
-        s.w = bits(g.regs_[cfg + 1], 16, 11), s.h = bits(g.regs_[cfg + 1], 0, 11);
-        if (!addr) return {0, 0, 0, 255};
-        if (!s.w || !s.h || s.fmt > 13) return {0, 0, 0, 255};
-        const uint32_t params = g.regs_[cfg + 2], lod = g.regs_[cfg + 3], type = bits(params, 28, 3);
-        s.wrap_s = bits(params, 12, 3), s.wrap_t = bits(params, 8, 3);
-        if (unit == 0 && type != 0) g.note_unsupported("texture type other than 2D (treated as 2D)");
-        const uint32_t border = g.regs_[cfg];
-        s.border = Rgba{uint8_t(border), uint8_t(border >> 8), uint8_t(border >> 16), uint8_t(border >> 24)};
-        s.mag_linear = bits(params, 1, 1), s.min_linear = bits(params, 2, 1), s.mip_linear = bits(params, 24, 1);
-        s.max_level = std::min(bits(lod, 16, 4), 15u), s.min_level = std::min(bits(lod, 24, 4), s.max_level);
-        s.lod_bias = float(int32_t(bits(lod, 0, 13) << 19) >> 19) / 256.0f;  // fixed point 1.4.8
-        const auto& data = texture_data(addr, texture_chain_bytes(s.fmt, s.w, s.h, s.max_level + 1));
-        s.data = data.data(), s.size = uint32_t(data.size());
-        const Rgba c = sample_texture(s, u, v, lod_needed_ ? lod_grad_[coord] : nullptr);
+    };
+    UnitState units_[3];
+
+    // One combiner stage, decoded.
+    struct TevStage {
+        uint32_t csrc[3], cmod[3], asrc[3], amod[3], cop, aop;
+        int cscale, ascale;
+        int constant[4];
+        bool pass;  // previous in, previous out: leaves the result unchanged (only the buffer bookkeeping runs)
+    };
+    TevStage stages_[6];
+    uint32_t tev_update_ = 0, tev_buf_color_ = 0, tev_count_ = 0;  // tev_count_: stages up to the last one that changes the result
+    bool fragments_prepared_ = false;
+    uint32_t fragment_mode_ = 0;                // the operation mode register: 0 normal, otherwise shadow or gas (not implemented)
+    std::vector<const char*> fragment_notes_;   // what every fragment of the triangle asks for and is not implemented
+
+    void prepare_fragments() {
+        fragments_prepared_ = true;
+        const uint32_t main = g.regs_[R_TEX_MAIN];
+        fragment_mode_ = bits(g.regs_[R_OM], 0, 2);
+        fragment_notes_.clear();
+        for (uint32_t unit = 0; unit < 3; unit++) {
+            UnitState& u = units_[unit];
+            u = UnitState{};
+            if (!(main >> unit & 1)) continue;
+            u.coord = (unit == 2 && (main >> 13 & 1)) ? 1 : unit;
+            const uint32_t cfg = unit == 0 ? R_TEX0 : unit == 1 ? R_TEX1 : R_TEX2;
+            TextureSampler& s = u.s;
+            s.fmt = bits(g.regs_[unit == 0 ? R_TEX0_FMT : unit == 1 ? R_TEX1_FMT : R_TEX2_FMT], 0, 4);
+            const uint32_t addr = bits(g.regs_[cfg + 4], 0, 28) * 8;
+            s.w = bits(g.regs_[cfg + 1], 16, 11), s.h = bits(g.regs_[cfg + 1], 0, 11);
+            if (!addr) continue;
+            if (!s.w || !s.h || s.fmt > 13) continue;
+            u.constant = false;
+            const uint32_t params = g.regs_[cfg + 2], lod = g.regs_[cfg + 3], type = bits(params, 28, 3);
+            s.wrap_s = bits(params, 12, 3), s.wrap_t = bits(params, 8, 3);
+            u.note_type = unit == 0 && type != 0;
+            if (u.note_type) fragment_notes_.push_back("texture type other than 2D (treated as 2D)");
+            const uint32_t border = g.regs_[cfg];
+            s.border = Rgba{uint8_t(border), uint8_t(border >> 8), uint8_t(border >> 16), uint8_t(border >> 24)};
+            s.mag_linear = bits(params, 1, 1), s.min_linear = bits(params, 2, 1), s.mip_linear = bits(params, 24, 1);
+            s.max_level = std::min(bits(lod, 16, 4), 15u), s.min_level = std::min(bits(lod, 24, 4), s.max_level);
+            s.lod_bias = float(int32_t(bits(lod, 0, 13) << 19) >> 19) / 256.0f;  // fixed point 1.4.8
+            const auto& data = texture_data(addr, texture_chain_bytes(s.fmt, s.w, s.h, s.max_level + 1));
+            s.data = data.data(), s.size = uint32_t(data.size());
+        }
+        if (main >> 10 & 1) fragment_notes_.push_back("procedural texture unit 3");
+        if (g.regs_[R_LIGHTING_ENABLE] & 1) fragment_notes_.push_back("fragment lighting");
+        if (bits(g.regs_[R_FOG_MODE], 0, 3) == 5) fragment_notes_.push_back("fog");
+        static const uint32_t stage_reg[6] = {R_TEV0, R_TEV1, R_TEV2, R_TEV3, R_TEV4, R_TEV5};
+        tev_buf_color_ = g.regs_[R_TEV_BUF_COLOR], tev_update_ = g.regs_[R_FOG_MODE];
+        tev_count_ = 0;
+        for (uint32_t i = 0; i < 6; i++) {
+            const uint32_t* r = &g.regs_[stage_reg[i]];
+            const uint32_t src = r[0], mod = r[1], ops = r[2], cst = r[3], scl = r[4];
+            TevStage& st = stages_[i];
+            for (int k = 0; k < 3; k++) {
+                st.csrc[k] = bits(src, 4 * k, 4), st.cmod[k] = bits(mod, 4 * k, 4);
+                st.asrc[k] = bits(src, 16 + 4 * k, 4), st.amod[k] = bits(mod, 12 + 4 * k, 3);
+            }
+            st.cop = bits(ops, 0, 4), st.aop = bits(ops, 16, 4);
+            st.cscale = bits(scl, 0, 2) < 3 ? 1 << bits(scl, 0, 2) : 1, st.ascale = bits(scl, 16, 2) < 3 ? 1 << bits(scl, 16, 2) : 1;
+            st.constant[0] = int(cst & 0xFF), st.constant[1] = int(cst >> 8 & 0xFF), st.constant[2] = int(cst >> 16 & 0xFF), st.constant[3] = int(cst >> 24);
+            st.pass = st.csrc[0] == 15 && st.cmod[0] == 0 && st.cop == 0 && st.asrc[0] == 15 && st.amod[0] == 0 && st.aop == 0 && st.cscale == 1 && st.ascale == 1;
+            if (!st.pass) tev_count_ = i + 1;
+        }
+    }
+
+    Color4 sample(const UnitState& u, float u_, float v_, const FragLocal& L) {
+        if (u.constant) return {0, 0, 0, 255};
+        const Rgba c = sample_texture(u.s, u_, v_, lod_needed_ ? L.lod_grad[u.coord] : nullptr);
         return {c.r, c.g, c.b, c.a};
     }
 
     static int sat(int x) { return x < 0 ? 0 : x > 255 ? 255 : x; }
+    // round(clamp01(x) * 255), halves away from zero, without the libm call
+    static int to_byte(float x) {
+        const float y = clamp01(x) * 255.0f;
+        const int i = int(y);
+        return i + (y - float(i) >= 0.5f);
+    }
 
-    void fragment(uint32_t x, uint32_t y, float depth, const float* at) {
-        const uint32_t om_mode = bits(g.regs_[R_OM], 0, 2);
-        if (om_mode != 0) {
-            g.note_unsupported("shadow/gas fragment operation mode");
-            return;
-        }
-        g.stats_.fragments++;
+    void fragment(uint32_t x, uint32_t y, float depth, const float* at, FragLocal& L) {
+        if (!fragments_prepared_) prepare_fragments();
+        if (fragment_mode_ != 0) return;  // counted as not implemented by finish_fragments
         const uint32_t main = g.regs_[R_TEX_MAIN];
         Color4 tex[4];
         for (uint32_t i = 0; i < 3; i++) {
             if (!(main >> i & 1)) continue;
-            const uint32_t coord = (i == 2 && (main >> 13 & 1)) ? 1 : i;
+            const uint32_t coord = units_[i].coord;
             const float u = coord == 0 ? at[S_TC0] : coord == 1 ? at[S_TC1] : at[S_TC2], v = coord == 0 ? at[S_TC0 + 1] : coord == 1 ? at[S_TC1 + 1] : at[S_TC2 + 1];
-            tex[i] = sample(i, coord, u, v);
+            tex[i] = sample(units_[i], u, v, L);
         }
-        if (main >> 10 & 1) g.note_unsupported("procedural texture unit 3");
-        if (g.regs_[R_LIGHTING_ENABLE] & 1) g.note_unsupported("fragment lighting");
-        if (bits(g.regs_[R_FOG_MODE], 0, 3) == 5) g.note_unsupported("fog");
-        const Color4 primary{int(std::lround(clamp01(at[S_COLOR]) * 255)), int(std::lround(clamp01(at[S_COLOR + 1]) * 255)),
-                             int(std::lround(clamp01(at[S_COLOR + 2]) * 255)), int(std::lround(clamp01(at[S_COLOR + 3]) * 255))};
+        const Color4 primary{to_byte(at[S_COLOR]), to_byte(at[S_COLOR + 1]), to_byte(at[S_COLOR + 2]), to_byte(at[S_COLOR + 3])};
         const Color4 out = tev(tex, primary);
 
         // alpha test
@@ -612,7 +789,7 @@ struct Gpu::Impl {
                 default: r = uint8_t(old_stencil - 1); break;
             }
             t.stencil[i] = uint8_t((old_stencil & ~wmask) | (r & wmask));
-            t.dirty = true;
+            L.dirty = true;
         };
         if (stencil_on) {
             const uint32_t in_mask = bits(stencil_func, 24, 8), ref = bits(stencil_func, 16, 8);
@@ -630,7 +807,7 @@ struct Gpu::Impl {
         if (stencil_on) stencil_apply(bits(stencil_op, 8, 3));
         if (has_depth && bits(g.regs_[R_FB_ALLOW_DEPTH], 0, 2) && (depth_color_mask >> 12 & 1)) {
             t.depth[i] = new_depth;
-            t.dirty = true;
+            L.dirty = true;
         }
         if (!bits(g.regs_[R_FB_ALLOW_COLOR], 0, 4)) return;
         const Rgba d = t.color[i];
@@ -647,7 +824,7 @@ struct Gpu::Impl {
         if (depth_color_mask >> 10 & 1) o.b = uint8_t(res.b);
         if (depth_color_mask >> 11 & 1) o.a = uint8_t(res.a);
         t.color[i] = o;
-        t.dirty = true;
+        L.dirty = true;
     }
 
     static Color4 logic_op(const Color4& s, const Color4& d, uint32_t op) {
@@ -718,83 +895,80 @@ struct Gpu::Impl {
 
     // texture environment -------------------------------------------------------------------------------------------------------------
     Color4 tev(const Color4* tex, const Color4& primary) {
-        static const uint32_t stage_reg[6] = {R_TEV0, R_TEV1, R_TEV2, R_TEV3, R_TEV4, R_TEV5};
-        const uint32_t bufc = g.regs_[R_TEV_BUF_COLOR], upd = g.regs_[R_FOG_MODE];
+        const uint32_t bufc = tev_buf_color_, upd = tev_update_;
         Color4 out{}, buffer{}, next{int(bufc & 0xFF), int(bufc >> 8 & 0xFF), int(bufc >> 16 & 0xFF), int(bufc >> 24)};
-        for (uint32_t s = 0; s < 6; s++) {
-            const uint32_t* r = &g.regs_[stage_reg[s]];
-            const uint32_t src = r[0], mod = r[1], ops = r[2], cst = r[3], scl = r[4];
-            const Color4 constant{int(cst & 0xFF), int(cst >> 8 & 0xFF), int(cst >> 16 & 0xFF), int(cst >> 24)};
-            auto get = [&](uint32_t sel) -> Color4 {
-                switch (sel) {
-                    case 0: return primary;
-                    case 1: case 2: return Color4{};  // fragment lighting colours (lighting is not implemented)
-                    case 3: return tex[0];
-                    case 4: return tex[1];
-                    case 5: return tex[2];
-                    case 6: return tex[3];
-                    case 13: return buffer;
-                    case 14: return constant;
-                    case 15: return out;
-                    default: return Color4{};
+        for (uint32_t s = 0; s < tev_count_; s++) {  // the stages after the last real one leave the result alone
+            const TevStage& st = stages_[s];
+            if (!st.pass) {
+                const Color4 constant{st.constant[0], st.constant[1], st.constant[2], st.constant[3]};
+                auto get = [&](uint32_t sel) -> Color4 {
+                    switch (sel) {
+                        case 0: return primary;
+                        case 1: case 2: return Color4{};  // fragment lighting colours (lighting is not implemented)
+                        case 3: return tex[0];
+                        case 4: return tex[1];
+                        case 5: return tex[2];
+                        case 6: return tex[3];
+                        case 13: return buffer;
+                        case 14: return constant;
+                        case 15: return out;
+                        default: return Color4{};
+                    }
+                };
+                int cin[3][3], ain[3];
+                for (int k = 0; k < 3; k++) {
+                    const Color4 c = get(st.csrc[k]);
+                    int v[3];
+                    switch (st.cmod[k]) {
+                        case 0: v[0] = c.r, v[1] = c.g, v[2] = c.b; break;
+                        case 1: v[0] = 255 - c.r, v[1] = 255 - c.g, v[2] = 255 - c.b; break;
+                        case 2: v[0] = v[1] = v[2] = c.a; break;
+                        case 3: v[0] = v[1] = v[2] = 255 - c.a; break;
+                        case 4: v[0] = v[1] = v[2] = c.r; break;
+                        case 5: v[0] = v[1] = v[2] = 255 - c.r; break;
+                        case 8: v[0] = v[1] = v[2] = c.g; break;
+                        case 9: v[0] = v[1] = v[2] = 255 - c.g; break;
+                        case 12: v[0] = v[1] = v[2] = c.b; break;
+                        case 13: v[0] = v[1] = v[2] = 255 - c.b; break;
+                        default: v[0] = c.r, v[1] = c.g, v[2] = c.b; break;
+                    }
+                    for (int j = 0; j < 3; j++) cin[k][j] = v[j];
+                    const Color4 ca = get(st.asrc[k]);
+                    switch (st.amod[k]) {
+                        case 0: ain[k] = ca.a; break;
+                        case 1: ain[k] = 255 - ca.a; break;
+                        case 2: ain[k] = ca.r; break;
+                        case 3: ain[k] = 255 - ca.r; break;
+                        case 4: ain[k] = ca.g; break;
+                        case 5: ain[k] = 255 - ca.g; break;
+                        case 6: ain[k] = ca.b; break;
+                        default: ain[k] = 255 - ca.b; break;
+                    }
                 }
-            };
-            int cin[3][3], ain[3];
-            for (int k = 0; k < 3; k++) {
-                const Color4 c = get(bits(src, 4 * k, 4));
-                const uint32_t m = bits(mod, 4 * k, 4);
-                int v[3];
-                switch (m) {
-                    case 0: v[0] = c.r, v[1] = c.g, v[2] = c.b; break;
-                    case 1: v[0] = 255 - c.r, v[1] = 255 - c.g, v[2] = 255 - c.b; break;
-                    case 2: v[0] = v[1] = v[2] = c.a; break;
-                    case 3: v[0] = v[1] = v[2] = 255 - c.a; break;
-                    case 4: v[0] = v[1] = v[2] = c.r; break;
-                    case 5: v[0] = v[1] = v[2] = 255 - c.r; break;
-                    case 8: v[0] = v[1] = v[2] = c.g; break;
-                    case 9: v[0] = v[1] = v[2] = 255 - c.g; break;
-                    case 12: v[0] = v[1] = v[2] = c.b; break;
-                    case 13: v[0] = v[1] = v[2] = 255 - c.b; break;
-                    default: v[0] = c.r, v[1] = c.g, v[2] = c.b; break;
+                auto combine = [](uint32_t op, int a, int b, int c) -> int {
+                    switch (op) {
+                        case 0: return a;
+                        case 1: return a * b / 255;
+                        case 2: return sat(a + b);
+                        case 3: return sat(a + b - 128);
+                        case 4: return (a * c + b * (255 - c)) / 255;
+                        case 5: return std::max(a - b, 0);
+                        case 8: return sat(a * b / 255 + c);
+                        case 9: return sat(a + b) * c / 255;
+                        default: return a;
+                    }
+                };
+                const uint32_t cop = st.cop, aop = st.aop;
+                int res[3];
+                if (cop == 6 || cop == 7) {
+                    const int dot = (cin[0][0] * 2 - 255) * (cin[1][0] * 2 - 255) + (cin[0][1] * 2 - 255) * (cin[1][1] * 2 - 255) + (cin[0][2] * 2 - 255) * (cin[1][2] * 2 - 255);
+                    res[0] = res[1] = res[2] = sat(dot / 255);
+                } else {
+                    for (int j = 0; j < 3; j++) res[j] = combine(cop, cin[0][j], cin[1][j], cin[2][j]);
                 }
-                for (int j = 0; j < 3; j++) cin[k][j] = v[j];
-                const Color4 ca = get(bits(src, 16 + 4 * k, 4));
-                const uint32_t am = bits(mod, 12 + 4 * k, 3);
-                switch (am) {
-                    case 0: ain[k] = ca.a; break;
-                    case 1: ain[k] = 255 - ca.a; break;
-                    case 2: ain[k] = ca.r; break;
-                    case 3: ain[k] = 255 - ca.r; break;
-                    case 4: ain[k] = ca.g; break;
-                    case 5: ain[k] = 255 - ca.g; break;
-                    case 6: ain[k] = ca.b; break;
-                    default: ain[k] = 255 - ca.b; break;
-                }
+                const int ares = (cop == 7) ? res[0] : combine(aop, ain[0], ain[1], ain[2]);
+                out = Color4{sat(res[0] * st.cscale), sat(res[1] * st.cscale), sat(res[2] * st.cscale), sat(ares * st.ascale)};
             }
-            auto combine = [](uint32_t op, int a, int b, int c) -> int {
-                switch (op) {
-                    case 0: return a;
-                    case 1: return a * b / 255;
-                    case 2: return sat(a + b);
-                    case 3: return sat(a + b - 128);
-                    case 4: return (a * c + b * (255 - c)) / 255;
-                    case 5: return std::max(a - b, 0);
-                    case 8: return sat(a * b / 255 + c);
-                    case 9: return sat(a + b) * c / 255;
-                    default: return a;
-                }
-            };
-            const uint32_t cop = bits(ops, 0, 4), aop = bits(ops, 16, 4);
-            int res[3];
-            if (cop == 6 || cop == 7) {
-                const int dot = (cin[0][0] * 2 - 255) * (cin[1][0] * 2 - 255) + (cin[0][1] * 2 - 255) * (cin[1][1] * 2 - 255) + (cin[0][2] * 2 - 255) * (cin[1][2] * 2 - 255);
-                res[0] = res[1] = res[2] = sat(dot / 255);
-            } else {
-                for (int j = 0; j < 3; j++) res[j] = combine(cop, cin[0][j], cin[1][j], cin[2][j]);
-            }
-            int ares = (cop == 7) ? res[0] : combine(aop, ain[0], ain[1], ain[2]);
-            const int cs = bits(scl, 0, 2) < 3 ? 1 << bits(scl, 0, 2) : 1, as = bits(scl, 16, 2) < 3 ? 1 << bits(scl, 16, 2) : 1;
-            out = Color4{sat(res[0] * cs), sat(res[1] * cs), sat(res[2] * cs), sat(ares * as)};
             buffer = next;
             if (s < 4) {
                 if (upd >> (8 + s) & 1) next.r = out.r, next.g = out.g, next.b = out.b;
@@ -888,8 +1062,8 @@ Gpu::Gpu(PhysicalMemory& mem, std::function<void(const std::string&)> log) : mem
 
 Gpu::~Gpu() { delete impl_; }
 
-void Gpu::note_unsupported(const char* what) {
-    stats_.unsupported[what]++;
+void Gpu::note_unsupported(const char* what, uint64_t times) {
+    stats_.unsupported[what] += times;
     if (!reported_[what]) {
         reported_[what] = true;
         log_(std::string("gpu: not implemented, ignored: ") + what);

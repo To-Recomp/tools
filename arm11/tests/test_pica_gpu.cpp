@@ -85,13 +85,15 @@ void test_etc1() {
     CHECK(z.r == 2 && z.g == 2);
 }
 
-void test_triangle() {
+// `n` x `n` target; the triangle covers the left part. From 128 on it is large enough for the rasterizer to split its rows between threads.
+void test_triangle(uint32_t n) {
     Mem m;
     std::vector<std::string> logs;
     Gpu g(m, [&](const std::string& s) { logs.push_back(s); });
     // vertices: position + colour, covering the left half of a 16x16 target
     const float vtx[3][8] = {{-1, -1, -0.5f, 1, 1, 0, 0, 1}, {0, -1, -0.5f, 1, 1, 0, 0, 1}, {-1, 3, -0.5f, 1, 1, 0, 0, 1}};
-    std::memcpy(&m.vram[0x4000], vtx, sizeof vtx);
+    const uint32_t vtx_at = 0x40000, list_at = 0x50000;  // beyond the target of any size used here
+    std::memcpy(&m.vram[vtx_at], vtx, sizeof vtx);
     std::vector<uint32_t> w;
     cl(w, 0x2CB, {0});  // shader: mov o0, v0; mov o1, v1; end
     cl(w, 0x2CC, {0x13u << 26 | 0u << 21 | 0 << 12, 0x13u << 26 | 1u << 21 | 1u << 12, 0x22u << 26});
@@ -102,12 +104,12 @@ void test_triangle() {
     cl(w, 0x2BD, {3});  // outputs o0 and o1
     cl(w, 0x4F, {2});
     cl(w, 0x50, {0 | 1 << 8 | 2 << 16 | 3 << 24, 8 | 9 << 8 | 10 << 16 | 11 << 24});
-    cl(w, 0x41, {f24(8.0f)});
-    cl(w, 0x43, {f24(8.0f)});
+    cl(w, 0x41, {f24(float(n) / 2)});
+    cl(w, 0x43, {f24(float(n) / 2)});
     cl(w, 0x4D, {f24(1.0f), 0});
     cl(w, 0x68, {0});
     cl(w, 0x6D, {1});
-    cl(w, 0x11E, {16u | 15u << 12});
+    cl(w, 0x11E, {n | (n - 1) << 12});
     cl(w, 0x117, {0});
     cl(w, 0x11D, {(B >> 3)});
     cl(w, 0x113, {0xF});
@@ -115,7 +117,7 @@ void test_triangle() {
     cl(w, 0x107, {0xF00});
     cl(w, 0xC0, {0, 0, 0, 0, 0});  // stage 0: primary colour, replace
     for (uint32_t s : {0xC8u, 0xD0u, 0xD8u, 0xF0u, 0xF8u}) cl(w, s, {0x000F000F, 0, 0, 0, 0});
-    cl(w, 0x200, {(B + 0x4000) >> 3});
+    cl(w, 0x200, {(B + vtx_at) >> 3});
     cl(w, 0x201, {0xFF});
     cl(w, 0x202, {0x10000000});
     cl(w, 0x203, {0, 0x10, 0x20200000});
@@ -124,14 +126,26 @@ void test_triangle() {
     cl(w, 0x22E, {1});
     w.push_back(0);
     w.push_back(0);
-    CHECK(m.write(B + 0x8000, w.data(), uint32_t(w.size() * 4)));
-    g.process_command_list(B + 0x8000, uint32_t(w.size() * 4));
+    CHECK(m.write(B + list_at, w.data(), uint32_t(w.size() * 4)));
+    g.process_command_list(B + list_at, uint32_t(w.size() * 4));
     CHECK_EQ(g.stats().draws, uint64_t(1));
     CHECK_EQ(g.stats().triangles, uint64_t(1));
-    auto px = [&](uint32_t x, uint32_t y) { return decode_pixel(PixelFormat::RGBA8, &m.vram[tiled_offset(x, 15 - y, 16, 4)]); };
-    const Rgba in = px(2, 5), out = px(12, 5);
+    auto px = [&](uint32_t x, uint32_t y) { return decode_pixel(PixelFormat::RGBA8, &m.vram[tiled_offset(x, n - 1 - y, n, 4)]); };
+    const Rgba in = px(n / 8, n / 3), out = px(n * 3 / 4, n / 3);
     CHECK(in.r == 255 && in.g == 0 && in.a == 255);
     CHECK(out.r == 0 && out.a == 0);
+    // every pixel is either drawn or untouched, and the fragment count is the number of drawn pixels, whichever way the rows were shared out
+    uint64_t drawn = 0;
+    for (uint32_t y = 0; y < n; y++)
+        for (uint32_t x = 0; x < n; x++) {
+            const Rgba c = px(x, y);
+            CHECK((c.r == 255 && c.a == 255) || (c.r == 0 && c.a == 0));
+            drawn += c.a == 255;
+        }
+    CHECK_EQ(g.stats().fragments, drawn);
+    // the triangle is 1 wide at the bottom edge of the screen and 0.5 wide at the top edge: 3/8 of the target, give or take the diagonal edge
+    CHECK(drawn >= uint64_t(n) * n * 3 / 8 - n);
+    CHECK(drawn <= uint64_t(n) * n * 3 / 8 + n);
 }
 
 // ---- geometry shader ------------------------------------------------------------------------------------------------------------------
@@ -497,7 +511,8 @@ int main() {
     test_codecs();
     test_blits();
     test_etc1();
-    test_triangle();
+    test_triangle(16);
+    test_triangle(128);
     test_gs_point_quad();
     test_gs_fixed_primitive();
     test_gs_variable_primitive();

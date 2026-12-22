@@ -88,6 +88,7 @@ private:
 struct Options {
     bool lenient = false;      // an unimplemented SVC is logged and answered with an error instead of stopping the process
     std::string save_dir;      // host directory of the save-data archive; empty: no save data
+    std::string trace_ipc;     // log the requests of the services whose name starts with this (ctrhle::Config::trace_ipc)
     bool parallel = false;     // run guest threads truly in parallel instead of one at a time on the application core (see Baton)
     bool frame_thread = true;  // the 60 Hz display interrupt thread of gsp::Gpu
 };
@@ -109,6 +110,8 @@ public:
     bool screenshot(const std::string& file);
     // Logs `words` guest words from `addr` (a debugging aid: what a polling thread is waiting for).
     void peek(uint32_t addr, uint32_t words);
+    // Writes `len` guest bytes from `addr` to `file` (unmapped pages as zeros); false when the file cannot be written.
+    bool dump(uint32_t addr, uint32_t len, const std::string& file);
     // The keys the title sees held (3dbrew HID bits).
     void set_buttons(uint32_t held) { hle_->set_buttons(held); }
 
@@ -145,6 +148,7 @@ private:
         std::string waiting;  // under mu_: the objects a WaitSynchronization is blocked on
     };
     static constexpr uint32_t kMaxThreads = 128;
+    std::mutex tinfo_mu_;  // guards `cpu` of tinfo_ against the end of the thread it points to
     ThreadInfo tinfo_[kMaxThreads];
     void dump_threads();
     void dump_arbiters();
