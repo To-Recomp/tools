@@ -21,7 +21,6 @@ struct GlBackendConfig {
     // An SDL_Window created with SDL_WINDOW_OPENGL (and the context attributes of `gl_set_context_attributes`) to present into; null: the backend makes
     // a hidden window of its own and `present` does nothing (offscreen: tests, screenshots).
     void* sdl_window = nullptr;
-    bool vsync = true;
 };
 
 // The attributes SDL needs before it creates a window for the backend (OpenGL 3.3 core profile). Call before SDL_CreateWindow.

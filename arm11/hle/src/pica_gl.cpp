@@ -342,6 +342,8 @@ public:
                           (unsigned long long)n_surface_loads_, (unsigned long long)n_texture_uploads_, double(texture_upload_bytes_) / 1e6, (unsigned long long)n_programs_);
             r = b;
             for (const auto& k : readbacks_by_) r += "; readbacks (" + k.first + "): " + std::to_string(k.second);
+            r += "; draws using:";
+            for (const auto& k : features_) r += " " + k.first + " " + std::to_string(k.second) + ",";
         });
         return r;
     }
@@ -353,7 +355,7 @@ private:
         if (!ctx_) return std::string("SDL_GL_CreateContext (OpenGL 3.3 core): ") + SDL_GetError();
         if (!SDL_GL_MakeCurrent(window_, ctx_)) return std::string("SDL_GL_MakeCurrent: ") + SDL_GetError();
         if (const char* missing = gl.load(); *missing) return std::string("OpenGL entry point glXXX missing: ") + missing;
-        SDL_GL_SetSwapInterval(own_window_ || !cfg_.vsync ? 0 : 1);
+        SDL_GL_SetSwapInterval(0);  // the window loop paces the presents (a swap that waits for a frame callback blocks the GPU thread, and with it the title, while the window is hidden)
         renderer_ = reinterpret_cast<const char*>(gl.GetString(GL_RENDERER));
         gl.GenVertexArrays(1, &vao_);
         gl.BindVertexArray(vao_);
@@ -364,7 +366,6 @@ private:
         gl.BindTexture(GL_TEXTURE_2D, black_);
         const uint8_t black[4] = {0, 0, 0, 255};
         gl.TexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, black);
-        gl.GenFramebuffers(1, &scratch_fbo_);
         gl.PixelStorei(GL_PACK_ALIGNMENT, 1);
         gl.PixelStorei(GL_UNPACK_ALIGNMENT, 1);
         blit_ = make_program(kBlitVertex, kTransferFragment);
@@ -855,6 +856,7 @@ private:
                 }
                 tex = screen_tex_[i], kind = 1;
             }
+            if (debug_) log("present screen " + std::to_string(i) + (kind ? " from memory" : " from a display surface") + " viewport " + std::to_string(GLint(rects[i].x * sx)) + "," + std::to_string(GLint(float(ph) - (rects[i].y + rects[i].h) * sy)) + " " + std::to_string(GLsizei(rects[i].w * sx)) + "x" + std::to_string(GLsizei(rects[i].h * sy)) + " window " + std::to_string(pw) + "x" + std::to_string(ph));
             gl.Viewport(GLint(rects[i].x * sx), GLint(float(ph) - (rects[i].y + rects[i].h) * sy), GLsizei(rects[i].w * sx), GLsizei(rects[i].h * sy));
             gl.UseProgram(present_);
             gl.ActiveTexture(GL_TEXTURE0);
@@ -1280,6 +1282,25 @@ private:
         gl.DrawElements(topo == 1 ? GL_TRIANGLE_STRIP : topo == 2 ? GL_TRIANGLE_FAN : GL_TRIANGLES, GLsizei(slot.size()), GL_UNSIGNED_INT, nullptr);
         n_draws_++;
         check_gl("the draw call");
+        features_[topo == 1 ? "strips" : topo == 2 ? "fans" : "lists"]++;
+        if (fk.wbuffer) features_["w-buffer depth"]++;
+        if (fk.fog_mode) features_[fk.fog_mode == 1 ? "linear fog" : "table fog"]++;
+        if (fk.alpha_test) features_["alpha test"]++;
+        if (fk.scissor_exclude) features_["scissor exclusion"]++;
+        if (smode == 3) features_["scissor"]++;
+        if (R[R_OM] >> 8 & 1) features_["blending"]++;
+        else if (bits(R[R_OM + 2], 0, 4) != 3) features_["logic operation"]++;
+        if (stencil_on) features_["stencil"]++;
+        if (depth_test) features_["depth test"]++;
+        if (cull == 1 || cull == 2) features_["culling"]++;
+        for (uint32_t u = 0; u < 3; u++)
+            if (units[u].samples && (fk.units_needed >> u & 1)) {
+                features_["texture units"]++;
+                if (units[u].max_level) features_["mipmapped textures"]++;
+                if (units[u].mag_linear || units[u].min_linear) features_["bilinear textures"]++;
+                features_["texture format " + std::to_string(units[u].fmt)]++;
+            }
+        features_["combiner stages " + std::to_string(fk.tev_count)]++;
         if (color_write) color->dirty = true, invalidate_textures(color->addr, color->bytes);
         if (depth && (depth_write || stencil_on)) depth->dirty = true;
     }
@@ -1294,13 +1315,13 @@ private:
     SDL_GLContext ctx_ = nullptr;
     bool own_window_ = false;
     std::string renderer_;
-    GLuint vao_ = 0, vbo_ = 0, ebo_ = 0, black_ = 0, scratch_fbo_ = 0, samplers_[3] = {}, blit_ = 0, present_ = 0, screen_tex_[2] = {};
+    GLuint vao_ = 0, vbo_ = 0, ebo_ = 0, black_ = 0, samplers_[3] = {}, blit_ = 0, present_ = 0, screen_tex_[2] = {};
     std::vector<std::unique_ptr<Surface>> surfaces_;
     std::map<std::pair<GLuint, GLuint>, GLuint> fbos_;
     std::map<std::array<uint32_t, 5>, TexEntry> textures_;
     std::unordered_map<std::string, Program> programs_;
     uint64_t epoch_ = 1, tick_ = 0, texture_bytes_total_ = 0;
-    std::map<std::string, uint64_t> readbacks_by_;
+    std::map<std::string, uint64_t> readbacks_by_, features_;
     uint64_t n_draws_ = 0, n_fallbacks_ = 0, n_readbacks_ = 0, readback_bytes_ = 0, n_surface_loads_ = 0, n_texture_uploads_ = 0, texture_upload_bytes_ = 0, n_programs_ = 0;
 };
 

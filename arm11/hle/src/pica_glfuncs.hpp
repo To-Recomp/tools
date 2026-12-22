@@ -7,18 +7,18 @@
 #include <SDL3/SDL_opengl.h>
 
 #define CTRHLE_GL_FUNCS(X)                                                                                                                                  \
-    X(Clear) X(ClearColor) X(ClearDepth) X(ClearStencil) X(ColorMask) X(DepthMask) X(Enable) X(Disable) X(Viewport) X(Scissor) X(BlendFuncSeparate)           \
-    X(BlendEquationSeparate) X(BlendColor) X(LogicOp) X(DepthFunc) X(DepthRange) X(StencilFuncSeparate) X(StencilOpSeparate) X(StencilMaskSeparate)           \
-    X(CullFace) X(FrontFace) X(DrawElements) X(DrawArrays) X(ReadPixels) X(PixelStorei) X(GetError) X(GetString) X(GetIntegerv) X(Finish) X(Flush)            \
-    X(GenTextures) X(DeleteTextures) X(BindTexture) X(TexImage2D) X(TexSubImage2D) X(TexParameteri) X(TexParameterfv) X(ActiveTexture) X(GenSamplers)        \
-    X(DeleteSamplers) X(BindSampler) X(SamplerParameteri) X(SamplerParameterf) X(SamplerParameterfv) X(GenFramebuffers) X(DeleteFramebuffers)                  \
-    X(BindFramebuffer) X(FramebufferTexture2D) X(CheckFramebufferStatus) X(BlitFramebuffer) X(DrawBuffer) X(ReadBuffer) X(GenBuffers) X(DeleteBuffers)       \
-    X(BindBuffer) X(BufferData) X(BufferSubData) X(GetBufferSubData) X(GenVertexArrays) X(DeleteVertexArrays) X(BindVertexArray)                              \
+    X(Clear) X(ClearColor) X(ColorMask) X(DepthMask) X(Enable) X(Disable) X(Viewport) X(Scissor) X(BlendFuncSeparate)           \
+    X(BlendEquationSeparate) X(BlendColor) X(LogicOp) X(DepthFunc) X(StencilFuncSeparate) X(StencilOpSeparate) X(StencilMaskSeparate)           \
+    X(CullFace) X(FrontFace) X(DrawElements) X(DrawArrays) X(ReadPixels) X(PixelStorei) X(GetError) X(GetString)            \
+    X(GenTextures) X(DeleteTextures) X(BindTexture) X(TexImage2D) X(TexSubImage2D) X(TexParameteri) X(ActiveTexture) X(GenSamplers)        \
+    X(BindSampler) X(SamplerParameteri) X(SamplerParameterf) X(SamplerParameterfv) X(GenFramebuffers) X(DeleteFramebuffers)                  \
+    X(BindFramebuffer) X(FramebufferTexture2D) X(CheckFramebufferStatus) X(DrawBuffer) X(ReadBuffer) X(GenBuffers) X(DeleteBuffers)       \
+    X(BindBuffer) X(BufferData) X(GetBufferSubData) X(GenVertexArrays) X(BindVertexArray)                              \
     X(EnableVertexAttribArray) X(DisableVertexAttribArray) X(VertexAttribPointer) X(VertexAttrib4f) X(CreateShader) X(ShaderSource) X(CompileShader)          \
-    X(GetShaderiv) X(GetShaderInfoLog) X(DeleteShader) X(CreateProgram) X(AttachShader) X(DetachShader) X(BindAttribLocation) X(LinkProgram) X(GetProgramiv)  \
-    X(GetProgramInfoLog) X(DeleteProgram) X(UseProgram) X(GetUniformLocation) X(Uniform1i) X(Uniform1f) X(Uniform2f) X(Uniform4f) X(Uniform3i) X(Uniform4i)   \
-    X(Uniform1iv) X(Uniform2fv) X(Uniform4fv) X(Uniform4iv) X(TransformFeedbackVaryings) X(BeginTransformFeedback) X(EndTransformFeedback)                    \
-    X(BindBufferBase) X(ClearBufferfv) X(ClearBufferfi) X(ClearBufferiv) X(GetTexImage)
+    X(GetShaderiv) X(GetShaderInfoLog) X(DeleteShader) X(CreateProgram) X(AttachShader) X(BindAttribLocation) X(LinkProgram) X(GetProgramiv)  \
+    X(GetProgramInfoLog) X(DeleteProgram) X(UseProgram) X(GetUniformLocation) X(Uniform1i) X(Uniform2f) X(Uniform4f) X(Uniform3i) X(Uniform4i)   \
+    X(Uniform2fv) X(Uniform4fv) X(Uniform4iv) X(TransformFeedbackVaryings) X(BeginTransformFeedback) X(EndTransformFeedback)                    \
+    X(BindBufferBase) X(ClearBufferfv) X(ClearBufferfi)
 
 namespace ctrhle::pica {
 

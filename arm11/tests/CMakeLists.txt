@@ -27,6 +27,11 @@ if(TARGET SDL3::SDL3)
   target_include_directories(test_pica_gl PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../hle/src)
   add_test(NAME arm11_pica_gl COMMAND test_pica_gl)
   set_tests_properties(arm11_pica_gl PROPERTIES ENVIRONMENT "SDL_VIDEODRIVER=offscreen" SKIP_RETURN_CODE 77)
+  add_executable(test_window_gl test_window_gl.cpp)
+  target_link_libraries(test_window_gl PRIVATE arm11_testlib ctrhle arm11host SDL3::SDL3)
+  target_include_directories(test_window_gl PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../hle/src ${CMAKE_CURRENT_SOURCE_DIR}/../host/include)
+  add_test(NAME arm11_window_gl COMMAND test_window_gl)
+  set_tests_properties(arm11_window_gl PROPERTIES ENVIRONMENT "SDL_VIDEODRIVER=offscreen;SDL_AUDIODRIVER=dummy" SKIP_RETURN_CODE 77)
 endif()
 
 # Rasterizer benchmark (not a test, not built by default): cmake --build . --target bench_pica

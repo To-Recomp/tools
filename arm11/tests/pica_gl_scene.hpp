@@ -3,9 +3,11 @@
 // triangles with a colour and a texture coordinate per vertex, and helpers for the fragment state (combiners, blending, depth, stencil, fog, scissor).
 // Synthetic data only.
 #pragma once
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
