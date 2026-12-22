@@ -12,37 +12,18 @@
 #include <mutex>
 #include <thread>
 
+#include "ctrhle/gpu_backend.hpp"
 #include "ctrhle/pica.hpp"
 #include "ctrhle/png.hpp"
+#include "pica_blit.hpp"
+#include "pica_regs.hpp"
+#include "pica_vertex.hpp"
 #include "pica_texture.hpp"
 
 namespace ctrhle::pica {
 
 namespace {
 
-// register indices (3dbrew "GPU/Internal Registers")
-enum : uint32_t {
-    R_CULL = 0x40, R_VP_X = 0x41, R_VP_Y = 0x43, R_VP_DEPTH_RANGE = 0x4D, R_VP_DEPTH_NEAR = 0x4E, R_VS_OUT_TOTAL = 0x4F, R_VS_OUT_ATTR = 0x50,
-    R_SCISSOR = 0x65, R_VP_CORNER = 0x68, R_DEPTHMAP = 0x6D,
-    R_TEX_MAIN = 0x80, R_TEX0 = 0x81, R_TEX0_FMT = 0x8E, R_LIGHTING_ENABLE = 0x8F, R_TEX1 = 0x91, R_TEX1_FMT = 0x96, R_TEX2 = 0x99, R_TEX2_FMT = 0x9E,
-    R_TEV0 = 0xC0, R_TEV1 = 0xC8, R_TEV2 = 0xD0, R_TEV3 = 0xD8, R_FOG_MODE = 0xE0, R_FOG_COLOR = 0xE1, R_FOG_SLOPE = 0xE2, R_FOG_OFFSET = 0xE3,
-    R_FOG_LUT_INDEX = 0xE6, R_FOG_LUT_DATA = 0xE8, R_TEV4 = 0xF0, R_TEV5 = 0xF8, R_TEV_BUF_COLOR = 0xFD,
-    R_OM = 0x100, R_FB_ALLOW_COLOR = 0x113, R_FB_ALLOW_DEPTH = 0x115, R_FB_DEPTH_FMT = 0x116, R_FB_COLOR_FMT = 0x117, R_FB_DEPTH_ADDR = 0x11C,
-    R_FB_COLOR_ADDR = 0x11D, R_FB_DIM = 0x11E,
-    R_ATTR_BASE = 0x200, R_ATTR_CFG_LO = 0x201, R_ATTR_CFG_HI = 0x202, R_ATTR_LOADERS = 0x203, R_INDEX_ARRAY = 0x227, R_NUM_VERTICES = 0x228, R_USE_GS = 0x229,
-    R_VERTEX_OFFSET = 0x22A, R_TRIGGER_DRAW = 0x22E, R_TRIGGER_DRAW_INDEXED = 0x22F, R_DEFAULT_ATTR_INDEX = 0x232, R_DEFAULT_ATTR_DATA = 0x233,
-    R_CMDBUF_SIZE = 0x238, R_CMDBUF_ADDR = 0x23A, R_CMDBUF_TRIGGER = 0x23C, R_TOPOLOGY = 0x25E,
-    R_VSH_COM_MODE = 0x244, R_VS_OUT_TOTAL_A = 0x24A, R_GSH_MISC0 = 0x252, R_GSH_MISC1 = 0x254,
-    // the vertex shader unit (0x2B0) and the geometry shader unit (0x280) share one layout, `S_*` are offsets from the unit's base
-    R_VS_BASE = 0x2B0, R_GS_BASE = 0x280,
-    S_BOOL = 0x0, S_INT = 0x1, S_INPUT_CFG = 0x9, S_MAIN = 0xA, S_ATTR_MAP_LO = 0xB, S_ATTR_MAP_HI = 0xC, S_OUTPUT_MASK = 0xD, S_UNIFORM_INDEX = 0x10,
-    S_UNIFORM_DATA = 0x11, S_PROGRAM_OFFSET = 0x1B, S_PROGRAM_DATA = 0x1C, S_SWIZZLE_OFFSET = 0x25, S_SWIZZLE_DATA = 0x26, S_END = 0x30,
-    R_VS_INPUT_CFG = R_VS_BASE + S_INPUT_CFG, R_VS_ATTR_MAP_LO = R_VS_BASE + S_ATTR_MAP_LO, R_VS_ATTR_MAP_HI = R_VS_BASE + S_ATTR_MAP_HI,
-    R_VS_OUTPUT_MASK = R_VS_BASE + S_OUTPUT_MASK, R_GS_INPUT_CFG = R_GS_BASE + S_INPUT_CFG, R_GS_ATTR_MAP_LO = R_GS_BASE + S_ATTR_MAP_LO,
-    R_GS_ATTR_MAP_HI = R_GS_BASE + S_ATTR_MAP_HI, R_GS_OUTPUT_MASK = R_GS_BASE + S_OUTPUT_MASK,
-};
-
-inline uint32_t bits(uint32_t v, int lo, int n) { return v >> lo & ((1u << n) - 1); }
 inline float clamp01(float x) { return x < 0 ? 0 : x > 1 ? 1 : x; }
 
 // semantic numbers of the output map (3dbrew "GPU/Internal Registers", register 0x50-0x56): index into Vertex::a
@@ -160,7 +141,8 @@ private:
     bool quit_ = false;
 };
 
-struct Gpu::Impl {
+// The software model: the reference backend (see gpu_backend.hpp).
+struct SoftwareBackend final : GpuBackend {
     Gpu& g;
     Target t;
     std::map<uint32_t, std::vector<uint8_t>> tex_cache;  // by physical address and size, dropped at the end of a command list
@@ -171,7 +153,28 @@ struct Gpu::Impl {
     }
     std::unique_ptr<TaskPool> pool;                       // created at the first large triangle
 
-    explicit Impl(Gpu& gpu) : g(gpu) {}
+    explicit SoftwareBackend(Gpu& gpu) : g(gpu) {}
+
+    const char* name() const override { return "software"; }
+    void command_list(bool begin) override {
+        if (begin) return;
+        store();
+        drop_texture_caches();
+    }
+    void memory_fill(const MemoryFill& f) override { changed(blit_memory_fill(g.mem_, g.log_, f)); }
+    void display_transfer(const DisplayTransfer& t) override { changed(blit_display_transfer(g.mem_, g.log_, t)); }
+    void texture_copy(const TextureCopy& t) override { changed(blit_texture_copy(g.mem_, g.log_, t)); }
+    void memory_changed(uint32_t paddr, uint32_t bytes) override { invalidate(paddr, bytes); }
+    void flush_to_memory(uint32_t, uint32_t) override {}  // the target is stored at the end of every command list: memory is always current
+    void dump_target(const std::string& dir, uint32_t seq) override { dump_render_target(dir, seq); }
+    void set_worker_threads(unsigned n) override {
+        pool.reset();
+        threads_ = n;
+    }
+    unsigned worker_threads() const override { return threads_; }
+    void changed(const Written& w) {
+        if (w.bytes) invalidate(w.addr, w.bytes);
+    }
 
     // render target ---------------------------------------------------------------------------------------------------------------
     void store() {
@@ -201,7 +204,7 @@ struct Gpu::Impl {
     }
 
     // debugging aid: the render target as a PNG (see Gpu::set_dump_dir)
-    void dump_target(const std::string& dir, uint32_t seq) {
+    void dump_render_target(const std::string& dir, uint32_t seq) {
         if (!t.valid) return;
         std::vector<uint8_t> rgba(size_t(t.w) * t.h * 4);
         for (size_t i = 0; i < size_t(t.w) * t.h; i++) rgba[4 * i] = t.color[i].r, rgba[4 * i + 1] = t.color[i].g, rgba[4 * i + 2] = t.color[i].b, rgba[4 * i + 3] = 255;
@@ -270,79 +273,16 @@ struct Gpu::Impl {
     }
 
     // vertex input ----------------------------------------------------------------------------------------------------------------
-    struct Loader {
-        uint32_t offset = 0, bytes = 0, count = 0;
-        uint8_t comp[12] = {};
-    };
-    struct AttrSrc {
-        int loader = -1;
-        uint32_t offset = 0;  // inside the vertex
-    };
-
-    uint32_t attr_format(uint32_t n) const {
-        const uint32_t cfg = n < 8 ? g.regs_[R_ATTR_CFG_LO] : g.regs_[R_ATTR_CFG_HI];
-        return bits(cfg, (n & 7) * 4, 2);
-    }
-    uint32_t attr_elems(uint32_t n) const {
-        const uint32_t cfg = n < 8 ? g.regs_[R_ATTR_CFG_LO] : g.regs_[R_ATTR_CFG_HI];
-        return bits(cfg, (n & 7) * 4 + 2, 2) + 1;
-    }
-    static uint32_t fmt_size(uint32_t f) { return f == 3 ? 4 : f == 2 ? 2 : 1; }
-
     // the enabled output registers of a shader unit's last run, compacted in register order (what the next stage receives)
     using Attrs = std::array<Vec4, 16>;
 
-    // runs the vertex shader for each requested vertex index and appends its compacted outputs
     // Runs the vertex shader once for each distinct index (the PICA200 has a vertex cache too): `uniq` holds the outputs in order of first use and
     // `slot[i]` says which one belongs to indices[i]. Every vertex starts from clear registers, so its outputs do not depend on the vertices before it and
     // the vertices can be shaded in any order, on several threads.
     bool run_vertices(const std::vector<uint32_t>& indices, std::vector<Attrs>& uniq, std::vector<uint32_t>& slot) {
-        const uint32_t base = (g.regs_[R_ATTR_BASE] & 0x1FFFFFFE) * 8;
-        Loader ld[12];
-        AttrSrc src[12];
-        for (int i = 0; i < 12; i++) {
-            const uint32_t r = R_ATTR_LOADERS + 3 * i;
-            ld[i].offset = bits(g.regs_[r], 0, 28);
-            const uint32_t lo = g.regs_[r + 1], hi = g.regs_[r + 2];
-            for (int c = 0; c < 8; c++) ld[i].comp[c] = uint8_t(bits(lo, 4 * c, 4));
-            for (int c = 0; c < 4; c++) ld[i].comp[8 + c] = uint8_t(bits(hi, 4 * c, 4));
-            ld[i].bytes = bits(hi, 16, 8);
-            ld[i].count = bits(hi, 28, 4);
-            uint32_t off = 0;
-            for (uint32_t c = 0; c < ld[i].count && c < 12; c++) {
-                const uint32_t a = ld[i].comp[c];
-                if (a < 12) {
-                    const uint32_t es = fmt_size(attr_format(a));
-                    off = (off + es - 1) / es * es;
-                    src[a] = AttrSrc{i, off};
-                    off += es * attr_elems(a);
-                } else if (a < 16) {
-                    off = (off + 3) & ~3u;
-                    off += (a - 11) * 4;
-                }
-            }
-        }
-        const uint32_t mask = bits(g.regs_[R_ATTR_CFG_HI], 16, 12);
-        const uint32_t nattr = bits(g.regs_[R_ATTR_CFG_HI], 28, 4) + 1;
-        uint32_t map_lo = g.regs_[R_VS_ATTR_MAP_LO], map_hi = g.regs_[R_VS_ATTR_MAP_HI];
-        const uint64_t map = uint64_t(map_hi) << 32 | map_lo;
-
-        // each loader's data for the index range in one read
+        if (indices.empty()) return true;
         uint32_t lo_idx = 0xFFFFFFFF, hi_idx = 0;
         for (uint32_t i : indices) lo_idx = std::min(lo_idx, i), hi_idx = std::max(hi_idx, i);
-        if (indices.empty()) return true;
-        std::vector<uint8_t> data[12];
-        for (int i = 0; i < 12; i++) {
-            bool used = false;
-            for (uint32_t a = 0; a < 12; a++) used = used || (src[a].loader == i && !(mask >> a & 1) && a < nattr);
-            if (!used || !ld[i].bytes) continue;
-            data[i].resize(size_t(hi_idx - lo_idx + 1) * ld[i].bytes);
-            if (!g.mem_.read(base + ld[i].offset + lo_idx * ld[i].bytes, data[i].data(), uint32_t(data[i].size()))) {
-                g.log_("gpu: vertex buffer outside physical memory: draw skipped");
-                return false;
-            }
-        }
-
         std::vector<uint32_t> first;  // the index of each distinct vertex
         std::vector<int32_t> seen(size_t(hi_idx - lo_idx) + 1, -1);
         slot.resize(indices.size());
@@ -351,33 +291,16 @@ struct Gpu::Impl {
             if (at < 0) at = int32_t(first.size()), first.push_back(indices[k]);
             slot[k] = uint32_t(at);
         }
+        VertexInputs in;
+        std::string err;
+        if (!load_vertex_inputs(g.regs_, g.mem_, g.default_attr_, first, in, err)) {
+            g.log_("gpu: " + err + ": draw skipped");
+            return false;
+        }
         uniq.resize(first.size());
-        auto shade_vertex = [&](uint32_t idx, Attrs& o, ShaderStats& ss) {
+        auto shade_vertex = [&](size_t k, Attrs& o, ShaderStats& ss) {
             ShaderUnit u;
-            for (uint32_t a = 0; a < nattr && a < 12; a++) {
-                const uint32_t reg = uint32_t(map >> (4 * a) & 0xF);
-                Vec4 v{{0, 0, 0, 1}};
-                if (mask >> a & 1) {
-                    v = g.default_attr_[a];
-                } else if (src[a].loader >= 0 && !data[src[a].loader].empty()) {
-                    const Loader& l = ld[src[a].loader];
-                    const uint8_t* p = &data[src[a].loader][size_t(idx - lo_idx) * l.bytes + src[a].offset];
-                    const uint32_t f = attr_format(a), n = attr_elems(a);
-                    for (uint32_t c = 0; c < n; c++) {
-                        switch (f) {
-                            case 0: v[c] = float(int8_t(p[c])); break;
-                            case 1: v[c] = float(p[c]); break;
-                            case 2: v[c] = float(int16_t(p[2 * c] | p[2 * c + 1] << 8)); break;
-                            default: {
-                                uint32_t b = p[4 * c] | p[4 * c + 1] << 8 | p[4 * c + 2] << 16 | uint32_t(p[4 * c + 3]) << 24;
-                                std::memcpy(&v[c], &b, 4);
-                            }
-                        }
-                    }
-                }
-                for (int c = 0; c < 4; c++) v[c] = round_f24(v[c]);  // attribute floats arrive as 32-bit, the unit holds 24
-                u.v[reg] = v;
-            }
+            for (uint32_t a = 0; a < in.nattr; a++) u.v[in.reg[a]] = in.v[k * in.nattr + a];
             run_shader(g.vs_.setup, u);
             ss.runs++, ss.steps += u.steps, ss.faults += u.faulted;
             uint32_t n = 0;
@@ -390,11 +313,11 @@ struct Gpu::Impl {
             const size_t chunks = (first.size() + kChunk - 1) / kChunk;
             std::vector<ShaderStats> per(chunks);
             pool->run(chunks, [&](size_t c) {
-                for (size_t k = c * kChunk; k < std::min(first.size(), (c + 1) * kChunk); k++) shade_vertex(first[k], uniq[k], per[c]);
+                for (size_t k = c * kChunk; k < std::min(first.size(), (c + 1) * kChunk); k++) shade_vertex(k, uniq[k], per[c]);
             });
             for (const ShaderStats& ss : per) total.runs += ss.runs, total.steps += ss.steps, total.faults += ss.faults;
         } else {
-            for (size_t k = 0; k < first.size(); k++) shade_vertex(first[k], uniq[k], total);
+            for (size_t k = 0; k < first.size(); k++) shade_vertex(k, uniq[k], total);
         }
         g.stats_.shader_invocations += total.runs, g.stats_.shader_steps += total.steps, g.stats_.shader_faults += total.faults;
         return true;
@@ -458,9 +381,9 @@ struct Gpu::Impl {
 
     // geometry shader stage --------------------------------------------------------------------------------------------------------
     struct GsSink : PrimitiveSink {
-        Impl& im;
+        SoftwareBackend& im;
         Assembler& as;
-        GsSink(Impl& i, Assembler& a) : im(i), as(a) {}
+        GsSink(SoftwareBackend& i, Assembler& a) : im(i), as(a) {}
         void emit_vertex(const Vec4* attrs, uint32_t) override { im.submit(as, im.to_vertex(attrs)); }
         void flip_winding() override { as.winding = true; }
     };
@@ -1358,7 +1281,7 @@ struct Gpu::Impl {
     }
 
     // drawing -----------------------------------------------------------------------------------------------------------------------------
-    void draw(bool indexed, bool verbose) {
+    void draw(bool indexed, bool verbose) override {
         Stats& st = g.stats_;
         st.draws++;
         const bool use_gs = bits(g.regs_[R_USE_GS], 0, 2) == 2;
@@ -1458,11 +1381,16 @@ struct Gpu::Impl {
 
 // ---- Gpu -------------------------------------------------------------------------------------------------------------------------------
 
-Gpu::Gpu(PhysicalMemory& mem, std::function<void(const std::string&)> log) : mem_(mem), log_(std::move(log)) {
-    impl_ = new Impl(*this);
+Gpu::Gpu(PhysicalMemory& mem, std::function<void(const std::string&)> log, const BackendFactoryFn& factory) : mem_(mem), log_(std::move(log)) {
+    std::unique_ptr<GpuBackend> software = std::make_unique<SoftwareBackend>(*this);
+    if (factory) {
+        const GpuContext ctx{mem_, regs_, vs_.setup, &vs_version_, fog_lut_, default_attr_, stats_, log_, [this](const char* what, uint64_t times) { note_unsupported(what, times); }};
+        backend_ = factory(ctx, software);
+    }
+    if (!backend_) backend_ = std::move(software);
 }
 
-Gpu::~Gpu() { delete impl_; }
+Gpu::~Gpu() = default;
 
 void Gpu::note_unsupported(const char* what, uint64_t times) {
     stats_.unsupported[what] += times;
@@ -1472,14 +1400,49 @@ void Gpu::note_unsupported(const char* what, uint64_t times) {
     }
 }
 
-void Gpu::set_worker_threads(unsigned n) {
-    impl_->pool.reset();
-    impl_->threads_ = n;
+void Gpu::set_worker_threads(unsigned n) { backend_->set_worker_threads(n); }
+
+unsigned Gpu::worker_threads() const { return backend_->worker_threads(); }
+
+void Gpu::memory_changed(uint32_t paddr, uint32_t bytes) { backend_->memory_changed(paddr, bytes); }
+
+void Gpu::flush_to_memory(uint32_t paddr, uint32_t bytes) { backend_->flush_to_memory(paddr, bytes); }
+
+bool Gpu::present(const ScreenRef* screens, const PresentRect* rects, uint32_t out_width, uint32_t out_height) {
+    return backend_->present(screens, rects, out_width, out_height);
 }
 
-unsigned Gpu::worker_threads() const { return impl_->threads_; }
+const char* Gpu::backend_name() const { return backend_->name(); }
 
-void Gpu::memory_changed(uint32_t paddr, uint32_t bytes) { impl_->invalidate(paddr, bytes); }
+std::string Gpu::backend_summary() { return backend_->summary(); }
+
+namespace {
+// adds the wall time of a scope to a counter
+struct BlitTimer {
+    uint64_t& ns;
+    std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
+    explicit BlitTimer(uint64_t& n) : ns(n) {}
+    ~BlitTimer() { ns += uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count()); }
+};
+}  // namespace
+
+void Gpu::memory_fill(const MemoryFill& f) {
+    BlitTimer timer(stats_.blit_ns);
+    stats_.fills++;
+    backend_->memory_fill(f);
+}
+
+void Gpu::texture_copy(const TextureCopy& t) {
+    BlitTimer timer(stats_.blit_ns);
+    stats_.texture_copies++;
+    backend_->texture_copy(t);
+}
+
+void Gpu::display_transfer(const DisplayTransfer& t) {
+    BlitTimer timer(stats_.blit_ns);
+    stats_.display_transfers++;
+    backend_->display_transfer(t);
+}
 
 void Gpu::draw(bool indexed) {
     bool verbose = verbose_;
@@ -1487,10 +1450,10 @@ void Gpu::draw(bool indexed) {
     Stats before;
     if (verbose) before = stats_;
     const auto t0 = std::chrono::steady_clock::now();
-    impl_->draw(indexed, verbose);
+    backend_->draw(indexed, verbose);
     stats_.draw_ns += uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
     if (!verbose) return;
-    if (!dump_dir_.empty() && stats_.frag_written != before.frag_written) impl_->dump_target(dump_dir_, dump_seq_);
+    if (!dump_dir_.empty() && stats_.frag_written != before.frag_written) backend_->dump_target(dump_dir_, dump_seq_);
     dump_seq_++;
     char b[400];
     std::snprintf(b, sizeof b,
@@ -1564,6 +1527,7 @@ void Gpu::on_write(uint32_t index, uint32_t value) {
     if (index >= R_VS_BASE && index < R_VS_BASE + S_END) {
         const uint32_t off = index - R_VS_BASE;
         bank_write(vs_, index, off, value);
+        if (off == S_MAIN || (off >= S_PROGRAM_DATA && off < S_PROGRAM_DATA + 8) || (off >= S_SWIZZLE_DATA && off < S_SWIZZLE_DATA + 8)) vs_version_++;
         // without the geometry unit's own configuration (VSH_COM_MODE bit 0) the unit receives the vertex shader's code and swizzle data
         if (!(regs_[R_VSH_COM_MODE] & 1) && off >= S_PROGRAM_OFFSET && off < S_SWIZZLE_DATA + 8) bank_write(gs_, R_GS_BASE + off, off, value);
         return;
@@ -1611,6 +1575,7 @@ void Gpu::on_write(uint32_t index, uint32_t value) {
 
 void Gpu::process_command_list(uint32_t paddr, uint32_t bytes) {
     stats_.lists++;
+    if (depth_ == 0) backend_->command_list(true);
     if (verbose_ && depth_ == 0) {
         char b[100];
         std::snprintf(b, sizeof b, "gpu: command list @0x%08x, %u bytes", paddr, bytes);
@@ -1632,10 +1597,7 @@ void Gpu::process_command_list(uint32_t paddr, uint32_t bytes) {
         for (uint32_t k = 0; k < extra && i < w.size(); k++, i++) write_register(group ? id + 1 + k : id, w[i], mask);
         if (extra & 1) i++;  // commands are padded to 8 bytes
     }
-    if (depth_ == 0) {
-        impl_->store();
-        impl_->drop_texture_caches();
-    }
+    if (depth_ == 0) backend_->command_list(false);
 }
 
 }  // namespace ctrhle::pica

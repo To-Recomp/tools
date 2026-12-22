@@ -59,9 +59,18 @@ bool Gsp::read_screen(uint32_t screen, pica::Image& img) {
     if (screen > 1 || !fb_[screen].left) return false;
     uint32_t p;
     if (!v2p(fb_[screen].left, p)) return false;
+    gpu_->flush_to_memory(p, fb_[screen].stride * (screen == 0 ? 400 : 320));  // a backend that keeps the screen on the host writes it back for the reader
     if (!pica::read_lcd_framebuffer(*phys_, p, pica::PixelFormat(std::min<uint32_t>(fb_[screen].format & 7, 4)), fb_[screen].stride, screen == 0 ? 400 : 320, 240, img)) return false;
     img.address = fb_[screen].left, img.stride = fb_[screen].stride, img.format = fb_[screen].format;
     return true;
+}
+
+void Gsp::screen_refs(pica::ScreenRef refs[2]) const {
+    for (uint32_t screen = 0; screen < 2; screen++) {
+        uint32_t p;
+        if (!fb_[screen].left || !v2p(fb_[screen].left, p)) continue;
+        refs[screen] = pica::ScreenRef{true, p, fb_[screen].stride, screen == 0 ? 400u : 320u, 240u, pica::PixelFormat(std::min<uint32_t>(fb_[screen].format & 7, 4))};
+    }
 }
 
 std::string Gsp::gpu_summary() const {
@@ -166,6 +175,7 @@ void Gsp::gx_command(uint32_t client, const uint32_t* w) {
         case 0: {  // RequestDma: [1] source, [2] destination, [3] size (virtual addresses): a plain copy
             if (log) hle_->logf("hle: gx RequestDma src 0x%08x dst 0x%08x size 0x%x flush %u", w[1], w[2], w[3], w[7]);
             std::vector<uint8_t> buf(w[3]);
+            if (v2p(w[1], a)) gpu_->flush_to_memory(a, w[3]);  // the source may be a surface the backend holds on the host
             if (!hle_->env().read(w[1], buf.data(), w[3]) || !hle_->env().write(w[2], buf.data(), w[3])) hle_->logf("hle: gx RequestDma outside mapped memory ignored");
             else if (v2p(w[2], a)) gpu_->memory_changed(a, w[3]);
             queue_interrupt(client, DMA);
@@ -231,7 +241,7 @@ void Gsp::process_queue(uint32_t client) {
 Gsp::Gsp(Hle& h) {
     hle_ = &h;
     phys_ = std::make_unique<PhysMem>(h.env());
-    gpu_ = std::make_unique<pica::Gpu>(*phys_, [this](const std::string& l) { hle_->log(l); });
+    gpu_ = std::make_unique<pica::Gpu>(*phys_, [this](const std::string& l) { hle_->log(l); }, h.config().gpu_backend);
     gpu_->set_verbose(h.config().trace);
     cmd(0x0013, "RegisterInterruptRelayQueue", [this](Call& c) {  // [1] flags, [2] descriptor, [3] event. Reply: result, thread index, descriptor, shared memory
         if (clients_ >= kMaxClients) return c.done(res::OutOfRange);
@@ -262,9 +272,14 @@ Gsp::Gsp(Hle& h) {
         right_ = false;
         c.done();
     });
-    cmd(0x0008, "FlushDataCache", [](Call& c) { c.done(); });       // [1] address, [2] size, [3] descriptor, [4] process
-    cmd(0x0009, "InvalidateDataCache", [](Call& c) { c.done(); });
-    cmd(0x001F, "StoreDataCache", [](Call& c) { c.done(); });
+    // [1] address, [2] size, [3] descriptor, [4] process. The caches are not modelled; the call is where a title says it is about to read or has written
+    // memory the GPU shares, so a backend that keeps surfaces on the host writes them back here.
+    for (const auto& n : {std::pair<uint32_t, const char*>{0x0008, "FlushDataCache"}, {0x0009, "InvalidateDataCache"}, {0x001F, "StoreDataCache"}})
+        cmd(n.first, n.second, [this](Call& c) {
+            uint32_t p;
+            if (c.in.w[2] && v2p(c.in.w[1], p)) gpu_->flush_to_memory(p, c.in.w[2]);
+            c.done();
+        });
     cmd(0x000C, "TriggerCmdReqQueue", [this](Call& c) {
         if (shm_ready())
             for (uint32_t i = 0; i < clients_; i++) process_queue(i);

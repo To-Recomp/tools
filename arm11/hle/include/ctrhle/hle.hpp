@@ -18,6 +18,7 @@
 
 #include "arm11/container.hpp"
 #include "ctrhle/input.hpp"
+#include "ctrhle/gpu_backend.hpp"
 #include "ctrhle/pica.hpp"
 
 namespace ctrhle {
@@ -175,6 +176,7 @@ struct Config {
     bool trace = false;         // log every request and reply (words of the command buffer)
     std::string trace_ipc;      // like `trace` for the requests of the services whose name starts with this text (e.g. "fs:USER"), nothing else
     bool vblank_thread = true;  // a 60 Hz host thread raises the display interrupts (tests call Hle::vblank() themselves)
+    pica::BackendFactoryFn gpu_backend;  // the GPU backend below the register file (gpu_backend.hpp); empty: the software model
 };
 
 struct RequestRecord {
@@ -214,6 +216,10 @@ public:
     void set_gpu_dump_dir(const std::string& dir);
     // Worker threads of the GPU model besides the one that submits a command list (see pica::Gpu::set_worker_threads); set before the run.
     void set_gpu_threads(unsigned n);
+    // Draws the LCD screens through the GPU backend's own output (see pica::GpuBackend::present); `rects` are the top and bottom screen in output pixels.
+    // False: the backend has none, read the screens with screenshot().
+    bool present_screens(const pica::PresentRect rects[2], uint32_t out_width, uint32_t out_height);
+    const char* gpu_backend_name() const;
     // How many GX display transfers the title has issued so far: its frames, whatever the speed of the model (a title sends one per screen it draws).
     uint64_t display_transfers() const;
     // One line of GPU statistics, with the features a draw asked for that the model does not implement.

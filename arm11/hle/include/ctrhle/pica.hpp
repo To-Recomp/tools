@@ -18,12 +18,19 @@
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <memory>
 #include <string>
 #include <vector>
 
 #include "ctrhle/pica_shader.hpp"
 
 namespace ctrhle::pica {
+
+class GpuBackend;
+struct GpuContext;
+struct ScreenRef;
+struct PresentRect;
+using BackendFactoryFn = std::function<std::unique_ptr<GpuBackend>(const GpuContext&, std::unique_ptr<GpuBackend>&)>;
 
 class PhysicalMemory {
 public:
@@ -88,7 +95,8 @@ bool read_lcd_framebuffer(PhysicalMemory& mem, uint32_t paddr, PixelFormat f, ui
 
 class Gpu {
 public:
-    Gpu(PhysicalMemory& mem, std::function<void(const std::string&)> log);
+    // `factory` (see gpu_backend.hpp) makes the backend below the register file; without one, or when it returns null, the software model runs.
+    Gpu(PhysicalMemory& mem, std::function<void(const std::string&)> log, const BackendFactoryFn& factory = {});
     ~Gpu();
     Gpu(const Gpu&) = delete;
     Gpu& operator=(const Gpu&) = delete;
@@ -99,6 +107,12 @@ public:
     void memory_fill(const MemoryFill& f);
     void display_transfer(const DisplayTransfer& t);
     void texture_copy(const TextureCopy& t);
+    // The guest (or a service) is about to read [paddr, paddr + bytes) of physical memory: a backend that keeps surfaces on the host writes them back first.
+    void flush_to_memory(uint32_t paddr, uint32_t bytes);
+    // Draws the two screens into the backend's own output (a window), true when it did.
+    bool present(const ScreenRef* screens, const PresentRect* rects, uint32_t out_width, uint32_t out_height);
+    const char* backend_name() const;
+    std::string backend_summary();
     // Threads besides the calling one that shade the pixels of a draw (tiles of the target); 0 shades on the calling thread. The image does not depend
     // on the number. Default: the cores of the host up to 8, less one.
     void set_worker_threads(unsigned n);
@@ -123,8 +137,8 @@ public:
     static constexpr uint32_t kNumRegs = 0x300;
 
 private:
-    struct Impl;
-    Impl* impl_ = nullptr;
+    friend class SoftwareBackend;
+    std::unique_ptr<GpuBackend> backend_;
     PhysicalMemory& mem_;
     std::function<void(const std::string&)> log_;
     uint32_t regs_[kNumRegs] = {};
@@ -135,6 +149,7 @@ private:
         uint32_t program_offset = 0, swizzle_offset = 0;
     };
     ShaderBank vs_, gs_;
+    uint32_t vs_version_ = 0;  // see GpuContext::vs_version
     Stats stats_;
     uint32_t default_attr_index_ = 0, default_count_ = 0, default_buf_[4] = {};
     Vec4 default_attr_[16];
