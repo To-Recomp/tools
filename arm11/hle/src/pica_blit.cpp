@@ -4,6 +4,8 @@
 #include <cstdio>
 #include <cstring>
 
+#include <chrono>
+
 #include "ctrhle/pica.hpp"
 
 namespace ctrhle::pica {
@@ -63,7 +65,18 @@ uint32_t tiled_offset(uint32_t x, uint32_t y, uint32_t width, uint32_t bpp) {
     return ((xl[x & 7] + yl[y & 7] + (x & ~7u) * 8) + (y & ~7u) * width) * bpp;
 }
 
+namespace {
+// adds the wall time of a scope to a counter
+struct BlitTimer {
+    uint64_t& ns;
+    std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
+    explicit BlitTimer(uint64_t& n) : ns(n) {}
+    ~BlitTimer() { ns += uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count()); }
+};
+}  // namespace
+
 void Gpu::memory_fill(const MemoryFill& f) {
+    BlitTimer timer(stats_.blit_ns);
     stats_.fills++;
     if (f.end <= f.start) {
         log_("gpu: memory fill with an empty range ignored");
@@ -83,6 +96,7 @@ void Gpu::memory_fill(const MemoryFill& f) {
 }
 
 void Gpu::texture_copy(const TextureCopy& t) {
+    BlitTimer timer(stats_.blit_ns);
     stats_.texture_copies++;
     const uint32_t size = t.size & ~15u;
     if (!size) {
@@ -113,6 +127,7 @@ void Gpu::texture_copy(const TextureCopy& t) {
 }
 
 void Gpu::display_transfer(const DisplayTransfer& d) {
+    BlitTimer timer(stats_.blit_ns);
     stats_.display_transfers++;
     const uint32_t flags = d.flags;
     const bool flip = flags & 1, linear_in = flags >> 1 & 1, crop = flags >> 2 & 1, no_swizzle = flags >> 5 & 1;

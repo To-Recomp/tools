@@ -20,6 +20,10 @@ foreach(t dsp y2r pica_shader pica_gpu)
   add_test(NAME arm11_${t} COMMAND test_${t})
 endforeach()
 
+# Rasterizer benchmark (not a test, not built by default): cmake --build . --target bench_pica
+add_executable(bench_pica EXCLUDE_FROM_ALL bench_pica.cpp)
+target_link_libraries(bench_pica PRIVATE ctrhle)
+
 # The invalid-VFP-operation debugging hook of the runtime.
 add_executable(test_invalid_op test_invalid_op.cpp)
 target_link_libraries(test_invalid_op PRIVATE arm11_testlib arm11rt)

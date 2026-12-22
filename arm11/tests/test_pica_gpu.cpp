@@ -2,7 +2,9 @@
 // PICA200 GPU model: pixel codecs, GX fill/transfer/copy, ETC1, a triangle through the whole command-list path, PNG output.
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstring>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <vector>
@@ -86,15 +88,13 @@ void test_etc1() {
     CHECK(z.r == 2 && z.g == 2);
 }
 
-// `n` x `n` target; the triangle covers the left part. From 128 on it is large enough for the rasterizer to split its rows between threads.
-void test_triangle(uint32_t n) {
-    Mem m;
-    std::vector<std::string> logs;
-    Gpu g(m, [&](const std::string& s) { logs.push_back(s); });
+// Draws a red triangle over the left part of an `n` x `n` target; `extra` appends commands (the fog setup of a test) before the draw. The depth map
+// turns the vertices' z of -0.5 into `depth` (scale = -depth / 0.5 would be 2x, hence the scale is chosen for z = -0.5: depth = scale * -0.5).
+void draw_triangle(Mem& m, Gpu& g, uint32_t n, float depth_scale, const std::function<void(std::vector<uint32_t>&)>& extra, const float* verts = nullptr) {
     // vertices: position + colour, covering the left half of a 16x16 target
     const float vtx[3][8] = {{-1, -1, -0.5f, 1, 1, 0, 0, 1}, {0, -1, -0.5f, 1, 1, 0, 0, 1}, {-1, 3, -0.5f, 1, 1, 0, 0, 1}};
     const uint32_t vtx_at = 0x40000, list_at = 0x50000;  // beyond the target of any size used here
-    std::memcpy(&m.vram[vtx_at], vtx, sizeof vtx);
+    std::memcpy(&m.vram[vtx_at], verts ? verts : &vtx[0][0], sizeof vtx);
     std::vector<uint32_t> w;
     cl(w, 0x2CB, {0});  // shader: mov o0, v0; mov o1, v1; end
     cl(w, 0x2CC, {0x13u << 26 | 0u << 21 | 0 << 12, 0x13u << 26 | 1u << 21 | 1u << 12, 0x22u << 26});
@@ -107,7 +107,7 @@ void test_triangle(uint32_t n) {
     cl(w, 0x50, {0 | 1 << 8 | 2 << 16 | 3 << 24, 8 | 9 << 8 | 10 << 16 | 11 << 24});
     cl(w, 0x41, {f24(float(n) / 2)});
     cl(w, 0x43, {f24(float(n) / 2)});
-    cl(w, 0x4D, {f24(1.0f), 0});
+    cl(w, 0x4D, {f24(depth_scale), 0});
     cl(w, 0x68, {0});
     cl(w, 0x6D, {1});
     cl(w, 0x11E, {n | (n - 1) << 12});
@@ -123,12 +123,21 @@ void test_triangle(uint32_t n) {
     cl(w, 0x202, {0x10000000});
     cl(w, 0x203, {0, 0x10, 0x20200000});
     cl(w, 0x25E, {0});
+    if (extra) extra(w);
     cl(w, 0x228, {3});
     cl(w, 0x22E, {1});
     w.push_back(0);
     w.push_back(0);
     CHECK(m.write(B + list_at, w.data(), uint32_t(w.size() * 4)));
     g.process_command_list(B + list_at, uint32_t(w.size() * 4));
+}
+
+// `n` x `n` target; the triangle covers the left part. From 128 on it is large enough for the rasterizer to split its rows between threads.
+void test_triangle(uint32_t n) {
+    Mem m;
+    std::vector<std::string> logs;
+    Gpu g(m, [&](const std::string& s) { logs.push_back(s); });
+    draw_triangle(m, g, n, 1.0f, nullptr);
     CHECK_EQ(g.stats().draws, uint64_t(1));
     CHECK_EQ(g.stats().triangles, uint64_t(1));
     auto px = [&](uint32_t x, uint32_t y) { return decode_pixel(PixelFormat::RGBA8, &m.vram[tiled_offset(x, n - 1 - y, n, 4)]); };
@@ -147,6 +156,109 @@ void test_triangle(uint32_t n) {
     // the triangle is 1 wide at the bottom edge of the screen and 0.5 wide at the top edge: 3/8 of the target, give or take the diagonal edge
     CHECK(drawn >= uint64_t(n) * n * 3 / 8 - n);
     CHECK(drawn <= uint64_t(n) * n * 3 / 8 + n);
+}
+
+// A triangle whose far vertices lie light years outside the screen (a vertex close to w = 0 does that to a floor plane): the coordinates in 28.4 fixed
+// point and the edge functions made of them overflow 64 bits unless the triangle is clipped to a guard band first. Every pixel of the target is covered.
+void test_huge_triangle() {
+    const float vtx[3][8] = {{-3, -3, -0.5f, 1, 1, 0, 0, 1}, {3e9f, -3, -0.5f, 1, 1, 0, 0, 1}, {-3, 3e9f, -0.5f, 1, 1, 0, 0, 1}};
+    for (const bool near : {false, true}) {
+        float v[3][8];
+        std::memcpy(v, vtx, sizeof v);
+        if (near) v[1][3] = v[2][3] = 1e-4f;  // and w close to zero: x / w is 3e13
+        Mem m;
+        Gpu g(m, [](const std::string&) {});
+        draw_triangle(m, g, 16, 1.0f, nullptr, &v[0][0]);
+        CHECK_EQ(g.stats().draws, uint64_t(1));
+        uint64_t drawn = 0;
+        for (uint32_t y = 0; y < 16; y++)
+            for (uint32_t x = 0; x < 16; x++) drawn += decode_pixel(PixelFormat::RGBA8, &m.vram[tiled_offset(x, 15 - y, 16, 4)]).a == 255;
+        if (!near) CHECK_EQ(drawn, uint64_t(256));
+        else CHECK(drawn > 0);  // the clipped part still reaches the screen; no crash and no stray writes are what is checked
+        CHECK_EQ(g.stats().fragments, drawn);
+    }
+}
+
+// ---- fog -------------------------------------------------------------------------------------------------------------------------------
+
+// The colour of the pixel at the middle of the drawn part after a fogged draw of a red triangle whose depth map output is `depth`.
+Rgba fogged_pixel(float depth, const std::function<void(std::vector<uint32_t>&)>& fog, std::vector<std::string>* logs = nullptr) {
+    Mem m;
+    Gpu g(m, [&](const std::string& s) {
+        if (logs) logs->push_back(s);
+    });
+    const uint32_t n = 16;
+    draw_triangle(m, g, n, -2.0f * depth, fog);  // z is -0.5: depth = scale * -0.5
+    CHECK_EQ(g.stats().draws, uint64_t(1));
+    return decode_pixel(PixelFormat::RGBA8, &m.vram[tiled_offset(n / 8, n - 1 - n / 3, n, 4)]);
+}
+
+uint32_t fixed11(float f) { return uint32_t(int32_t(std::lround(f * 2048.0f))) & 0xFFFF; }
+
+void test_fog_linear() {
+    // GPUREG_TEXENV_UPDATE_BUFFER (0xE0) mode 1, fog colour blue; factor = slope * depth + offset is the share of the fragment colour that stays
+    auto setup = [](float slope, float offset, bool flip) {
+        return [=](std::vector<uint32_t>& w) {
+            cl(w, 0xE0, {1u | (flip ? 1u << 16 : 0)});
+            cl(w, 0xE1, {0xFF0000});  // blue (red 0, green 0, blue 255)
+            cl(w, 0xE2, {fixed11(slope), fixed11(offset)});
+        };
+    };
+    Rgba c = fogged_pixel(0.5f, setup(-1.0f, 1.0f, false));  // factor 0.5
+    CHECK(c.r >= 127 && c.r <= 129 && c.g == 0 && c.b >= 126 && c.b <= 128 && c.a == 255);
+    c = fogged_pixel(0.25f, setup(-1.0f, 1.0f, false));  // factor 0.75
+    CHECK(c.r >= 190 && c.r <= 192 && c.b >= 63 && c.b <= 65);
+    c = fogged_pixel(0.25f, setup(-1.0f, 1.0f, true));  // flipped: depth 0.75, factor 0.25
+    CHECK(c.r >= 63 && c.r <= 65 && c.b >= 190 && c.b <= 192);
+    c = fogged_pixel(0.5f, setup(-4.0f, 1.0f, false));  // factor -1 is clamped: all fog colour
+    CHECK(c.r == 0 && c.b == 255);
+    c = fogged_pixel(0.5f, setup(4.0f, 0.0f, false));  // factor 2 is clamped: no fog
+    CHECK(c.r == 255 && c.b == 0);
+    // mode 0: the fog registers do nothing
+    c = fogged_pixel(0.5f, [](std::vector<uint32_t>& w) { cl(w, 0xE1, {0xFF0000}); });
+    CHECK(c.r == 255 && c.b == 0);
+}
+
+void test_fog_table() {
+    // table entries: value 1.0 - i / 128 with difference -1/128, written through the index register and the data FIFO (8 registers, 16 writes of 8)
+    auto entry = [](int i) {
+        const uint32_t value = uint32_t(std::lround((1.0f - float(i) / 128.0f) * 2047.0f)) & 0x7FF;
+        return (value << 13) | (uint32_t(int32_t(std::lround(-2048.0f / 128.0f))) & 0x1FFF);
+    };
+    auto setup = [&](bool flip) {
+        return [=](std::vector<uint32_t>& w) {
+            cl(w, 0xE0, {5u | (flip ? 1u << 16 : 0)});
+            cl(w, 0xE1, {0xFF0000});  // blue fog colour (the triangle is red)
+            cl(w, 0xE6, {0});
+            for (int i = 0; i < 128; i += 8) cl(w, 0xE8, {entry(i), entry(i + 1), entry(i + 2), entry(i + 3), entry(i + 4), entry(i + 5), entry(i + 6), entry(i + 7)});
+        };
+    };
+    auto blue = setup;
+    Rgba c = fogged_pixel(0.5f, blue(false));  // index 64.0: factor 0.5
+    CHECK(c.r >= 126 && c.r <= 129 && c.b >= 126 && c.b <= 129);
+    c = fogged_pixel(0.0f, blue(false));  // index 0: factor 1, no fog
+    CHECK(c.r == 255 && c.b == 0);
+    c = fogged_pixel(1.0f, blue(false));  // index 128: the last entry plus its whole difference: factor about 0
+    CHECK(c.r <= 4 && c.b >= 251);
+    c = fogged_pixel(0.0f, blue(true));  // flipped: depth 0 reads as 1
+    CHECK(c.r <= 4 && c.b >= 251);
+    // between two entries the difference interpolates: depth 0.5 + 1/256 is index 64.5
+    c = fogged_pixel(0.5f + 1.0f / 256.0f, blue(false));
+    CHECK(c.r >= 124 && c.r <= 127);
+    // an index write wraps and the FIFO continues from it: entry 3 and 4 rewritten as zero give full fog at depth 3.5 / 128
+    c = fogged_pixel(3.5f / 128.0f, [&](std::vector<uint32_t>& w) {
+        blue(false)(w);
+        cl(w, 0xE6, {3});
+        cl(w, 0xE8, {0, 0});
+    });
+    CHECK(c.r == 0 && c.b == 255);
+    // fog mode 7 (gas) is reported, not applied
+    std::vector<std::string> logs;
+    c = fogged_pixel(0.5f, [](std::vector<uint32_t>& w) { cl(w, 0xE0, {7}); }, &logs);
+    CHECK(c.r == 255);
+    bool said = false;
+    for (const auto& l : logs) said = said || l.find("gas") != std::string::npos;
+    CHECK(said);
 }
 
 // ---- geometry shader ------------------------------------------------------------------------------------------------------------------
@@ -623,6 +735,9 @@ int main() {
     test_blits();
     test_etc1();
     test_triangle(16);
+    test_huge_triangle();
+    test_fog_linear();
+    test_fog_table();
     test_triangle(128);
     test_gs_point_quad();
     test_gs_fixed_primitive();

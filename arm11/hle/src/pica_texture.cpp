@@ -52,6 +52,38 @@ uint32_t texture_bytes(uint32_t fmt, uint32_t w, uint32_t h) {
     return uint32_t(std::min<uint64_t>(n, 0x4000000));
 }
 
+DecodedTexture::DecodedTexture(uint32_t fmt, uint32_t w, uint32_t h, uint32_t levels, const uint8_t* data, uint32_t size) : fmt_(fmt), data_(data), size_(size) {
+    levels_.resize(levels);
+    uint32_t offset = 0;
+    for (uint32_t l = 0; l < levels; l++) {
+        Level& L = levels_[l];
+        L.w = std::max(w >> l, 1u), L.h = std::max(h >> l, 1u), L.offset = offset;
+        L.tiles_x = (L.w + 7) / 8;
+        const uint32_t tiles = L.tiles_x * ((L.h + 7) / 8);
+        L.px.assign(size_t(L.w) * L.h, Rgba{});
+        L.done.reset(new std::atomic<uint8_t>[tiles]());
+        offset += texture_bytes(fmt, L.w, L.h);
+    }
+}
+
+void DecodedTexture::decode_tile(Level& l, uint32_t level, uint32_t tile) {
+    std::lock_guard<std::mutex> g(mu_);
+    if (l.done[tile].load(std::memory_order_relaxed)) return;
+    const uint32_t x0 = tile % l.tiles_x * 8, y0 = tile / l.tiles_x * 8;
+    for (uint32_t y = y0; y < y0 + 8 && y < l.h; y++)
+        for (uint32_t x = x0; x < x0 + 8 && x < l.w; x++)
+            l.px[size_t(y) * l.w + x] = l.offset >= size_ ? Rgba{0, 0, 0, 255} : decode_texel(fmt_, data_ + l.offset, size_ - l.offset, l.w, x, y);
+    (void)level;
+    l.done[tile].store(1, std::memory_order_release);
+}
+
+Rgba DecodedTexture::texel(uint32_t level, uint32_t x, uint32_t y) {
+    Level& l = levels_[level];
+    const uint32_t tile = (y >> 3) * l.tiles_x + (x >> 3);
+    if (!l.done[tile].load(std::memory_order_acquire)) decode_tile(l, level, tile);
+    return l.px[size_t(y) * l.w + x];
+}
+
 int32_t wrap_coord(uint32_t mode, int32_t c, int32_t size) {
     auto repeat = [size](int32_t v) { return ((v % size) + size) % size; };
     switch (mode) {
@@ -89,13 +121,17 @@ Texel fetch(const TextureSampler& s, uint32_t level, uint32_t offset, int32_t x,
         return {{float(s.border.r), float(s.border.g), float(s.border.b), float(s.border.a)}};
     x = wrap_coord(s.wrap_s, x, lw);
     y = lh - 1 - wrap_coord(s.wrap_t, y, lh);
-    const Rgba c = decode_texel(s.fmt, s.data + offset, s.size - offset, uint32_t(lw), uint32_t(x), uint32_t(y));
+    const Rgba c = s.cache ? s.cache->texel(level, uint32_t(x), uint32_t(y)) : decode_texel(s.fmt, s.data + offset, s.size - offset, uint32_t(lw), uint32_t(x), uint32_t(y));
     return {{float(c.r), float(c.g), float(c.b), float(c.a)}};
 }
 
 Texel filtered(const TextureSampler& s, uint32_t level, bool linear, float u, float v) {
     uint32_t offset = 0;
-    for (uint32_t l = 0; l < level; l++) offset += texture_bytes(s.fmt, std::max(s.w >> l, 1u), std::max(s.h >> l, 1u));
+    if (s.cache) {
+        offset = s.cache->level_offset(level);
+    } else {
+        for (uint32_t l = 0; l < level; l++) offset += texture_bytes(s.fmt, std::max(s.w >> l, 1u), std::max(s.h >> l, 1u));
+    }
     if (offset >= s.size) return {{0, 0, 0, 255}};
     const float fw = float(std::max(s.w >> level, 1u)), fh = float(std::max(s.h >> level, 1u));
     if (!linear) return fetch(s, level, offset, to_int(u * fw), to_int(v * fh));
@@ -115,8 +151,9 @@ Texel filtered(const TextureSampler& s, uint32_t level, bool linear, float u, fl
 Rgba sample_texture(const TextureSampler& s, float u, float v, const float* grad) {
     float lod = s.lod_bias;
     if (grad) {
-        const float rho = std::max(std::hypot(grad[0] * float(s.w), grad[1] * float(s.h)), std::hypot(grad[2] * float(s.w), grad[3] * float(s.h)));
-        lod += rho > 0 ? std::log2(rho) : -64.0f;
+        const float fw = float(s.w), fh = float(s.h);
+        const float rho2 = std::max(grad[0] * fw * (grad[0] * fw) + grad[1] * fh * (grad[1] * fh), grad[2] * fw * (grad[2] * fw) + grad[3] * fh * (grad[3] * fh));
+        lod += rho2 > 0 ? 0.5f * std::log2(rho2) : -64.0f;
     }
     const bool magnify = !grad || lod <= 0;
     const bool linear = magnify ? s.mag_linear : s.min_linear;
