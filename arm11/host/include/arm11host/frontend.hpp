@@ -13,6 +13,9 @@ namespace arm11host {
 // Input given on the command line or in a script file: keys, circle pad and touch held for a time span from a time on. Times are seconds since the
 // start of the run, or (`frames` set) frames of the title: the number of GX display transfers it has issued so far, which does not depend on how fast
 // the model runs, so a script in frames plays the same game on every machine.
+// A time on the command line or in a script: seconds ("12.5") or frames with a trailing f ("300f"). False when it is neither (empty, junk, not finite).
+bool parse_when(const std::string& word, double& value, bool& frames);
+
 class InputScript {
 public:
     void add_key(uint32_t bit, double at, double duration, bool frames = false) { events_.push_back({Kind::Key, at, duration, bit, 0, 0, frames}); }
@@ -80,14 +83,17 @@ private:
 
 // One line of `--control FILE`, the live input of a run: a file the run reads as it grows (`echo "press A 0.3" >> FILE`), so a person or a script can
 // drive the title and look at the result before choosing the next step. Lines: `press KEY DURATION`, `stick X Y DURATION`, `touch X Y DURATION` (held
-// from `now`, plus a short lead so that the run sees the key go down) and `shot FILE` (a window screenshot of the next frame, with `--window`).
+// from now, plus a short lead so that the run sees the key go down; DURATION may be frames, `27f`) and `shot FILE` (a window screenshot of the next frame, with `--window`).
 // `#` comments and blank lines are ignored.
 struct ControlCommand {
     enum class Kind { None, Input, Shot } kind = Kind::None;
     std::string script_text;  // Input: the line as an `InputScript::parse` line with its start time
     std::string file;         // Shot: where to write the PNG
 };
-bool parse_control_line(const std::string& line, double now, ControlCommand& cmd, std::string& error);
+// `now` is the seconds and `now_frames` the frames (GX display transfers) of the run so far. A duration in frames (`press A 27f`) starts the input at
+// `now_frames` plus a few frames, so a hand-driven session is a script in frames that replays the same on any machine (the run prints each
+// accepted line as a script line); a duration in seconds starts at `now` plus a short lead.
+bool parse_control_line(const std::string& line, double now, uint64_t now_frames, ControlCommand& cmd, std::string& error);
 
 // `--gpu auto|software|gl`: which GPU backend a run uses. `auto` (the default) takes the OpenGL backend when the run has a window (`--window`) and
 // a context can be had, the software model otherwise.

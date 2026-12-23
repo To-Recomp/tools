@@ -28,6 +28,14 @@ ctrhle::Input InputScript::at(double seconds, uint64_t frames) const {
     return in;
 }
 
+bool parse_when(const std::string& w, double& value, bool& frames) {
+    frames = !w.empty() && w.back() == 'f';
+    const std::string digits = frames ? w.substr(0, w.size() - 1) : w;
+    char* end = nullptr;
+    value = std::strtod(digits.c_str(), &end);
+    return !digits.empty() && end == digits.c_str() + digits.size() && std::isfinite(value);
+}
+
 bool InputScript::parse(const std::string& text, std::string& error) {
     const size_t keep = events_.size();
     std::istringstream in(text);
@@ -39,15 +47,10 @@ bool InputScript::parse(const std::string& text, std::string& error) {
         return false;
     };
     auto number = [](const std::string& w, double& v) {
-        char* end = nullptr;
-        v = std::strtod(w.c_str(), &end);
-        return !w.empty() && end == w.c_str() + w.size() && std::isfinite(v);
+        bool frames;
+        return parse_when(w, v, frames) && !frames;
     };
-    // a time: seconds, or frames with a trailing f
-    auto time = [&](const std::string& w, double& v, bool& frames) {
-        frames = !w.empty() && w.back() == 'f';
-        return number(frames ? w.substr(0, w.size() - 1) : w, v);
-    };
+    auto time = parse_when;
     while (std::getline(in, line)) {
         no++;
         if (const size_t hash = line.find('#'); hash != std::string::npos) line.resize(hash);
@@ -169,15 +172,21 @@ ctrhle::Input ControllerState::input() const {
     return in;
 }
 
-bool parse_control_line(const std::string& line_in, double now, ControlCommand& cmd, std::string& error) {
+bool parse_control_line(const std::string& line_in, double now, uint64_t now_frames, ControlCommand& cmd, std::string& error) {
     cmd = ControlCommand{};
     std::string line = line_in.substr(0, line_in.find('#'));
     std::istringstream in(line);
     std::string verb;
     if (!(in >> verb)) return true;  // blank or comment
     constexpr double kLead = 0.05;   // seconds: the line is read, then the input starts
-    char at[32];
-    std::snprintf(at, sizeof at, "%.3f", now + kLead);
+    constexpr uint64_t kLeadFrames = 3;
+    // the start is in the unit of the duration: seconds, or frames when the duration ends in f (the run replays the same in every machine)
+    auto start = [&](const std::string& duration) {
+        char at[32];
+        if (!duration.empty() && duration.back() == 'f') std::snprintf(at, sizeof at, "%lluf", (unsigned long long)(now_frames + kLeadFrames));
+        else std::snprintf(at, sizeof at, "%.3f", now + kLead);
+        return std::string(at);
+    };
     std::string a, b, c, extra;
     if (verb == "shot") {
         if (!(in >> a) || (in >> extra)) {
@@ -193,13 +202,13 @@ bool parse_control_line(const std::string& line_in, double now, ControlCommand& 
             error = "press KEY DURATION";
             return false;
         }
-        cmd.script_text = "press " + a + " " + at + " " + b;
+        cmd.script_text = "press " + a + " " + start(b) + " " + b;
     } else if (verb == "stick" || verb == "touch") {
         if (!(in >> a >> b >> c) || (in >> extra)) {
             error = verb + " X Y DURATION";
             return false;
         }
-        cmd.script_text = verb + " " + a + " " + b + " " + at + " " + c;
+        cmd.script_text = verb + " " + a + " " + b + " " + start(c) + " " + c;
     } else {
         error = "unknown command '" + verb + "' (press, stick, touch, shot)";
         return false;

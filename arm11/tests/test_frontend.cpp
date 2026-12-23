@@ -158,28 +158,47 @@ void test_controller() {
     CHECK(!c.input().touching);
 }
 
+void test_parse_when() {
+    double v = -1;
+    bool f = true;
+    CHECK(parse_when("12.5", v, f) && v == 12.5 && !f);
+    CHECK(parse_when("300f", v, f) && v == 300 && f);
+    CHECK(parse_when("0f", v, f) && v == 0 && f);
+    CHECK(!parse_when("", v, f));
+    CHECK(!parse_when("f", v, f));
+    CHECK(!parse_when("3x", v, f));
+    CHECK(!parse_when("3ff", v, f));
+    CHECK(!parse_when("nan", v, f));
+}
+
 void test_control_lines() {
     ControlCommand c;
     std::string err;
-    CHECK(parse_control_line("", 5, c, err) && c.kind == ControlCommand::Kind::None);
-    CHECK(parse_control_line("  # a comment", 5, c, err) && c.kind == ControlCommand::Kind::None);
+    CHECK(parse_control_line("", 5, 0, c, err) && c.kind == ControlCommand::Kind::None);
+    CHECK(parse_control_line("  # a comment", 5, 0, c, err) && c.kind == ControlCommand::Kind::None);
     // an input line becomes a script line that starts a moment after `now`, and plays through InputScript
-    CHECK(parse_control_line("press A 0.3  # tap", 10, c, err));
+    CHECK(parse_control_line("press A 0.3  # tap", 10, 0, c, err));
     CHECK(c.kind == ControlCommand::Kind::Input && c.script_text == "press A 10.050 0.3");
     InputScript s;
     CHECK(s.parse(c.script_text, err));
     CHECK(s.at(10.0).buttons == 0 && (s.at(10.1).buttons & ctrhle::key_bit("A")) && s.at(10.4).buttons == 0);
-    CHECK(parse_control_line("stick 156 -156 2", 0, c, err) && c.script_text == "stick 156 -156 0.050 2");
-    CHECK(parse_control_line("touch 160 208 0.4", 1.5, c, err) && c.script_text == "touch 160 208 1.550 0.4");
+    CHECK(parse_control_line("stick 156 -156 2", 0, 0, c, err) && c.script_text == "stick 156 -156 0.050 2");
+    CHECK(parse_control_line("touch 160 208 0.4", 1.5, 0, c, err) && c.script_text == "touch 160 208 1.550 0.4");
     CHECK(s.parse(c.script_text, err) && s.at(1.6).touching && s.at(1.6).touch_x == 160 && s.at(1.6).touch_y == 208);
-    CHECK(parse_control_line("shot /tmp/x.png", 0, c, err) && c.kind == ControlCommand::Kind::Shot && c.file == "/tmp/x.png");
+    // a duration in frames starts in frames: the same script line replays at any speed
+    CHECK(parse_control_line("press A 27f", 9.5, 1000, c, err) && c.script_text == "press A 1003f 27f");
+    CHECK(parse_control_line("stick 156 0 90f", 9.5, 0, c, err) && c.script_text == "stick 156 0 3f 90f");
+    InputScript replay;
+    CHECK(replay.parse("press A 1003f 27f", err));
+    CHECK(!replay.at(9.5, 1002).buttons && replay.at(9.5, 1003).buttons && replay.at(500, 1029).buttons && !replay.at(500, 1030).buttons);
+    CHECK(parse_control_line("shot /tmp/x.png", 0, 0, c, err) && c.kind == ControlCommand::Kind::Shot && c.file == "/tmp/x.png");
     // refusals say what is wrong and keep nothing
-    CHECK(!parse_control_line("press A", 0, c, err) && err.find("press KEY DURATION") != std::string::npos);
-    CHECK(!parse_control_line("press NOPE 1", 0, c, err));
-    CHECK(!parse_control_line("touch 1 2", 0, c, err));
-    CHECK(!parse_control_line("shot", 0, c, err));
-    CHECK(!parse_control_line("jump 1", 0, c, err) && err.find("unknown command") != std::string::npos);
-    CHECK(!parse_control_line("press A 1 extra", 0, c, err));
+    CHECK(!parse_control_line("press A", 0, 0, c, err) && err.find("press KEY DURATION") != std::string::npos);
+    CHECK(!parse_control_line("press NOPE 1", 0, 0, c, err));
+    CHECK(!parse_control_line("touch 1 2", 0, 0, c, err));
+    CHECK(!parse_control_line("shot", 0, 0, c, err));
+    CHECK(!parse_control_line("jump 1", 0, 0, c, err) && err.find("unknown command") != std::string::npos);
+    CHECK(!parse_control_line("press A 1 extra", 0, 0, c, err));
 }
 
 void test_gpu_plan() {
@@ -211,6 +230,7 @@ void test_gpu_plan() {
 
 int main() {
     test_gpu_plan();
+    test_parse_when();
     test_control_lines();
     test_script();
     test_script_text();
