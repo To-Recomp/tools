@@ -16,6 +16,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -57,7 +58,7 @@ void usage() {
         "  --trap-invalid AT N  from AT seconds on log the next N invalid VFP operations (a NaN made from numbers: 0/0, 0*inf, inf-inf, sqrt(-x)) with the thread, operands and guest call chain (debugging aid)\n"
         "  --gpu auto|software|gl  the GPU backend: auto (default: gl when there is a --window and an OpenGL 3.3 context can be made, else software; logged once), software (the reference model) or gl (OpenGL 3.3 core through SDL3: the PICA200 on the host GPU, see ADR 0006; with --window it draws into the window, else into a hidden one; no context is an error)\n"
         "  --gpu-compare DIR    verification mode: the software model draws as usual and the OpenGL backend (hidden window) draws every command beside it; after each display transfer the two LCD images are compared and the totals logged at the end (frames that differ most go to DIR as PNGs; `-`: none)\n"
-        "  --window-screenshot N FILE  with --window, N seconds after the start write what the window shows (both screens as laid out in it) as FILE (PNG; repeatable)\n"
+        "  --window-screenshot N FILE  with --window, N seconds (or `300f`: frames, GX display transfers) after the start write what the window shows (both screens as laid out in it) as FILE (PNG; repeatable)\n"
         "  --gpu-threads N      worker threads of the GPU model besides the calling one (default: the host's cores up to 8, less one; 0 = single thread; the image does not depend on it)\n"
         "  --gpu-dump-dir DIR   with --gpu-draws, also save the render target as DIR/draw-NNNNNN.png after every logged draw that wrote pixels\n"
         "  --peek ADDR N        with every screenshot (and at the end) log N guest words from ADDR; *ADDR+OFF reads from the pointer stored at ADDR (debugging aid; repeatable)\n"
@@ -100,7 +101,13 @@ int run(int argc, char** argv, const arm11rt::Program& program) {
     GpuMode gpu_mode = GpuMode::Auto;
     bool gpu_gl = false, gpu_compare = false;
     std::string gpu_compare_dir;
-    std::vector<std::pair<double, std::string>> window_shots;
+    struct WindowShot {
+        double at;
+        bool frames;  // `at` counts GX display transfers (12f), not seconds
+        std::string file;
+        bool operator<(const WindowShot& o) const { return std::tie(frames, at) < std::tie(o.frames, o.at); }
+    };
+    std::vector<WindowShot> window_shots;
     for (int i = 1; i < argc; i++) {
         const std::string a = argv[i];
         if (a == "--trace") trace = true;
@@ -169,7 +176,13 @@ int run(int argc, char** argv, const arm11rt::Program& program) {
             gpu_compare = true;
             gpu_compare_dir = argv[++i] == std::string("-") ? "" : argv[i];
         } else if (a == "--window-screenshot" && i + 2 < argc) {
-            window_shots.emplace_back(std::atof(argv[i + 1]), argv[i + 2]);
+            double at = 0;
+            bool in_frames = false;
+            if (!parse_when(argv[i + 1], at, in_frames)) {
+                std::fprintf(stderr, "3ds-run: --window-screenshot: %s is not a time (seconds, or frames like 300f)\n", argv[i + 1]);
+                return 2;
+            }
+            window_shots.push_back({at, in_frames, argv[i + 2]});
             i += 2;
         } else if (a == "--gpu" && i + 1 < argc) {
             if (!parse_gpu_mode(argv[++i], gpu_mode)) {
@@ -376,12 +389,15 @@ int run(int argc, char** argv, const arm11rt::Program& program) {
                 while (std::getline(in, line)) {
                     ControlCommand cmd;
                     std::string cerr;
-                    if (!parse_control_line(line, now(), cmd, cerr)) {
+                    if (!parse_control_line(line, now(), kernel.display_transfers(), cmd, cerr)) {
                         std::fprintf(stderr, "3ds-run: --control: %s: %s\n", line.c_str(), cerr.c_str());
                         continue;
                     }
                     std::lock_guard<std::mutex> g(ctl_mu);
-                    if (cmd.kind == ControlCommand::Kind::Input) ctl_script.parse(cmd.script_text, cerr);
+                    if (cmd.kind == ControlCommand::Kind::Input) {
+                        ctl_script.parse(cmd.script_text, cerr);
+                        std::fprintf(stderr, "3ds-run: control: %s\n", cmd.script_text.c_str());
+                    }
                     else if (cmd.kind == ControlCommand::Kind::Shot) ctl_shots.push_back(cmd.file);
                 }
                 in.clear();
@@ -395,7 +411,7 @@ int run(int argc, char** argv, const arm11rt::Program& program) {
                 ctrhle::Input cur;
                 {
                     std::lock_guard<std::mutex> g(ctl_mu);
-                    cur = ctl_script.at(t, 0);
+                    cur = ctl_script.at(t, kernel.display_transfers());
                 }
                 if (cur != last) mixer.set(2, cur);
                 last = cur;
@@ -468,8 +484,16 @@ int run(int argc, char** argv, const arm11rt::Program& program) {
                     ctl_shots.pop_front();
                 }
             }
-            const bool timed_shot = next_shot < window_shots.size() &&
-                                    std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count() >= window_shots[next_shot].first;
+            const double now_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
+            const uint64_t now_frames = kernel.display_transfers();
+            // seconds first, then frames, each sorted: a shot of the other unit does not wait behind this one
+            size_t due = window_shots.size();
+            for (size_t k = next_shot; k < window_shots.size(); k++)
+                if (window_shots[k].frames ? double(now_frames) >= window_shots[k].at : now_s >= window_shots[k].at) {
+                    due = k;
+                    break;
+                }
+            const bool timed_shot = due < window_shots.size();
             const bool want_shot = timed_shot || !ctl_file.empty();
             if (!win->pump()) break;
             mixer.set(1, win->input());
@@ -484,9 +508,14 @@ int run(int argc, char** argv, const arm11rt::Program& program) {
                 win->present(have_top ? &top : nullptr, have_bottom ? &bottom : nullptr, want_shot ? &shot : nullptr);
             }
             if (want_shot) {
-                const std::string f = !ctl_file.empty() ? ctl_file : window_shots[next_shot++].second;
+                std::string f = ctl_file;
+                if (f.empty()) {
+                    f = window_shots[due].file;
+                    std::swap(window_shots[due], window_shots[next_shot++]);
+                }
                 if (!shot.rgba.empty() && ctrhle::write_png(f, shot.width, shot.height, shot.rgba.data()))
-                    std::fprintf(stderr, "3ds-run: window screenshot %s %ux%u\n", f.c_str(), shot.width, shot.height);
+                    std::fprintf(stderr, "3ds-run: window screenshot %s %ux%u at %.1f s, %llu frames\n", f.c_str(), shot.width, shot.height, now_s,
+                                 (unsigned long long)now_frames);
                 else
                     std::fprintf(stderr, "3ds-run: window screenshot %s failed\n", f.c_str());
             }
