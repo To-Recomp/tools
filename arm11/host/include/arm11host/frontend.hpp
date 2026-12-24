@@ -86,7 +86,10 @@ private:
 // from now, plus a short lead so that the run sees the key go down; DURATION may be frames, `27f`) and `shot FILE` (a window screenshot of the next frame, with `--window`).
 // `#` comments and blank lines are ignored.
 struct ControlCommand {
-    enum class Kind { None, Input, Shot, Stats, Quit, Play } kind = Kind::None;  // Stats: log the GPU and service summaries now; Quit: end the run as the window's close button does; Play: a script file
+    // Stats: log the GPU and service summaries now; Quit: end the run as the window's close button does; Play: a script file; Peek: log `count` guest words from `addr`;
+    // Poke: write the word `value` at `addr`; Dump: write `count` guest bytes from `addr` to `file`
+    enum class Kind { None, Input, Shot, Stats, Quit, Play, Peek, Poke, Dump } kind = Kind::None;
+    uint32_t addr = 0, value = 0, count = 0;
     std::string script_text;  // Input: the line as an `InputScript::parse` line with its start time
     std::string file;         // Shot: where to write the PNG; Play: the script to start now
 };

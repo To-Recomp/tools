@@ -149,6 +149,8 @@ public:
     bool screenshot(const std::string& file);
     // Logs `words` guest words from `addr` (a debugging aid: what a polling thread is waiting for).
     void peek(uint32_t addr, uint32_t words, bool deref = false, uint32_t offset = 0);
+    // Writes the word `value` at guest `addr` (control `poke`: a debugging aid, e.g. to set a story flag); false when the address is not mapped writable.
+    bool poke(uint32_t addr, uint32_t value);
     // Writes `len` guest bytes from `addr` to `file` (unmapped pages as zeros); false when the file cannot be written.
     bool dump(uint32_t addr, uint32_t len, const std::string& file);
     // The LCD as the title last handed it over (screen 0 top, 1 bottom); false before the first framebuffer.

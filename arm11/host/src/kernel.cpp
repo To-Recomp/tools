@@ -297,6 +297,12 @@ void Kernel::peek(uint32_t addr, uint32_t words, bool deref, uint32_t offset) {
     hostlog(sys_, "peek 0x%08x:%s", addr, line.c_str());
 }
 
+bool Kernel::poke(uint32_t addr, uint32_t value) {
+    const bool ok = sys_.mem.write(addr, &value, 4);
+    hostlog(sys_, "poke 0x%08x = 0x%08x%s", addr, value, ok ? "" : " (unmapped)");
+    return ok;
+}
+
 bool Kernel::dump(uint32_t addr, uint32_t len, const std::string& file) {
     std::FILE* f = std::fopen(file.c_str(), "wb");
     if (!f) return false;
