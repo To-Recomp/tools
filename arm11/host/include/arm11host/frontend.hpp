@@ -86,14 +86,17 @@ private:
 // from now, plus a short lead so that the run sees the key go down; DURATION may be frames, `27f`) and `shot FILE` (a window screenshot of the next frame, with `--window`).
 // `#` comments and blank lines are ignored.
 struct ControlCommand {
-    enum class Kind { None, Input, Shot } kind = Kind::None;
+    enum class Kind { None, Input, Shot, Stats, Quit, Play } kind = Kind::None;  // Stats: log the GPU and service summaries now; Quit: end the run as the window's close button does; Play: a script file
     std::string script_text;  // Input: the line as an `InputScript::parse` line with its start time
-    std::string file;         // Shot: where to write the PNG
+    std::string file;         // Shot: where to write the PNG; Play: the script to start now
 };
 // `now` is the seconds and `now_frames` the frames (GX display transfers) of the run so far. A duration in frames (`press A 27f`) starts the input at
 // `now_frames` plus a few frames, so a hand-driven session is a script in frames that replays the same on any machine (the run prints each
 // accepted line as a script line); a duration in seconds starts at `now` plus a short lead.
 bool parse_control_line(const std::string& line, double now, uint64_t now_frames, ControlCommand& cmd, std::string& error);
+// `play FILE` starts a script written in frames from the moment it is read: every frame time of `text` (AT and the end of `every .. until ..`) is moved
+// to start `base_frames` frames later (lines in seconds are refused). Returns the shifted text; false and `error` when a line is not a script line.
+bool shift_script_frames(const std::string& text, uint64_t base_frames, std::string& shifted, std::string& error);
 
 // `--gpu auto|software|gl`: which GPU backend a run uses. `auto` (the default) takes the OpenGL backend when the run has a window (`--window`) and
 // a context can be had, the software model otherwise.

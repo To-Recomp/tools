@@ -21,6 +21,7 @@
 #include "ctrhle/pica_glsl.hpp"
 #include "pica_blit.hpp"
 #include "pica_glfuncs.hpp"
+#include "pica_lighting.hpp"
 #include "pica_regs.hpp"
 #include "pica_texture.hpp"
 #include "pica_vertex.hpp"
@@ -217,6 +218,7 @@ struct TexEntry {
 struct Program {
     GLuint id = 0;
     GLint c = -1, i = -1, b = -1, vp = -1, z = -1, tex[3] = {-1, -1, -1}, tevc = -1, tevbuf = -1, aref = -1, fogc = -1, fogls = -1, fogtab = -1, zs = -1, sc = -1;
+    GLint lut = -1, lc = -1, lp = -1, ls = -1, ld = -1, lamb = -1;  // fragment lighting
 };
 
 // the sampling state of a texture unit, decoded from the registers
@@ -991,6 +993,55 @@ private:
         gl.SamplerParameterf(sm, GL_TEXTURE_MAX_LOD, float(u.max_level));
     }
 
+    // ---- fragment lighting -------------------------------------------------------------------------------------------------------
+    GLuint lut_tex_ = 0;
+    uint32_t lut_version_ = 0xFFFFFFFFu;
+
+    // The lookup tables as an RG32F texture (value, difference), 256 entries by 24 tables, uploaded when the title wrote a table; the lights' numbers as uniforms.
+    void upload_lighting(const Program* prog, const glsl::FragmentKey& fk) {
+        (void)fk;
+        if (!lut_tex_) {
+            gl.GenTextures(1, &lut_tex_);
+            gl.ActiveTexture(GL_TEXTURE0 + 3);
+            gl.BindTexture(GL_TEXTURE_2D, lut_tex_);
+            gl.TexImage2D(GL_TEXTURE_2D, 0, GL_RG32F, 256, 24, 0, GL_RG, GL_FLOAT, nullptr);
+            gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+            gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+            gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+            gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        }
+        gl.ActiveTexture(GL_TEXTURE0 + 3);
+        gl.BindTexture(GL_TEXTURE_2D, lut_tex_);
+        gl.BindSampler(3, 0);
+        if (lut_version_ != *c_.light_lut_version) {
+            lut_version_ = *c_.light_lut_version;
+            std::vector<float> tab(size_t(kLightLutTables) * kLightLutEntries * 2);
+            for (size_t i = 0; i < size_t(kLightLutTables) * kLightLutEntries; i++) {
+                const uint32_t e = c_.light_lut[i];
+                tab[2 * i] = float(bits(e, 0, 12)) / 4095.0f;
+                const float d = float(bits(e, 12, 11)) / 2047.0f;
+                tab[2 * i + 1] = bits(e, 23, 1) ? -d : d;
+            }
+            gl.PixelStorei(GL_UNPACK_ALIGNMENT, 4);
+            gl.TexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 256, 24, GL_RG, GL_FLOAT, tab.data());
+            gl.PixelStorei(GL_UNPACK_ALIGNMENT, 1);
+        }
+        gl.Uniform1i(prog->lut, 3);
+        gl.ActiveTexture(GL_TEXTURE0);
+        const LightingState L = LightingState::decode(c_.regs, nullptr);
+        float lc[32 * 4], lp[8 * 4], ls[8 * 4], ld[8 * 2];
+        for (int n = 0; n < 8; n++) {
+            const LightingState::Light& l = L.light[n];
+            const float* col[4] = {l.specular0, l.specular1, l.diffuse, l.ambient};
+            for (int j = 0; j < 4; j++) lc[(4 * n + j) * 4] = col[j][0], lc[(4 * n + j) * 4 + 1] = col[j][1], lc[(4 * n + j) * 4 + 2] = col[j][2], lc[(4 * n + j) * 4 + 3] = 0;
+            lp[4 * n] = l.position[0], lp[4 * n + 1] = l.position[1], lp[4 * n + 2] = l.position[2], lp[4 * n + 3] = 0;
+            ls[4 * n] = l.spot[0], ls[4 * n + 1] = l.spot[1], ls[4 * n + 2] = l.spot[2], ls[4 * n + 3] = 0;
+            ld[2 * n] = l.dist_scale, ld[2 * n + 1] = l.dist_bias;
+        }
+        gl.Uniform4fv(prog->lc, 32, lc), gl.Uniform4fv(prog->lp, 8, lp), gl.Uniform4fv(prog->ls, 8, ls), gl.Uniform2fv(prog->ld, 8, ld);
+        gl.Uniform4f(prog->lamb, L.global_ambient[0], L.global_ambient[1], L.global_ambient[2], 0.0f);
+    }
+
     // ---- the vertex program ------------------------------------------------------------------------------------------------------
     struct VsKey {
         uint32_t version = 0xFFFFFFFF, mask = 0, total = 0, map[7] = {};
@@ -1027,6 +1078,7 @@ private:
             p.tex[0] = loc("u_tex0"), p.tex[1] = loc("u_tex1"), p.tex[2] = loc("u_tex2");
             p.tevc = loc("u_tevc"), p.tevbuf = loc("u_tevbuf"), p.aref = loc("u_aref"), p.fogc = loc("u_fogc"), p.fogls = loc("u_fogls");
             p.fogtab = loc("u_fogtab"), p.zs = loc("u_zs"), p.sc = loc("u_sc");
+            p.lut = loc("u_lut"), p.lc = loc("u_lc"), p.lp = loc("u_lp"), p.ls = loc("u_ls"), p.ld = loc("u_ld"), p.lamb = loc("u_lamb");
         }
         auto& slot = programs_[key] = p;
         return slot.id ? &slot : nullptr;
@@ -1125,7 +1177,6 @@ private:
         if (units[0].samples && bits(R[R_TEX0 + 2], 28, 3) != 0) c_.note_unsupported("texture type other than 2D (treated as 2D)", 1);
         const uint32_t main = R[R_TEX_MAIN];
         if (main >> 10 & 1) c_.note_unsupported("procedural texture unit 3", 1);
-        if (R[R_LIGHTING_ENABLE] & 1) c_.note_unsupported("fragment lighting", 1);
         if (bits(R[R_FOG_MODE], 0, 3) == 7) c_.note_unsupported("gas", 1);
         else if (bits(R[R_FOG_MODE], 0, 3) != 0 && bits(R[R_FOG_MODE], 0, 3) != 1 && bits(R[R_FOG_MODE], 0, 3) != 5) c_.note_unsupported("unknown fog mode", 1);
         const glsl::FragmentKey fk = glsl::decode_fragment_key(R, samples);
@@ -1268,6 +1319,7 @@ private:
             }
             gl.Uniform2fv(prog->fogtab, 128, tab);
         }
+        if (fk.lighting) upload_lighting(prog, fk);
         if (fk.scissor_exclude)
             gl.Uniform4i(prog->sc, GLint(bits(R[R_SCISSOR + 1], 0, 10)), GLint(bits(R[R_SCISSOR + 1], 16, 10)), GLint(bits(R[R_SCISSOR + 2], 0, 10)) + 1,
                          GLint(bits(R[R_SCISSOR + 2], 16, 10)) + 1);
@@ -1285,6 +1337,7 @@ private:
         features_[topo == 1 ? "strips" : topo == 2 ? "fans" : "lists"]++;
         if (fk.wbuffer) features_["w-buffer depth"]++;
         if (fk.fog_mode) features_[fk.fog_mode == 1 ? "linear fog" : "table fog"]++;
+        if (fk.lighting) features_["fragment lighting"]++;
         if (fk.alpha_test) features_["alpha test"]++;
         if (fk.scissor_exclude) features_["scissor exclusion"]++;
         if (smode == 3) features_["scissor"]++;

@@ -22,6 +22,8 @@ struct GpuContext {
     const ShaderSetup& vs;       // vertex shader unit
     const uint32_t* vs_version;  // bumped whenever the vertex program, its operand descriptors or its entry point are written
     const uint32_t* fog_lut;     // GPUREG_FOG_LUT_DATA entries, 128 words (bits 0-12 difference to the next entry, 13-23 value)
+    const uint32_t* light_lut;          // the fragment lighting tables, 24 x 256 words as the title wrote them (see pica_lighting.hpp)
+    const uint32_t* light_lut_version;  // bumped whenever one of them changes
     const Vec4* default_attr;    // the 16 fixed vertex attributes
     Stats& stats;
     std::function<void(const std::string&)> log;

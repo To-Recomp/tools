@@ -16,6 +16,7 @@
 #include "ctrhle/pica.hpp"
 #include "ctrhle/png.hpp"
 #include "pica_blit.hpp"
+#include "pica_lighting.hpp"
 #include "pica_regs.hpp"
 #include "pica_vertex.hpp"
 #include "pica_texture.hpp"
@@ -146,6 +147,8 @@ struct SoftwareBackend final : GpuBackend {
     Gpu& g;
     Target t;
     std::map<uint32_t, std::vector<uint8_t>> tex_cache;  // by physical address and size, dropped at the end of a command list
+    std::shared_ptr<const LightingLuts> lut_snapshot_;   // the lighting tables as floats, rebuilt when the title writes one
+    uint32_t lut_snapshot_version_ = 0;
     std::map<std::array<uint32_t, 5>, std::unique_ptr<DecodedTexture>> decoded_cache;  // texels of the above decoded once; dropped with it
     void drop_texture_caches() {
         decoded_cache.clear();
@@ -546,8 +549,9 @@ struct SoftwareBackend final : GpuBackend {
         for (size_t i = 1; i + 1 < poly.size(); i++) raster(to_screen(poly[0]), to_screen(poly[i]), to_screen(poly[i + 1]));
     }
 
-    // the interpolated attributes the fragment pipeline reads: colour and the three texture coordinate pairs (no lighting, no projective textures yet)
-    static constexpr int kFragmentAttrs[] = {S_COLOR, S_COLOR + 1, S_COLOR + 2, S_COLOR + 3, S_TC0, S_TC0 + 1, S_TC1, S_TC1 + 1, S_TC2, S_TC2 + 1};
+    // the attributes the fragment pipeline can read: colour, the three texture coordinate pairs, the quaternion and the view vector of fragment lighting (no projective textures yet)
+    static constexpr int kFragmentAttrs[] = {S_COLOR, S_COLOR + 1, S_COLOR + 2, S_COLOR + 3, S_TC0, S_TC0 + 1, S_TC1, S_TC1 + 1, S_TC2, S_TC2 + 1,
+                                             S_QUAT, S_QUAT + 1, S_QUAT + 2, S_QUAT + 3, S_VIEW, S_VIEW + 1, S_VIEW + 2};
 
     // What the fragment stage of one thread collected; merged by the thread that drew the triangle.
     struct FragLocal {
@@ -617,7 +621,7 @@ struct SoftwareBackend final : GpuBackend {
     struct PixelState {
         DrawRaster dr;
         bool lod_needed = false;
-        int attr_list[10] = {};  // the interpolated attributes the fragment stage reads: colour and the texture coordinates of the units in use
+        int attr_list[20] = {};  // the interpolated attributes the fragment stage reads: colour, the texture coordinates of the units in use, quaternion and view for lighting
         int attr_count = 0;
         bool tc_used[3] = {};
         UnitState units[3];
@@ -625,6 +629,8 @@ struct SoftwareBackend final : GpuBackend {
         uint32_t tev_update = 0, tev_buf_color = 0, tev_count = 0;  // tev_count: stages up to the last one that changes the result
         FogState fog;
         FragState fs;
+        bool lighting = false;                     // some stage reads the lighting colours and lighting is on
+        LightingState light;
         uint32_t fragment_mode = 0;                // the operation mode register: 0 normal, otherwise shadow or gas (not implemented)
         std::vector<const char*> notes;            // what every fragment of the draw asks for and is not implemented
     };
@@ -971,7 +977,6 @@ struct SoftwareBackend final : GpuBackend {
         for (int k = 0; k < 3; k++)
             if (ps_.tc_used[k]) ps_.attr_list[ps_.attr_count++] = (k == 0 ? S_TC0 : k == 1 ? S_TC1 : S_TC2), ps_.attr_list[ps_.attr_count++] = (k == 0 ? S_TC0 : k == 1 ? S_TC1 : S_TC2) + 1;
         if (main >> 10 & 1) ps_.notes.push_back("procedural texture unit 3");
-        if (g.regs_[R_LIGHTING_ENABLE] & 1) ps_.notes.push_back("fragment lighting");
         decode_fog();
         static const uint32_t stage_reg[6] = {R_TEV0, R_TEV1, R_TEV2, R_TEV3, R_TEV4, R_TEV5};
         ps_.tev_buf_color = g.regs_[R_TEV_BUF_COLOR], ps_.tev_update = g.regs_[R_FOG_MODE];
@@ -990,6 +995,22 @@ struct SoftwareBackend final : GpuBackend {
             st.cuse = tev_inputs(st.cop), st.ause = st.cop == 7 ? 0 : tev_inputs(st.aop);
             st.pass = st.csrc[0] == 15 && st.cmod[0] == 0 && st.cop == 0 && st.asrc[0] == 15 && st.amod[0] == 0 && st.aop == 0 && st.cscale == 1 && st.ascale == 1;
             if (!st.pass) ps_.tev_count = i + 1;
+        }
+        // fragment lighting runs only when a stage reads its colours (combiner sources 1 and 2)
+        ps_.lighting = false;
+        if (LightingState::is_enabled(g.regs_)) {
+            for (uint32_t s = 0; s < ps_.tev_count; s++) {
+                const TevStage& st = ps_.stages[s];
+                if (st.pass) continue;
+                for (int k = 0; k < 3; k++)
+                    if (((st.cuse >> k & 1) && (st.csrc[k] == 1 || st.csrc[k] == 2)) || ((st.ause >> k & 1) && (st.asrc[k] == 1 || st.asrc[k] == 2))) ps_.lighting = true;
+            }
+        }
+        if (ps_.lighting) {
+            if (lut_snapshot_version_ != g.light_lut_version_ || !lut_snapshot_) lut_snapshot_ = LightingLuts::make(g.light_lut_), lut_snapshot_version_ = g.light_lut_version_;
+            ps_.light = LightingState::decode(g.regs_, lut_snapshot_);
+            for (int c = 0; c < 4; c++) ps_.attr_list[ps_.attr_count++] = S_QUAT + c;
+            for (int c = 0; c < 3; c++) ps_.attr_list[ps_.attr_count++] = S_VIEW + c;
         }
         decode_fragment_state();
     }
@@ -1041,6 +1062,10 @@ struct SoftwareBackend final : GpuBackend {
                 if ((st.cuse >> k & 1) && st.csrc[k] >= 3 && st.csrc[k] <= 5) f.units_needed |= 1u << (st.csrc[k] - 3);
                 if ((st.ause >> k & 1) && st.asrc[k] >= 3 && st.asrc[k] <= 5) f.units_needed |= 1u << (st.asrc[k] - 3);
             }
+        }
+        if (ps_.lighting) {  // the shadow and bump selectors read texture units too (3 is the procedural unit)
+            if (ps_.light.shadow_enable && ps_.light.shadow_selector < 3) f.units_needed |= 1u << ps_.light.shadow_selector;
+            if (ps_.light.bump_mode && ps_.light.bump_selector < 3) f.units_needed |= 1u << ps_.light.bump_selector;
         }
         f.units_needed &= f.main;  // a unit that is not enabled reads as transparent black, whatever a stage asks
     }
@@ -1106,7 +1131,20 @@ struct SoftwareBackend final : GpuBackend {
             tex[u] = sample(P, P.units[u], uu, vv, L);
         }
         const Color4 primary{to_byte(at[S_COLOR]), to_byte(at[S_COLOR + 1]), to_byte(at[S_COLOR + 2]), to_byte(at[S_COLOR + 3])};
-        Color4 out = tev(P, tex, primary);
+        Color4 diffuse{}, specular{};
+        if (P.lighting) {
+            uint8_t t4[4][4];
+            for (int k = 0; k < 4; k++) t4[k][0] = uint8_t(tex[k].r), t4[k][1] = uint8_t(tex[k].g), t4[k][2] = uint8_t(tex[k].b), t4[k][3] = uint8_t(tex[k].a);
+            float q[4] = {at[S_QUAT], at[S_QUAT + 1], at[S_QUAT + 2], at[S_QUAT + 3]};
+            const float ql = std::sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]);
+            if (ql > 0) q[0] /= ql, q[1] /= ql, q[2] /= ql, q[3] /= ql;
+            const float view[3] = {at[S_VIEW], at[S_VIEW + 1], at[S_VIEW + 2]};
+            float d[4], s[4];
+            P.light.evaluate(q, view, t4, d, s);
+            diffuse = {to_byte(d[0]), to_byte(d[1]), to_byte(d[2]), to_byte(d[3])};
+            specular = {to_byte(s[0]), to_byte(s[1]), to_byte(s[2]), to_byte(s[3])};
+        }
+        Color4 out = tev(P, tex, primary, diffuse, specular);
         if (f.alpha_test) {
             if (!compare(f.alpha_func, uint32_t(out.a), f.alpha_ref)) {
                 L.fate.alpha++;
@@ -1246,11 +1284,11 @@ struct SoftwareBackend final : GpuBackend {
         }
     }
 
-    Color4 tev(const PixelState& P, const Color4* tex, const Color4& primary) const {
+    Color4 tev(const PixelState& P, const Color4* tex, const Color4& primary, const Color4& diffuse, const Color4& specular) const {
         const uint32_t bufc = P.tev_buf_color, upd = P.tev_update;
         Color4 out{}, buffer{}, next{int(bufc & 0xFF), int(bufc >> 8 & 0xFF), int(bufc >> 16 & 0xFF), int(bufc >> 24)};
-        Color4 sel[16] = {};  // the combiner sources by selector; the lighting colours and the unused numbers read as zero
-        sel[0] = primary, sel[3] = tex[0], sel[4] = tex[1], sel[5] = tex[2], sel[6] = tex[3];
+        Color4 sel[16] = {};  // the combiner sources by selector; the unused numbers read as zero
+        sel[0] = primary, sel[1] = diffuse, sel[2] = specular, sel[3] = tex[0], sel[4] = tex[1], sel[5] = tex[2], sel[6] = tex[3];
         for (uint32_t s = 0; s < P.tev_count; s++) {  // the stages after the last real one leave the result alone
             const TevStage& st = P.stages[s];
             if (!st.pass) {
@@ -1384,7 +1422,7 @@ struct SoftwareBackend final : GpuBackend {
 Gpu::Gpu(PhysicalMemory& mem, std::function<void(const std::string&)> log, const BackendFactoryFn& factory) : mem_(mem), log_(std::move(log)) {
     std::unique_ptr<GpuBackend> software = std::make_unique<SoftwareBackend>(*this);
     if (factory) {
-        const GpuContext ctx{mem_, regs_, vs_.setup, &vs_version_, fog_lut_, default_attr_, stats_, log_, [this](const char* what, uint64_t times) { note_unsupported(what, times); }};
+        const GpuContext ctx{mem_, regs_, vs_.setup, &vs_version_, fog_lut_, light_lut_, &light_lut_version_, default_attr_, stats_, log_, [this](const char* what, uint64_t times) { note_unsupported(what, times); }};
         backend_ = factory(ctx, software);
     }
     if (!backend_) backend_ = std::move(software);
@@ -1549,6 +1587,16 @@ void Gpu::on_write(uint32_t index, uint32_t value) {
             return;
         }
         default: break;
+    }
+    if (index == R_LIGHT_LUT_INDEX) {  // the table number and the entry the next data write fills
+        light_lut_index_ = value & 0x1FFF;
+        return;
+    }
+    if (index >= R_LIGHT_LUT_DATA && index < R_LIGHT_LUT_DATA + 8) {  // a FIFO into the selected table: each write fills the next entry
+        const uint32_t type = bits(light_lut_index_, 8, 5), entry = light_lut_index_ & 0xFF;
+        if (type < 24 && light_lut_[type * 256 + entry] != (value & 0xFFFFFF)) light_lut_[type * 256 + entry] = value & 0xFFFFFF, light_lut_version_++;
+        light_lut_index_ = (light_lut_index_ & ~0xFFu) | ((entry + 1) & 0xFF);
+        return;
     }
     if (index == R_FOG_LUT_INDEX) {
         fog_lut_index_ = value & 0xFF;

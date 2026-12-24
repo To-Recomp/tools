@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <sstream>
+#include <vector>
 
 namespace arm11host {
 
@@ -197,6 +198,23 @@ bool parse_control_line(const std::string& line_in, double now, uint64_t now_fra
         cmd.file = a;
         return true;
     }
+    if (verb == "play") {
+        if (!(in >> a) || (in >> extra)) {
+            error = "play FILE";
+            return false;
+        }
+        cmd.kind = ControlCommand::Kind::Play;
+        cmd.file = a;
+        return true;
+    }
+    if (verb == "stats" || verb == "quit") {
+        if (in >> a) {
+            error = verb;
+            return false;
+        }
+        cmd.kind = verb == "stats" ? ControlCommand::Kind::Stats : ControlCommand::Kind::Quit;
+        return true;
+    }
     if (verb == "press") {
         if (!(in >> a >> b) || (in >> extra)) {
             error = "press KEY DURATION";
@@ -210,13 +228,51 @@ bool parse_control_line(const std::string& line_in, double now, uint64_t now_fra
         }
         cmd.script_text = verb + " " + a + " " + b + " " + start(c) + " " + c;
     } else {
-        error = "unknown command '" + verb + "' (press, stick, touch, shot)";
+        error = "unknown command '" + verb + "' (press, stick, touch, shot, play, stats, quit)";
         return false;
     }
     // the same checks as a script line: key names, numbers
     InputScript probe;
     if (!probe.parse(cmd.script_text, error)) return false;
     cmd.kind = ControlCommand::Kind::Input;
+    return true;
+}
+
+bool shift_script_frames(const std::string& text, uint64_t base_frames, std::string& shifted, std::string& error) {
+    std::istringstream in(text);
+    std::string line;
+    shifted.clear();
+    int no = 0;
+    while (std::getline(in, line)) {
+        no++;
+        if (const size_t hash = line.find('#'); hash != std::string::npos) line.resize(hash);
+        std::istringstream ls(line);
+        std::vector<std::string> w;
+        for (std::string t; ls >> t;) w.push_back(t);
+        if (w.empty()) continue;
+        const size_t at = w[0] == "press" ? 2 : (w[0] == "stick" || w[0] == "touch") ? 3 : 0;
+        if (!at || w.size() <= at + 1) {
+            error = "line " + std::to_string(no) + ": not a script line";
+            return false;
+        }
+        auto move = [&](std::string& t) {
+            double v;
+            bool frames;
+            if (!parse_when(t, v, frames) || !frames) return false;
+            t = std::to_string(uint64_t(v) + base_frames) + "f";
+            return true;
+        };
+        if (!move(w[at])) {
+            error = "line " + std::to_string(no) + ": play takes times in frames (12f)";
+            return false;
+        }
+        if (w.size() > at + 2 && w.size() >= at + 6 && !move(w[at + 5])) {
+            error = "line " + std::to_string(no) + ": play takes times in frames (12f)";
+            return false;
+        }
+        for (const std::string& t : w) shifted += t + " ";
+        shifted += "\n";
+    }
     return true;
 }
 
