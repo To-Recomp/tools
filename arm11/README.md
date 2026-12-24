@@ -22,7 +22,7 @@ cmake --build build --config Release -j 4
 ctest --test-dir build -C Release --output-on-failure
 ```
 
-On Windows the tests that compile the generated code with the compiler's own command line and talk to the result over pipes (`arm11_e2e_*`, `arm11_host_*`) are not built (POSIX `fork`); `arm11_gen_cli` covers the same ground there: it generates a program, builds the CMake project `arm11-gen` writes with the compiler CMake chose, and runs it.
+The tests that build the generated code (`arm11_e2e_*`, `arm11_host_*`, `arm11_gen_cli`) run on Linux and Windows with the compiler CMake chose (GCC, Clang, MSVC; warnings are errors): `arm11_e2e_*` build the generated code with a throwaway CMake project (`tests/e2e_util.hpp`) and talk to the result over its standard input and output (fork and pipes on POSIX, `CreateProcess` and pipes on Windows); `arm11_host_*` generate and build their 3ds-run when the tests are built (targets `host_prog_<name>`) and run it on the synthetic image.
 
 Tests use synthetic images only; see [Tests](#tests). They need a C++17 compiler at run time (the generated code is compiled by the tests) and take under a minute. No game data is needed or stored.
 

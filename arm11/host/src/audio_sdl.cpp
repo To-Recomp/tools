@@ -37,6 +37,13 @@ SdlAudio::~SdlAudio() {
     if (impl_ && impl_->stream) SDL_DestroyAudioStream(impl_->stream);
 }
 
+std::string SdlAudio::describe() const {
+    const SDL_AudioDeviceID dev = SDL_GetAudioStreamDevice(impl_->stream);
+    const char* name = SDL_GetAudioDeviceName(dev);
+    const char* drv = SDL_GetCurrentAudioDriver();
+    return std::string(drv ? drv : "?") + ", " + (name ? name : "?") + ", " + std::to_string(kAudioRate) + " Hz";
+}
+
 uint32_t SdlAudio::queued_bytes() const { return uint32_t(std::max(0, SDL_GetAudioStreamQueued(impl_->stream))); }
 
 void SdlAudio::push(const int16_t* stereo, uint32_t frames) {

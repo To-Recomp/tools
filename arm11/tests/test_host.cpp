@@ -1,12 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // 3ds-run end to end: a program assembled from host_programs/<name>.s is wrapped in a synthetic NCCH, arm11-gen turns it into C++,
 // the host compiler builds it with the 3ds-run host library, and the resulting 3ds-run is started on the image.
+// The image, the generation and the build happen when the tests are built (tests/CMakeLists.txt, target host_prog_<name>: same compiler, same
+// flags, on every system); this program runs the result.
 // Usage: test_host <basic|threads|syscore|mutex_exit|arbiter|hle_srv|hle_gsp|hle_errf|unimplemented_svc|spin|bad_call|timer|thread_gone|wake_order>
+//        test_host --image <name> FILE      writes the synthetic image of a program (used by the build)
 #include <cstring>
 #include <fstream>
 
 #include "check.hpp"
-#include "e2e.hpp"
+#include "e2e_util.hpp"
 #include "host_programs/arbiter.inc"
 #include "host_programs/bad_call.inc"
 #include "host_programs/basic.inc"
@@ -47,7 +50,9 @@ bool has(const std::string& s, const char* t) { return s.find(t) != std::string:
 
 int main(int argc, char** argv) {
     if (argc < 2) return 2;
-    const std::string name = argv[1];
+    const bool emit = std::string(argv[1]) == "--image";
+    if (emit && argc < 4) return 2;
+    const std::string name = emit ? argv[2] : argv[1];
     std::vector<uint8_t> text;
     if (name == "basic") text = bytes_of(kHostBasicWords, sizeof kHostBasicWords / 4);
     else if (name == "threads") text = bytes_of(kHostThreadsWords, sizeof kHostThreadsWords / 4);
@@ -65,29 +70,27 @@ int main(int argc, char** argv) {
     else if (name == "bad_call") text = bytes_of(kHostBadCallWords, sizeof kHostBadCallWords / 4);
     else return 2;
 
+    if (emit) {
+        write_image(argv[3], text);
+        return 0;
+    }
     const std::string dir = e2e::make_temp_dir();
     CHECK(!dir.empty());
-    const std::string image = dir + "/prog.cxi", gen = dir + "/gen";
-    write_image(image, text);
+    const std::string image = ARM11_TEST_IMAGE, gen = dir + "/gen";
 
     std::string out;
-    int rc = e2e::sh(std::string(ARM11_TEST_GEN) + " " + image + " " + gen, &out);
+    int rc = e2e::sh("\"" + std::string(ARM11_TEST_GEN) + "\" \"" + image + "\" \"" + gen + "\"", &out);
     CHECK_EQ(rc, 0);
     CHECK(has(out, "functions:"));
     // the generated sources are deterministic: a second run gives identical files
     const std::string gen2 = dir + "/gen2";
-    CHECK_EQ(e2e::sh(std::string(ARM11_TEST_GEN) + " " + image + " " + gen2), 0);
-    CHECK_EQ(e2e::sh("diff -r " + gen + " " + gen2), 0);
-
+    CHECK_EQ(e2e::sh("\"" + std::string(ARM11_TEST_GEN) + "\" \"" + image + "\" \"" + gen2 + "\""), 0);
+    CHECK(e2e::same_tree(gen, gen2));
+    // ... and the build used the same sources (the program under test is built from them)
     out.clear();
-    const std::string exe = dir + "/3ds-run";
-    rc = e2e::sh(std::string(ARM11_TEST_CXX) + " -std=c++17 -O0 -Wall -Wextra -Werror -ffp-contract=off -I" + ARM11_TEST_INCLUDE + " -I" + ARM11_TEST_HOST_INCLUDE + " -I" + gen +
-                     " " + gen + "/*.cpp " + ARM11_TEST_HOST_LIBS + " -pthread -o " + exe,
-                 &out);
-    if (rc != 0) std::fprintf(stderr, "build failed:\n%s\n", out.c_str());
-    CHECK_EQ(rc, 0);
-    if (rc == 0) {
-        auto run = [&](const std::string& args, std::string& output) { output.clear(); return e2e::sh(exe + " " + image + " " + args, &output); };
+    const std::string exe = std::string("\"") + ARM11_TEST_PROG + "\"";
+    if (true) {
+        auto run = [&](const std::string& args, std::string& output) { output.clear(); return e2e::sh(exe + " \"" + image + "\" " + args, &output); };
         if (name == "basic") {
             rc = run("--timeout 20", out);
             CHECK_EQ(rc, 7);
@@ -99,23 +102,23 @@ int main(int argc, char** argv) {
             const std::string other = dir + "/other.cxi";
             write_image(other, bytes_of(kHostSpinWords, sizeof kHostSpinWords / 4));
             out.clear();
-            rc = e2e::sh(exe + " " + other, &out);
+            rc = e2e::sh(exe + " \"" + other + "\"", &out);
             CHECK_EQ(rc, 2);
             CHECK(has(out, "generated from another executable"));
-            rc = e2e::sh(exe + " " + dir + "/missing.cxi", &out);
+            rc = e2e::sh(exe + " \"" + dir + "/missing.cxi\"", &out);
             CHECK_EQ(rc, 2);
             rc = e2e::sh(exe, &out);
             CHECK_EQ(rc, 2);
             CHECK(has(out, "usage:"));
             // --script: a good file runs, a bad line is refused with its number, a missing file is refused
             std::ofstream(dir + "/good.txt") << "# input\npress A 1 0.1 every 1 until 3\nstick 10 20 1f 5f\n";
-            rc = run("--timeout 20 --script " + dir + "/good.txt", out);
+            rc = run("--timeout 20 --script \"" + dir + "/good.txt\"", out);
             CHECK_EQ(rc, 7);
             std::ofstream(dir + "/bad.txt") << "press A 1 0.1\nhold A 2 1\n";
-            rc = run("--script " + dir + "/bad.txt", out);
+            rc = run("--script \"" + dir + "/bad.txt\"", out);
             CHECK_EQ(rc, 2);
             CHECK(has(out, "line 2: unknown command 'hold'"));
-            rc = run("--script " + dir + "/none.txt", out);
+            rc = run("--script \"" + dir + "/none.txt\"", out);
             CHECK_EQ(rc, 2);
             CHECK(has(out, "cannot read the script"));
         } else if (name == "threads") {
@@ -156,11 +159,11 @@ int main(int argc, char** argv) {
             if (!has(out, "this build has no window")) {  // a build with SDL3
                 CHECK_EQ(rc, 0);
                 CHECK(has(out, "--gpu auto: using the OpenGL backend") || has(out, "--gpu auto: using the software renderer: no OpenGL"));
-                rc = e2e::sh("SDL_VIDEODRIVER=dummy " + exe + " " + image + " --timeout 20 --window", &out);
+                rc = e2e::sh(e2e::with_env("SDL_VIDEODRIVER", "dummy", exe + " \"" + image + "\" --timeout 20 --window"), &out);
                 CHECK_EQ(rc, 0);
                 CHECK(has(out, "--gpu auto: using the software renderer: no OpenGL"));
                 CHECK(has(out, "hle: gx DisplayTransfer src 0x14000000 dst 0x1f000000"));
-                rc = e2e::sh("SDL_VIDEODRIVER=dummy " + exe + " " + image + " --timeout 20 --window --gpu gl", &out);
+                rc = e2e::sh(e2e::with_env("SDL_VIDEODRIVER", "dummy", exe + " \"" + image + "\" --timeout 20 --window --gpu gl"), &out);
                 CHECK_EQ(rc, 2);  // explicit gl without a context stays an error
             }
             // --gpu: the software model by name, the OpenGL backend where a context can be had (else it says so and the run is refused), nothing else

@@ -76,11 +76,11 @@ int main(int argc, char** argv) {
 
     // the generated CMake project builds 3ds-run (the arm11 libraries come from -DARM11_ROOT)
     out.clear();
-    int rc = e2e::sh(cmake + " -S " + dir + "/g -B " + dir + "/b -DARM11_ROOT=" + root + " -DCMAKE_BUILD_TYPE=Release", &out);
+    int rc = e2e::sh(cmake + " -S " + dir + "/g -B " + dir + "/b" + e2e::generator_args() + " -DARM11_ROOT=" + root + " -DCMAKE_BUILD_TYPE=" + ARM11_TEST_CONFIG, &out);
     if (rc != 0) std::fprintf(stderr, "%s\n", out.c_str());
     CHECK_EQ(rc, 0);
     out.clear();
-    rc = e2e::sh(cmake + " --build " + dir + "/b --config Release -j2 --target 3ds-run", &out);
+    rc = e2e::sh(cmake + " --build " + dir + "/b --config " + ARM11_TEST_CONFIG + " -j2 --target 3ds-run", &out);
     if (rc != 0) std::fprintf(stderr, "%s\n", out.c_str());
     CHECK_EQ(rc, 0);
     out.clear();
