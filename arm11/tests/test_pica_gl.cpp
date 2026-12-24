@@ -14,6 +14,8 @@
 #include "ctrhle/pica_glsl.hpp"
 #include "ctrhle/pica_shadow.hpp"
 #include "pica_gl_scene.hpp"
+#include "pica_light_scene.hpp"
+#include "pica_lighting.hpp"
 #include "pica_glfuncs.hpp"
 #include "pica_texture.hpp"
 
@@ -971,6 +973,100 @@ void test_shadow() {
 
 }  // namespace
 
+// fragment lighting: the generated shader against the software model, on surfaces whose quaternion and view vector change over the triangle
+void test_lighting() {
+    struct Case {
+        const char* name;
+        std::function<void(Scene&)> build;
+    };
+    const float h = std::sqrt(0.5f);
+    const Case cases[] = {
+        {"light diffuse",
+         [&](Scene& s) {
+             lightscene::Common c;
+             c.global_ambient = lightscene::c10(7, 3, 1);
+             lightscene::common(s, c);
+             lightscene::Light l;
+             l.diffuse = lightscene::c10(100, 200, 50), l.ambient = lightscene::c10(20, 10, 5), l.position[0] = 0.3f, l.position[1] = 0.5f, l.position[2] = 0.8f;
+             lightscene::light(s, 0, l);
+             lightscene::output(s, 1);
+         }},
+        {"light specular table",
+         [&](Scene& s) {
+             lightscene::Common c;
+             c.cfg1 = 0xFF00FF00 | 1u << 17 | 1u << 19 | 1u << 20 | 1u << 21 | 1u << 22;
+             lightscene::common(s, c);
+             std::vector<uint32_t> t;
+             for (uint32_t i = 0; i < 256; i++) t.push_back(lightscene::lut_entry(float(i * i) / 65025.0f, i == 255 ? 0.0f : float(2 * i + 1) / 65025.0f));
+             lightscene::lut(s, LUT_D0, 0, t);
+             lightscene::Light l;
+             l.specular0 = lightscene::c10(255, 180, 90), l.position[0] = 0.2f, l.position[1] = -0.4f, l.position[2] = 0.9f;
+             lightscene::light(s, 0, l);
+             lightscene::output(s, 2);
+         }},
+        {"light point attenuation two lights",
+         [&](Scene& s) {
+             lightscene::Common c;
+             c.lights = 2, c.slots = 0x21;
+             c.cfg1 = 0x00000000 | 1u << 8 | 1u << 9 | 1u << 16 | 1u << 17 | 1u << 19 | 1u << 20 | 1u << 21 | 1u << 22 | 0xFCu << 24;  // distance attenuation of lights 0 and 1 on
+             lightscene::common(s, c);
+             std::vector<uint32_t> t;
+             for (uint32_t i = 0; i < 256; i++) t.push_back(lightscene::lut_entry(1.0f - float(i) / 255.0f, i == 255 ? 0.0f : -1.0f / 255.0f));
+             lightscene::lut(s, LUT_DA + 0, 0, t);
+             lightscene::lut(s, LUT_DA + 1, 0, t);
+             lightscene::Light a, b;
+             a.diffuse = lightscene::c10(200, 40, 40), a.directional = false, a.position[2] = 0.5f, a.dist_scale = 0.2f;
+             b.diffuse = lightscene::c10(30, 30, 220), b.directional = false, b.position[0] = -0.5f, b.position[2] = 0.3f, b.dist_scale = 0.15f, b.dist_bias = 0.1f;
+             lightscene::light(s, 0, a), lightscene::light(s, 1, b);
+             lightscene::output(s, 1);
+         }},
+        {"light two-sided fresnel alpha",
+         [&](Scene& s) {
+             lightscene::Common c;
+             c.config = 1, c.cfg0_extra = 1u << 2 | 1u << 3, c.input = 3 << 12;
+             c.cfg1 = 0xFF00FF00 | 1u << 16 | 1u << 17 | 1u << 20 | 1u << 21 | 1u << 22;
+             lightscene::common(s, c);
+             std::vector<uint32_t> t;
+             for (uint32_t i = 0; i < 256; i++) t.push_back(lightscene::lut_entry(float(i) / 255.0f, i == 255 ? 0.0f : 1.0f / 255.0f));
+             lightscene::lut(s, LUT_FR, 0, t);
+             lightscene::Light l;
+             l.diffuse = lightscene::c10(90, 120, 150), l.specular0 = lightscene::c10(255, 255, 255), l.two_sided = true, l.position[0] = -0.7f, l.position[1] = 0.1f, l.position[2] = -0.6f;
+             lightscene::light(s, 0, l);
+             lightscene::output(s, 1);
+             s.tev(1, 15, 0, 0, 0, 0, 0, 15, 2, 0, 0, 0, 0, 0, 1, 0, 1, 1);  // alpha: the previous output times the specular alpha
+         }},
+    };
+    for (const Case& c : cases) {
+        for (int variant = 0; variant < 2; variant++) {
+            auto p = run_scene([&](Scene& s) {
+                s.fill_color(0xFF000000u);
+                lightscene::light_outputs(s);
+                c.build(s);
+                const float q0[4] = {0.0f, 0.0f, 0.0f, 1.0f}, q1[4] = {h, 0.0f, 0.1f, h};
+                std::vector<Vtx> v = lightscene::quad(s, variant ? q1 : q0, 0.0f, 0.0f);
+                // the view vector and the quaternion change over the quad (the first, second and third vertex of each triangle differ)
+                for (size_t i = 0; i < v.size(); i++) {
+                    v[i].u = 0.3f * float(i % 3) - 0.2f, v[i].v = 0.2f - 0.25f * float(i % 2);
+                    if (variant) v[i].r = q1[0] + 0.05f * float(i % 3), v[i].b = q1[2] - 0.04f * float(i % 2);
+                }
+                s.put(v);
+                s.draw();
+            });
+            char n[64];
+            std::snprintf(n, sizeof n, "%s %d", c.name, variant);
+            const Diff d = diff_color(*p, n);
+            CHECK(double(d.within2) >= 0.99 * double(d.pixels));
+            CHECK(p->log.find("not implemented") == std::string::npos);
+            // the scene lights something (not a black or untouched image)
+            const Scene& s = *p->scene;
+            const auto img = image(s.mem, s.color_addr, pf(s.cfmt), s.W, s.H);
+            size_t lit = 0;
+            for (const Rgba& px : img) lit += (px.r | px.g | px.b) != 0;
+            CHECK(lit > 1000);
+        }
+    }
+}
+
 int main(int argc, char** argv) {
     g_print = argc > 1 && std::strcmp(argv[1], "--print") == 0;
 #ifdef _WIN32
@@ -998,6 +1094,7 @@ int main(int argc, char** argv) {
     test_blend_depth();
     test_stencil_alpha_logic();
     test_fog_scissor_wbuffer();
+    test_lighting();
     test_topology_cull();
     test_fill_rule();
     test_surfaces_and_display();

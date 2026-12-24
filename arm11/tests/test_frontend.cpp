@@ -192,6 +192,21 @@ void test_control_lines() {
     CHECK(replay.parse("press A 1003f 27f", err));
     CHECK(!replay.at(9.5, 1002).buttons && replay.at(9.5, 1003).buttons && replay.at(500, 1029).buttons && !replay.at(500, 1030).buttons);
     CHECK(parse_control_line("shot /tmp/x.png", 0, 0, c, err) && c.kind == ControlCommand::Kind::Shot && c.file == "/tmp/x.png");
+    CHECK(parse_control_line("stats", 0, 0, c, err) && c.kind == ControlCommand::Kind::Stats);
+    CHECK(parse_control_line("quit", 0, 0, c, err) && c.kind == ControlCommand::Kind::Quit);
+    CHECK(!parse_control_line("quit now", 0, 0, c, err));
+    CHECK(parse_control_line("play /tmp/walk.txt", 0, 0, c, err) && c.kind == ControlCommand::Kind::Play && c.file == "/tmp/walk.txt");
+    CHECK(!parse_control_line("play", 0, 0, c, err));
+    // `play` moves a script written in frames to start at the frame it is read: the start and the end of `every .. until ..`, not the duration or the period
+    std::string shifted;
+    CHECK(shift_script_frames("# walk\npress A 10f 4f\nstick 0 -156 20f 100f every 200f until 600f\ntouch 5 6 0f 9f\n", 1000, shifted, err));
+    CHECK(shifted == "press A 1010f 4f \nstick 0 -156 1020f 100f every 200f until 1600f \ntouch 5 6 1000f 9f \n");
+    InputScript moved;
+    CHECK(moved.parse(shifted, err) && moved.at(0, 1010).buttons && !moved.at(0, 1009).buttons && !moved.at(0, 1014).buttons);
+    CHECK(moved.at(0, 1020).circle_y != 0 && moved.at(0, 1130).circle_y == 0 && moved.at(0, 1230).circle_y != 0 && moved.at(0, 1430).circle_y != 0 && moved.at(0, 1630).circle_y == 0);
+    CHECK(moved.at(0, 1000).touching && !moved.at(0, 1009).touching);
+    CHECK(!shift_script_frames("press A 1.5 0.3\n", 0, shifted, err) && err.find("frames") != std::string::npos);
+    CHECK(!shift_script_frames("wave 1f 2f\n", 0, shifted, err) && err.find("not a script line") != std::string::npos);
     // refusals say what is wrong and keep nothing
     CHECK(!parse_control_line("press A", 0, 0, c, err) && err.find("press KEY DURATION") != std::string::npos);
     CHECK(!parse_control_line("press NOPE 1", 0, 0, c, err));

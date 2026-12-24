@@ -377,6 +377,7 @@ int run(int argc, char** argv, const arm11rt::Program& program) {
     static std::mutex ctl_mu;
     static InputScript ctl_script;
     static std::deque<std::string> ctl_shots;
+    static std::atomic<bool> quit_requested{false};
     if (!control_path.empty()) {
         const auto t0 = std::chrono::steady_clock::now();
         const auto now = [t0] { return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(); };
@@ -397,6 +398,18 @@ int run(int argc, char** argv, const arm11rt::Program& program) {
                         std::fprintf(stderr, "3ds-run: control: %s\n", cmd.script_text.c_str());
                     }
                     else if (cmd.kind == ControlCommand::Kind::Shot) ctl_shots.push_back(cmd.file);
+                    else if (cmd.kind == ControlCommand::Kind::Play) {
+                        std::ifstream f(cmd.file);
+                        std::stringstream body;
+                        body << f.rdbuf();
+                        std::string shifted;
+                        if (!f) std::fprintf(stderr, "3ds-run: --control: cannot read %s\n", cmd.file.c_str());
+                        else if (!shift_script_frames(body.str(), kernel.display_transfers() + 3, shifted, cerr) || !ctl_script.parse(shifted, cerr))
+                            std::fprintf(stderr, "3ds-run: --control: play %s: %s\n", cmd.file.c_str(), cerr.c_str());
+                        else std::fprintf(stderr, "3ds-run: control: play %s from frame %llu\n", cmd.file.c_str(), (unsigned long long)(kernel.display_transfers() + 3));
+                    }
+                    else if (cmd.kind == ControlCommand::Kind::Stats) kernel.log_service_summary();
+                    else if (cmd.kind == ControlCommand::Kind::Quit) quit_requested = true;
                 }
                 in.clear();
                 std::this_thread::sleep_for(std::chrono::milliseconds(20));
@@ -493,7 +506,7 @@ int run(int argc, char** argv, const arm11rt::Program& program) {
                 }
             const bool timed_shot = due < window_shots.size();
             const bool want_shot = timed_shot || !ctl_file.empty();
-            if (!win->pump()) break;
+            if (!win->pump() || quit_requested) break;
             mixer.set(1, win->input());
             if (win->uses_opengl()) {
                 float ww, wh;

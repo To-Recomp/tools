@@ -3,6 +3,7 @@
 #include "ctrhle/pica_glsl.hpp"
 
 #include "ctrhle/compat.hpp"
+#include "pica_lighting.hpp"
 #include "pica_regs.hpp"
 
 #include <algorithm>
@@ -334,7 +335,7 @@ VertexShader translate_vertex_shader(const VertexShaderSpec& spec) {
         for (uint32_t i = 0; i < 16; i++)
             if (spec.output_mask >> i & 1) src += fmt("out vec4 o%u;\n", i), r.outputs |= 1u << i;
     } else {
-        src += "out vec4 f_color;\nout vec2 f_tc0;\nout vec2 f_tc1;\nout vec2 f_tc2;\nnoperspective out float f_zn;\n";
+        src += "out vec4 f_color;\nout vec2 f_tc0;\nout vec2 f_tc1;\nout vec2 f_tc2;\nout vec4 f_quat;\nout vec3 f_view;\nnoperspective out float f_zn;\n";
     }
     for (const auto& k : order) src += fmt("void sub_%u_%u();\n", k.first, k.second);
     for (const auto& k : order) src += fmt("void sub_%u_%u() {\n", k.first, k.second) + t.subs[k] + "}\n";
@@ -345,7 +346,7 @@ VertexShader translate_vertex_shader(const VertexShaderSpec& spec) {
             if (spec.output_mask >> i & 1) src += fmt("  o%u = o[%u];\n", i, i);
         src += "  gl_Position = vec4(0.0);\n";
     } else {
-        src += "  vec4 pos = vec4(0.0), col = vec4(0.0);\n  vec2 tc0 = vec2(0.0), tc1 = vec2(0.0), tc2 = vec2(0.0);\n";
+        src += "  vec4 pos = vec4(0.0), col = vec4(0.0), quat = vec4(0.0);\n  vec3 view = vec3(0.0);\n  vec2 tc0 = vec2(0.0), tc1 = vec2(0.0), tc2 = vec2(0.0);\n";
         uint32_t n = 0;
         for (uint32_t reg = 0; reg < 16; reg++) {
             if (!(spec.output_mask >> reg & 1)) continue;
@@ -354,7 +355,9 @@ VertexShader translate_vertex_shader(const VertexShaderSpec& spec) {
                     const uint32_t sem = spec.out_map[n] >> (8 * c) & 0x1F;
                     const char comp = "xyzw"[c];
                     if (sem < 4) src += fmt("  pos.%c = o[%u].%c;\n", "xyzw"[sem], reg, comp);
+                    else if (sem >= 4 && sem < 8) src += fmt("  quat.%c = o[%u].%c;\n", "xyzw"[sem - 4], reg, comp);
                     else if (sem >= 8 && sem < 12) src += fmt("  col.%c = o[%u].%c;\n", "xyzw"[sem - 8], reg, comp);
+                    else if (sem >= 18 && sem < 21) src += fmt("  view.%c = o[%u].%c;\n", "xyz"[sem - 18], reg, comp);
                     else if (sem == 12 || sem == 13) src += fmt("  tc0.%c = o[%u].%c;\n", "xy"[sem - 12], reg, comp);
                     else if (sem == 14 || sem == 15) src += fmt("  tc1.%c = o[%u].%c;\n", "xy"[sem - 14], reg, comp);
                     else if (sem == 22 || sem == 23) src += fmt("  tc2.%c = o[%u].%c;\n", "xy"[sem - 22], reg, comp);
@@ -363,7 +366,7 @@ VertexShader translate_vertex_shader(const VertexShaderSpec& spec) {
             n++;
         }
         src +=
-            "  f_color = clamp(col, 0.0, 1.0);\n  f_tc0 = tc0;\n  f_tc1 = tc1;\n  f_tc2 = tc2;\n  f_zn = pos.z / pos.w;\n"
+            "  f_color = clamp(col, 0.0, 1.0);\n  f_tc0 = tc0;\n  f_tc1 = tc1;\n  f_tc2 = tc2;\n  f_quat = quat;\n  f_view = view;\n  f_zn = pos.z / pos.w;\n"
             "  gl_Position = vec4(pos.x * u_vp.x + pos.w * u_vp.y, pos.y * u_vp.z + pos.w * u_vp.w, pos.z * u_z.x + pos.w * u_z.y, pos.w);\n"
             "  gl_ClipDistance[0] = pos.z + pos.w;\n";
     }
@@ -386,6 +389,8 @@ std::string FragmentKey::serialize() const {
     }
     put(&tev_count, 1), put(&tev_update, 2);
     put(&alpha_test, 1), put(&alpha_func, 1), put(&fog_mode, 1), put(&fog_flip, 1), put(&wbuffer, 1), put(&scissor_exclude, 1);
+    put(&lighting, 1);
+    if (lighting) put(&light_count, 1), put(&light_slots, 4), put(light_cfg, sizeof light_cfg), put(light_flags, sizeof light_flags);
     return s;
 }
 
@@ -394,11 +399,13 @@ namespace {
 std::string source_expr(uint32_t sel, uint32_t stage, const FragmentKey& k) {
     switch (sel) {
         case 0: return "primary";
+        case 1: return k.lighting ? "ldiff" : "ivec4(0)";
+        case 2: return k.lighting ? "lspec" : "ivec4(0)";
         case 3: case 4: case 5: return (k.units_needed >> (sel - 3) & 1) ? fmt("tex%u", sel - 3) : "ivec4(0)";
         case 13: return "bufv";
         case 14: return fmt("u_tevc[%u]", stage);
         case 15: return "outv";
-        default: return "ivec4(0)";  // lighting colours, procedural texture, unused numbers
+        default: return "ivec4(0)";  // procedural texture, unused numbers
     }
 }
 
@@ -449,24 +456,135 @@ const char* compare_op(uint32_t f) {  // 0 (never) and 1 (always) are not operat
     return ops[f & 7];
 }
 
+
+// Fragment lighting as GLSL: the arithmetic of LightingState::evaluate (pica_lighting.cpp) with the structure (configuration, which tables, which inputs) fixed by
+// the key and the numbers in uniforms. Leaves `ldiff` and `lspec` (ivec4, 0..255).
+std::string light_functions() {
+    return
+        "uniform sampler2D u_lut;\nuniform vec4 u_lc[32];\nuniform vec4 u_lp[8];\nuniform vec4 u_ls[8];\nuniform vec2 u_ld[8];\nuniform vec4 u_lamb;\n"
+        "vec3 nrm(vec3 v) { float l = length(v); return l == 0.0 ? v : v / l; }\n"
+        "float lutval(float r, bool ab, bool two, float sc, int table) {\n"
+        "  int idx; float delta;\n"
+        "  if (ab) { r = two ? abs(r) : max(r, 0.0); idx = int(clamp(floor(r * 256.0), 0.0, 255.0)); delta = r * 256.0 - float(idx); }\n"
+        "  else { float s = clamp(floor(r * 128.0), -128.0, 127.0); delta = r * 128.0 - s; idx = int(s) & 255; }\n"
+        "  vec2 e = texelFetch(u_lut, ivec2(idx, table), 0).rg;\n"
+        "  return sc * (e.x + e.y * delta);\n}\n";
+}
+
+std::string light_code(const FragmentKey& k) {
+    uint32_t R[0x200] = {};
+    R[0x8F] = 1, R[R_LIGHT_NUM] = k.light_count - 1u, R[R_LIGHT_SLOTS] = k.light_slots;
+    R[R_LIGHT_CFG0] = k.light_cfg[0], R[R_LIGHT_CFG1] = k.light_cfg[1], R[R_LIGHT_ABS] = k.light_cfg[2], R[R_LIGHT_INPUT] = k.light_cfg[3], R[R_LIGHT_SCALE] = k.light_cfg[4];
+    for (uint32_t i = 0; i < 8; i++) R[R_LIGHT0 + 0x10 * i + 9] = k.light_flags[i];
+    const LightingState L = LightingState::decode(R, nullptr);
+    auto F = [](float f) { return fmt("%.9g", double(f)); };
+    std::string s;
+    s += "  vec4 lq = f_quat;\n  float lql = length(lq);\n  if (lql > 0.0) lq /= lql;\n";
+    s += "  vec3 nview = nrm(f_view);\n";
+    // the texture colours the shadow and bump selectors read (unit 3 is the procedural texture: zero)
+    auto texsel = [&](uint32_t sel) { return (sel < 3 && (k.units_needed >> sel & 1)) ? fmt("vec4(tex%u)", sel) : std::string("vec4(0.0)"); };
+    s += "  vec4 lshadow = vec4(1.0);\n";
+    if (L.shadow_enable) {
+        s += "  lshadow = " + texsel(L.shadow_selector) + " / 255.0;\n";
+        if (L.shadow_invert) s += "  lshadow = vec4(1.0) - lshadow;\n";
+    }
+    s += "  vec3 lsn = vec3(0.0, 0.0, 1.0), lst = vec3(1.0, 0.0, 0.0);\n";
+    if (L.bump_mode == 1 || L.bump_mode == 2) {
+        s += "  vec3 lbp = " + texsel(L.bump_selector) + ".rgb / 127.5 - vec3(1.0);\n";
+        if (L.bump_mode == 1) {
+            if (!L.disable_bump_renorm) s += "  lbp.z = sqrt(max(1.0 - dot(lbp.xy, lbp.xy), 0.0));\n";
+            s += "  lsn = lbp;\n";
+        } else {
+            s += "  lst = lbp;\n";
+        }
+    }
+    s += "  vec3 lu = lq.xyz;\n  vec3 lnrm = lsn + cross(lu, cross(lu, lsn) + lsn * lq.w) * 2.0;\n  vec3 ltan = lst + cross(lu, cross(lu, lst) + lst * lq.w) * 2.0;\n";
+    s += "  vec4 ldsum = vec4(0.0, 0.0, 0.0, 1.0), lssum = vec4(0.0, 0.0, 0.0, 1.0);\n";
+    // user: 0 d0 1 d1 2 sp 3 fr 4 rb 5 rg 6 rr
+    for (uint32_t li = 0; li < L.count; li++) {
+        const uint32_t n = L.slot[li];
+        const LightingState::Light& lt = L.light[n];
+        auto val = [&](int user, const std::string& table) {
+            std::string in;
+            switch (L.input[user]) {
+                case 0: in = "dot(lnrm, nrm(lhv))"; break;
+                case 1: in = "dot(nview, nrm(lhv))"; break;
+                case 2: in = "dot(lnrm, nview)"; break;
+                case 3: in = "dot(llv, lnrm)"; break;
+                case 4: in = fmt("dot(llv, u_ls[%u].xyz)", n); break;
+                case 5: in = L.config == 8 ? "dot(nrm(lhv) - lnrm * dot(lnrm, nrm(lhv)), ltan)" : "0.0"; break;
+                default: in = "0.0"; break;
+            }
+            return "lutval(" + in + ", " + (L.use_abs[user] ? "true" : "false") + ", " + (lt.two_sided ? "true" : "false") + ", " + F(L.scale[user]) + ", " + table + ")";
+        };
+        s += fmt("  {\n    vec3 llv = %s;\n    float ldist = length(llv);\n    llv = nrm(llv);\n    vec3 lhv = nview + llv;\n",
+                 lt.directional ? fmt("u_lp[%u].xyz", n).c_str() : fmt("u_lp[%u].xyz + f_view", n).c_str());
+        s += "    float latt = 1.0;\n";
+        if (!(L.disable_dist >> n & 1))
+            s += fmt("    { float loc = clamp(u_ld[%u].x * ldist + u_ld[%u].y, 0.0, 1.0); int di = int(clamp(floor(loc * 256.0), 0.0, 255.0));\n"
+                     "      vec2 de = texelFetch(u_lut, ivec2(di, %u), 0).rg; latt = de.x + de.y * (loc * 256.0 - float(di)); }\n", n, n, LUT_DA + n);
+        s += "    float lsp = 1.0;\n";
+        if (!(L.disable_spot >> n & 1) && L.supported(LUT_SP)) s += "    lsp = " + val(2, fmt("%u", LUT_SP + n)) + ";\n";
+        s += "    float ld0 = 1.0;\n";
+        if (!L.disable_d0 && L.supported(LUT_D0)) s += "    ld0 = " + val(0, fmt("%u", LUT_D0)) + ";\n";
+        s += fmt("    vec3 lspec0 = u_lc[%u].xyz * ld0;\n", 4 * n);
+        s += "    vec3 lrefl;\n";
+        s += "    lrefl.x = " + ((!L.disable_rr && L.supported(LUT_RR)) ? val(6, fmt("%u", LUT_RR)) : std::string("1.0")) + ";\n";
+        s += "    lrefl.y = " + ((!L.disable_rg && L.supported(LUT_RG)) ? val(5, fmt("%u", LUT_RG)) : std::string("lrefl.x")) + ";\n";
+        s += "    lrefl.z = " + ((!L.disable_rb && L.supported(LUT_RB)) ? val(4, fmt("%u", LUT_RB)) : std::string("lrefl.x")) + ";\n";
+        s += "    float ld1 = 1.0;\n";
+        if (!L.disable_d1 && L.supported(LUT_D1)) s += "    ld1 = " + val(1, fmt("%u", LUT_D1)) + ";\n";
+        s += fmt("    vec3 lspec1 = ld1 * lrefl * u_lc[%u].xyz;\n", 4 * n + 1);
+        if (li == L.count - 1 && !L.disable_fr && L.supported(LUT_FR)) {
+            s += "    float lfr = " + val(3, fmt("%u", LUT_FR)) + ";\n";
+            if (L.primary_alpha) s += "    ldsum.a = lfr;\n";
+            if (L.secondary_alpha) s += "    lssum.a = lfr;\n";
+        }
+        s += "    float ldp = dot(llv, lnrm);\n";
+        s += lt.two_sided ? "    ldp = abs(ldp);\n" : "    ldp = max(ldp, 0.0);\n";
+        s += "    float lch = 1.0;\n";
+        if (L.clamp_highlights) s += "    lch = ldp == 0.0 ? 0.0 : 1.0;\n";
+        if (lt.geometric0 || lt.geometric1) {
+            s += "    float lh2 = dot(lhv, lhv);\n    float lgeo = lh2 == 0.0 ? 0.0 : min(ldp / lh2, 1.0);\n";
+            if (lt.geometric0) s += "    lspec0 *= lgeo;\n";
+            if (lt.geometric1) s += "    lspec1 *= lgeo;\n";
+        }
+        const bool sp = L.shadow_primary && !(L.disable_shadow >> n & 1), ss = L.shadow_secondary && !(L.disable_shadow >> n & 1);
+        s += fmt("    vec3 ldif = (u_lc[%u].xyz * ldp %s + u_lc[%u].xyz) * (latt * lsp);\n", 4 * n + 2, sp ? "* lshadow.xyz" : "", 4 * n + 3);
+        s += std::string("    vec3 lspc = (lspec0 + lspec1) ") + (ss ? "* lshadow.xyz " : "") + "* (lch * latt * lsp);\n";
+        s += "    ldsum.rgb += ldif;\n    lssum.rgb += lspc;\n  }\n";
+    }
+    if (L.shadow_alpha) {
+        if (L.primary_alpha) s += "  ldsum.a *= lshadow.a;\n";
+        if (L.secondary_alpha) s += "  lssum.a *= lshadow.a;\n";
+    }
+    s += "  ldsum.rgb += u_lamb.xyz;\n";
+    s += "  ldsum = clamp(ldsum, 0.0, 1.0);\n  lssum = clamp(lssum, 0.0, 1.0);\n";
+    s += "  ivec4 ldiff = ivec4(tobyte(ldsum.x), tobyte(ldsum.y), tobyte(ldsum.z), tobyte(ldsum.w));\n";
+    s += "  ivec4 lspec = ivec4(tobyte(lssum.x), tobyte(lssum.y), tobyte(lssum.z), tobyte(lssum.w));\n";
+    return s;
+}
+
 }  // namespace
 
 std::string generate_fragment_shader(const FragmentKey& k) {
     std::string s =
         "#version 330 core\n"
-        "in vec4 f_color;\nin vec2 f_tc0;\nin vec2 f_tc1;\nin vec2 f_tc2;\nnoperspective in float f_zn;\n"
+        "in vec4 f_color;\nin vec2 f_tc0;\nin vec2 f_tc1;\nin vec2 f_tc2;\nin vec4 f_quat;\nin vec3 f_view;\nnoperspective in float f_zn;\n"
         "uniform sampler2D u_tex0;\nuniform sampler2D u_tex1;\nuniform sampler2D u_tex2;\n"
         "uniform ivec4 u_tevc[6];\nuniform ivec4 u_tevbuf;\nuniform int u_aref;\nuniform ivec3 u_fogc;\nuniform vec2 u_fogls;\nuniform vec2 u_fogtab[128];\n"
         "uniform vec2 u_zs;\nuniform ivec4 u_sc;\n"
         "layout(location = 0) out vec4 fragColor;\n"
-        "int tobyte(float x) { return int(clamp(x, 0.0, 1.0) * 255.0 + 0.5); }\n"
-        "void main() {\n";
+        "int tobyte(float x) { return int(clamp(x, 0.0, 1.0) * 255.0 + 0.5); }\n";
+    if (k.lighting) s += light_functions();
+    s += "void main() {\n";
     s += "  ivec4 primary = ivec4(clamp(f_color, 0.0, 1.0) * 255.0 + 0.5);\n";
     for (int u = 0; u < 3; u++)
         if (k.units_needed >> u & 1) {
             if (k.unit_samples[u]) s += fmt("  ivec4 tex%d = ivec4(texture(u_tex%d, f_tc%u) * 255.0 + 0.5);\n", u, u, k.unit_coord[u]);
             else s += fmt("  ivec4 tex%d = ivec4(0, 0, 0, 255);\n", u);
         }
+    if (k.lighting) s += light_code(k);
     s += "  ivec4 outv = ivec4(0), bufv = ivec4(0), nextv = u_tevbuf;\n";
     for (uint32_t i = 0; i < k.tev_count && i < 6; i++) {
         const FragmentKey::Stage& st = k.stage[i];
@@ -551,6 +669,23 @@ FragmentKey decode_fragment_key(const uint32_t* R, const uint8_t unit_samples[3]
                 if ((ause >> j & 1) && st.asrc[j] >= 3 && st.asrc[j] <= 5) needed |= 1u << (st.asrc[j] - 3);
             }
         }
+    }
+    if (LightingState::is_enabled(R)) {  // fragment lighting runs only when a stage reads its colours (sources 1 and 2)
+        for (uint32_t i = 0; i < k.tev_count; i++) {
+            const FragmentKey::Stage& st = k.stage[i];
+            if (st.pass) continue;
+            const uint32_t cuse = st.cop < 10 ? inputs[st.cop] : 1, ause = st.cop == 7 ? 0 : (st.aop < 10 ? inputs[st.aop] : 1);
+            for (int j = 0; j < 3; j++)
+                if (((cuse >> j & 1) && (st.csrc[j] == 1 || st.csrc[j] == 2)) || ((ause >> j & 1) && (st.asrc[j] == 1 || st.asrc[j] == 2))) k.lighting = 1;
+        }
+    }
+    if (k.lighting) {
+        k.light_count = uint8_t(bits(R[R_LIGHT_NUM], 0, 3) + 1), k.light_slots = R[R_LIGHT_SLOTS];
+        k.light_cfg[0] = R[R_LIGHT_CFG0], k.light_cfg[1] = R[R_LIGHT_CFG1], k.light_cfg[2] = R[R_LIGHT_ABS], k.light_cfg[3] = R[R_LIGHT_INPUT], k.light_cfg[4] = R[R_LIGHT_SCALE];
+        for (uint32_t i = 0; i < 8; i++) k.light_flags[i] = R[R_LIGHT0 + 0x10 * i + 9];
+        const uint32_t c0 = k.light_cfg[0];
+        if (bits(c0, 0, 1) && bits(c0, 24, 2) < 3) needed |= 1u << bits(c0, 24, 2);   // the shadow selector's unit
+        if (bits(c0, 28, 2) != 0 && bits(c0, 22, 2) < 3) needed |= 1u << bits(c0, 22, 2);  // the bump selector's unit
     }
     k.units_needed = uint8_t(needed & main & 7);
     k.tev_update = uint16_t(bits(R[R_FOG_MODE], 8, 8));

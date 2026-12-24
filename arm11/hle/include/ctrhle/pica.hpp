@@ -156,6 +156,8 @@ private:
     uint32_t depth_ = 0;
     uint32_t fog_lut_[128] = {};  // GPUREG_FOG_LUT_DATA: bits 0-12 difference to the next entry, 13-23 value (fixed point 0.11)
     uint32_t fog_lut_index_ = 0;
+    uint32_t light_lut_[24 * 256] = {};  // GPUREG_LIGHTING_LUT_DATA: table `type` (register 0x1C5 bits 8-12) entry `index` (bits 0-7), see pica_lighting.hpp
+    uint32_t light_lut_index_ = 0, light_lut_version_ = 0;
     bool verbose_ = false;
     std::atomic<uint32_t> log_draws_{0};
     std::string dump_dir_;
