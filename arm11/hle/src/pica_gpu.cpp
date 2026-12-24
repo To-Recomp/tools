@@ -411,16 +411,22 @@ struct SoftwareBackend final : GpuBackend {
             gs.b |= 1u << 15;  // b15 is set true after every invocation: a program clearing it first can tell the first one of a batch
         };
         if (mode == 0) {  // point: the vertex outputs fill the unit's input registers
+            // The input buffer holds in_n attributes (GPUREG_GSH_INPUTBUFFER_CONFIG bits 0-3 + 1, libctru's "input stride"). A vertex adds its vs_n outputs
+            // and the unit runs when the buffer is full: 6 inputs and 2 outputs take 3 vertices per run (Citra's geometry_pipeline.cpp). A stride smaller than
+            // the vertex shader's output count (a geometry shader that reads only the first attributes) takes in_n attributes of each vertex, one vertex per run.
             const uint32_t in_n = bits(g.regs_[R_GS_INPUT_CFG], 0, 4) + 1;
-            if (in_n % vs_n) {
-                g.note_unsupported("geometry shader input size not a multiple of the vertex shader output size");
+            const uint32_t per = std::min(vs_n, in_n);
+            if (in_n % per) {
+                char what[160];
+                std::snprintf(what, sizeof what, "geometry shader input of %u attributes is not a multiple of the vertex shader output of %u", in_n, vs_n);
+                g.note_unsupported(what);
                 return;
             }
             uint32_t filled = 0;
             Vec4 in[16];
             for (const Attrs& a : vs_out) {
-                for (uint32_t k = 0; k < vs_n; k++) in[filled + k] = a[k];
-                filled += vs_n;
+                for (uint32_t k = 0; k < per; k++) in[filled + k] = a[k];
+                filled += per;
                 if (filled < in_n) continue;
                 filled = 0;
                 for (uint32_t k = 0; k < in_n; k++) u.v[map >> (4 * k) & 0xF] = in[k];
@@ -1566,8 +1572,18 @@ void Gpu::on_write(uint32_t index, uint32_t value) {
         const uint32_t off = index - R_VS_BASE;
         bank_write(vs_, index, off, value);
         if (off == S_MAIN || (off >= S_PROGRAM_DATA && off < S_PROGRAM_DATA + 8) || (off >= S_SWIZZLE_DATA && off < S_SWIZZLE_DATA + 8)) vs_version_++;
-        // without the geometry unit's own configuration (VSH_COM_MODE bit 0) the unit receives the vertex shader's code and swizzle data
-        if (!(regs_[R_VSH_COM_MODE] & 1) && off >= S_PROGRAM_OFFSET && off < S_SWIZZLE_DATA + 8) bank_write(gs_, R_GS_BASE + off, off, value);
+        // Without the geometry unit's own configuration (VSH_COM_MODE bit 0) the unit receives the vertex shader's code and swizzle data, and, while it is not in use
+        // (GEOSTAGE_CONFIG bits 0-1 not 2), its constants and output mask: a title that ships one binary for both stages uploads it once to the vertex unit and
+        // turns the geometry stage on for some draws (3dbrew GPUREG_VSH_COM_MODE; Azahar pica_core.cpp, the writes of vs.*).
+        if (!(regs_[R_VSH_COM_MODE] & 1)) {
+            if (off >= S_PROGRAM_OFFSET && off < S_SWIZZLE_DATA + 8) {
+                bank_write(gs_, R_GS_BASE + off, off, value);
+            } else if (bits(regs_[R_USE_GS], 0, 2) != 2 &&
+                       (off == S_BOOL || (off >= S_INT && off < S_INT + 4) || off == S_OUTPUT_MASK || off == S_UNIFORM_INDEX || (off >= S_UNIFORM_DATA && off < S_UNIFORM_DATA + 8))) {
+                regs_[R_GS_BASE + off] = value;  // bank_write reads the format of a constant from the unit's own index register, the draw reads the mask
+                bank_write(gs_, R_GS_BASE + off, off, value);
+            }
+        }
         return;
     }
     if (index >= R_GS_BASE && index < R_GS_BASE + S_END) {

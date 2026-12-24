@@ -939,6 +939,58 @@ void test_fallback() {
     CHECK(it != p.gl->stats().unsupported.end());
 }
 
+// A geometry shader draw (point mode) whose input is narrower than the vertex shader's output (1 attribute of 4): the host path hands it to the software model,
+// which runs the unit and draws the triangle; the result is the software model's and the draw is not refused.
+void test_geometry_fallback() {
+    constexpr uint32_t xyzw = 0x1B, op_emit = 0x2Au << 26, op_end = 0x22u << 26;
+    auto setemit = [](uint32_t id, bool prim) { return 0x2Bu << 26 | id << 24 | uint32_t(prim) << 23; };
+    auto s = std::make_unique<Scene>();
+    s->setup();
+    s->fill_color(0xFF202020u);
+    s->put({Vtx{0, 0, -0.5f, 1, 1, 0, 0, 1, 0, 0}});
+    s->emit(0x244, {1});
+    s->emit(0x229, {2});
+    s->emit(0x24A, {3});
+    s->emit(0x251, {3});
+    s->emit(0x252, {0});
+    s->emit(0x289, {0u | 8u << 24});  // one input attribute per run
+    s->emit(0x28A, {0});
+    s->emit(0x28B, {0x10});
+    s->emit(0x28D, {3});
+    const std::vector<uint32_t> prog = {setemit(0, false), fmt1(OP_ADD, 0, 0x20, 0, 0), mov(1, 0x24), op_emit, setemit(1, false), fmt1(OP_ADD, 0, 0x21, 0, 0), mov(1, 0x24), op_emit,
+                                        setemit(2, true), fmt1(OP_ADD, 0, 0x22, 0, 0), mov(1, 0x24), op_emit, op_end};
+    s->emit(0x29B, {0});
+    for (size_t i = 0; i < prog.size(); i += 8) {  // the unit's program, 8 words per write group
+        const size_t n = std::min<size_t>(8, prog.size() - i);
+        s->w.push_back(prog[i]);
+        s->w.push_back(0x29Cu | 0xF0000u | uint32_t(n - 1) << 20 | 1u << 31);
+        for (size_t k = 1; k < n; k++) s->w.push_back(prog[i + k]);
+        if ((n - 1) & 1) s->w.push_back(0);
+    }
+    s->emit(0x2A5, {0, desc(0xF, xyzw, false, xyzw)});
+    auto uniform = [&](uint32_t index, float x, float y, float z, float wv) {
+        const auto bits32 = [](float f) { uint32_t b; std::memcpy(&b, &f, 4); return b; };
+        s->emit(0x290, {index | 1u << 31, bits32(wv), bits32(z), bits32(y), bits32(x)});
+    };
+    uniform(0, -0.25f, -0.25f, 0, 0);
+    uniform(1, 0.25f, -0.25f, 0, 0);
+    uniform(2, -0.25f, 0.25f, 0, 0);
+    uniform(4, 0, 1, 0, 1);
+    s->draw(3);
+    Pair p(std::move(s), g_factory);
+    p.run();
+    CHECK(p.have_gl);
+    const Diff d = diff_color(p, "geometry fallback");
+    CHECK_EQ(d.exact, d.pixels);
+    const Scene& sc = *p.scene;
+    const auto img = image(*p.gl_mem, sc.color_addr, pf(sc.cfmt), sc.W, sc.H);
+    size_t green = 0;
+    for (const Rgba& c : img) green += c.g == 255 && c.r == 0;
+    CHECK(green > 2000 && green < 4000);  // the quarter-square triangle (about 3000 pixels), in the uniform's colour, not the vertex's red
+    CHECK(p.gl->stats().unsupported.count("host GPU, drawn by the software model: geometry shader stage") == 1);
+    CHECK_EQ(p.gl->stats().unsupported.size(), size_t(1));  // nothing refused
+}
+
 // The shadow: the host backend beside the software model on the same commands, compared after each display transfer.
 void test_shadow() {
     auto s = std::make_unique<Scene>();
@@ -1102,6 +1154,7 @@ int main(int argc, char** argv) {
     test_display_transfer();
     test_random_scenes();
     test_fallback();
+    test_geometry_fallback();
     test_shadow();
     test_translated_shaders();
     test_translated_flow();
