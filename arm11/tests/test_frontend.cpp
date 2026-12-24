@@ -195,6 +195,11 @@ void test_control_lines() {
     CHECK(parse_control_line("stats", 0, 0, c, err) && c.kind == ControlCommand::Kind::Stats);
     CHECK(parse_control_line("quit", 0, 0, c, err) && c.kind == ControlCommand::Kind::Quit);
     CHECK(!parse_control_line("quit now", 0, 0, c, err));
+    CHECK(parse_control_line("peek 0x08000000 4", 0, 0, c, err) && c.kind == ControlCommand::Kind::Peek && c.addr == 0x08000000 && c.count == 4);
+    CHECK(parse_control_line("poke 0x0830a0c4 0xdeadbeef # flag", 0, 0, c, err) && c.kind == ControlCommand::Kind::Poke && c.addr == 0x0830a0c4 && c.value == 0xdeadbeef);
+    CHECK(parse_control_line("dump 0x08000000 4096 /tmp/m.bin", 0, 0, c, err) && c.kind == ControlCommand::Kind::Dump && c.count == 4096 && c.file == "/tmp/m.bin");
+    CHECK(!parse_control_line("poke 0x08000000", 0, 0, c, err) && !parse_control_line("poke zz 1", 0, 0, c, err) && !parse_control_line("dump 0 16", 0, 0, c, err));
+    CHECK(!parse_control_line("poke 0x100000000 1", 0, 0, c, err));
     CHECK(parse_control_line("play /tmp/walk.txt", 0, 0, c, err) && c.kind == ControlCommand::Kind::Play && c.file == "/tmp/walk.txt");
     CHECK(!parse_control_line("play", 0, 0, c, err));
     // `play` moves a script written in frames to start at the frame it is read: the start and the end of `every .. until ..`, not the duration or the period

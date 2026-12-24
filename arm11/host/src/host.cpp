@@ -409,6 +409,9 @@ int run(int argc, char** argv, const arm11rt::Program& program) {
                             std::fprintf(stderr, "3ds-run: --control: play %s: %s\n", cmd.file.c_str(), cerr.c_str());
                         else std::fprintf(stderr, "3ds-run: control: play %s from frame %llu\n", cmd.file.c_str(), (unsigned long long)(kernel.display_transfers() + 3));
                     }
+                    else if (cmd.kind == ControlCommand::Kind::Peek) kernel.peek(cmd.addr, cmd.count);
+                    else if (cmd.kind == ControlCommand::Kind::Poke) kernel.poke(cmd.addr, cmd.value);
+                    else if (cmd.kind == ControlCommand::Kind::Dump) kernel.dump(cmd.addr, cmd.count, cmd.file);
                     else if (cmd.kind == ControlCommand::Kind::Stats) kernel.log_service_summary();
                     else if (cmd.kind == ControlCommand::Kind::Quit) quit_requested = true;
                 }

@@ -207,6 +207,35 @@ bool parse_control_line(const std::string& line_in, double now, uint64_t now_fra
         cmd.file = a;
         return true;
     }
+    if (verb == "peek" || verb == "poke" || verb == "dump") {
+        const char* usage = verb == "peek" ? "peek ADDR WORDS" : verb == "poke" ? "poke ADDR VALUE" : "dump ADDR BYTES FILE";
+        auto number = [](const std::string& t, uint32_t& v) {
+            char* end = nullptr;
+            const unsigned long long n = std::strtoull(t.c_str(), &end, 0);
+            if (t.empty() || *end || n > 0xffffffffull) return false;
+            v = uint32_t(n);
+            return true;
+        };
+        if (!(in >> a >> b) || !number(a, cmd.addr)) {
+            error = usage;
+            return false;
+        }
+        if (verb == "dump") {
+            if (!(in >> c) || (in >> extra) || !number(b, cmd.count)) {
+                error = usage;
+                return false;
+            }
+            cmd.file = c;
+            cmd.kind = ControlCommand::Kind::Dump;
+            return true;
+        }
+        if ((in >> extra) || !number(b, verb == "peek" ? cmd.count : cmd.value)) {
+            error = usage;
+            return false;
+        }
+        cmd.kind = verb == "peek" ? ControlCommand::Kind::Peek : ControlCommand::Kind::Poke;
+        return true;
+    }
     if (verb == "stats" || verb == "quit") {
         if (in >> a) {
             error = verb;
@@ -228,7 +257,7 @@ bool parse_control_line(const std::string& line_in, double now, uint64_t now_fra
         }
         cmd.script_text = verb + " " + a + " " + b + " " + start(c) + " " + c;
     } else {
-        error = "unknown command '" + verb + "' (press, stick, touch, shot, play, stats, quit)";
+        error = "unknown command '" + verb + "' (press, stick, touch, shot, play, peek, poke, dump, stats, quit)";
         return false;
     }
     // the same checks as a script line: key names, numbers
