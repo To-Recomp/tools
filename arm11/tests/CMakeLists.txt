@@ -53,22 +53,24 @@ add_test(NAME arm11_cli COMMAND test_cli_image $<TARGET_FILE:arm11-analyze> ${CM
 # directory, the runtime library and the runner come from here.
 set(E2E_DEFS
   ARM11_TEST_CXX="${CMAKE_CXX_COMPILER}"
+  ARM11_TEST_CMAKE="${CMAKE_COMMAND}"
+  ARM11_TEST_CONFIG="$<CONFIG>"
+  ARM11_TEST_GENERATOR="${CMAKE_GENERATOR}"
+  ARM11_TEST_PLATFORM="${CMAKE_GENERATOR_PLATFORM}"
+  ARM11_TEST_MAKE="${CMAKE_MAKE_PROGRAM}"
   ARM11_TEST_INCLUDE="${CMAKE_CURRENT_SOURCE_DIR}/../include"
   ARM11_TEST_RUNNER="${CMAKE_CURRENT_SOURCE_DIR}/e2e_runner.cpp"
   ARM11_TEST_RT_LIB="$<TARGET_FILE:arm11rt>"
   ARM11_TEST_DATA="${CMAKE_CURRENT_SOURCE_DIR}")
-# The tests below compile the generated code with the compiler's command line, fork the result and talk to it over pipes: POSIX only.
-# (On Windows test_gen_cli does the same through CMake, with the compiler CMake chose.)
-if(NOT WIN32)
-  foreach(t e2e_flow e2e_cases)
-    add_executable(test_${t} test_${t}.cpp)
-    target_link_libraries(test_${t} PRIVATE arm11_testlib)
-    target_compile_definitions(test_${t} PRIVATE ${E2E_DEFS})
-    add_dependencies(test_${t} arm11rt)
-    add_test(NAME arm11_${t} COMMAND test_${t})
-  endforeach()
-
-endif()
+# The tests below build the generated code with a throwaway CMake project (e2e_util.hpp, build_exe) and talk to the result over its standard
+# input and output: Linux and Windows (GCC, Clang, MSVC).
+foreach(t e2e_flow e2e_cases)
+  add_executable(test_${t} test_${t}.cpp)
+  target_link_libraries(test_${t} PRIVATE arm11_testlib)
+  target_compile_definitions(test_${t} PRIVATE ${E2E_DEFS})
+  add_dependencies(test_${t} arm11rt)
+  add_test(NAME arm11_${t} COMMAND test_${t})
+endforeach()
 
 # The front end model (scripted input, screen layout, controller state) and, with SDL3, the window with synthetic events on the dummy video driver.
 add_executable(test_frontend test_frontend.cpp)
@@ -76,7 +78,6 @@ target_link_libraries(test_frontend PRIVATE arm11_testlib ctrhle arm11host)
 target_include_directories(test_frontend PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../host/include)
 add_test(NAME arm11_frontend COMMAND test_frontend)
 if(TARGET SDL3::SDL3)
-  set(SDL_TEST_LIBS " $<TARGET_LINKER_FILE:SDL3::SDL3>")
   add_executable(test_window test_window.cpp)
   target_link_libraries(test_window PRIVATE arm11_testlib ctrhle arm11host SDL3::SDL3)
   target_include_directories(test_window PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../host/include)
@@ -95,20 +96,40 @@ if(TARGET SDL3::SDL3)
   set_tests_properties(arm11_audio PROPERTIES ENVIRONMENT "SDL_AUDIODRIVER=dummy")
 endif()
 
-if(NOT WIN32)
-  # 3ds-run end to end: arm11-gen on a synthetic NCCH, the generated sources built with the host library.
-  foreach(t basic threads syscore mutex_exit arbiter hle_srv hle_gsp hle_errf unimplemented_svc spin bad_call timer thread_gone wake_order)
-    add_executable(test_host_${t} test_host.cpp)
-    target_link_libraries(test_host_${t} PRIVATE arm11_testlib)
-    target_compile_definitions(test_host_${t} PRIVATE ${E2E_DEFS}
-      ARM11_TEST_GEN="$<TARGET_FILE:arm11-gen>"
-      ARM11_TEST_HOST_INCLUDE="${CMAKE_CURRENT_SOURCE_DIR}/../host/include"
-      ARM11_TEST_HOST_LIBS="$<TARGET_FILE:arm11host> $<TARGET_FILE:ctrhle> $<TARGET_FILE:arm11rt> $<TARGET_FILE:arm11>${SDL_TEST_LIBS}")
-    add_dependencies(test_host_${t} arm11-gen arm11host ctrhle)
-    add_test(NAME arm11_host_${t} COMMAND test_host_${t} ${t})
-    set_tests_properties(arm11_host_${t} PROPERTIES ENVIRONMENT "SDL_VIDEODRIVER=offscreen;SDL_AUDIODRIVER=dummy")
-  endforeach()
-endif()
+# 3ds-run end to end: arm11-gen on a synthetic NCCH, the generated sources built with the host library (when the tests are built, so every
+# system uses its own compiler and flags: warnings are errors, the generated code must compile clean), the resulting 3ds-run started on the image.
+add_executable(host_image_maker test_host.cpp)  # test_host --image NAME FILE: the same program, only the images are made with it
+target_link_libraries(host_image_maker PRIVATE arm11_testlib)
+target_compile_definitions(host_image_maker PRIVATE ARM11_TEST_GEN="" ARM11_TEST_PROG="" ARM11_TEST_IMAGE="")
+foreach(t basic threads syscore mutex_exit arbiter hle_srv hle_gsp hle_errf unimplemented_svc spin bad_call timer thread_gone wake_order)
+  set(HD ${CMAKE_CURRENT_BINARY_DIR}/host_${t})
+  add_executable(test_host_${t} test_host.cpp)
+  target_link_libraries(test_host_${t} PRIVATE arm11_testlib)
+  add_custom_command(OUTPUT ${HD}/prog.cxi
+    COMMAND ${CMAKE_COMMAND} -E make_directory ${HD}
+    COMMAND host_image_maker --image ${t} ${HD}/prog.cxi
+    DEPENDS host_image_maker)
+  add_custom_command(OUTPUT ${HD}/gen/main.cpp ${HD}/gen/arm11_decls.hpp ${HD}/gen/arm11_gen_0000.cpp ${HD}/gen/arm11_program.cpp
+    COMMAND arm11-gen ${HD}/prog.cxi ${HD}/gen
+    DEPENDS arm11-gen ${HD}/prog.cxi)
+  add_executable(host_prog_${t} ${HD}/gen/main.cpp ${HD}/gen/arm11_gen_0000.cpp ${HD}/gen/arm11_program.cpp)
+  target_include_directories(host_prog_${t} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include ${CMAKE_CURRENT_SOURCE_DIR}/../host/include ${HD}/gen)
+  target_link_libraries(host_prog_${t} PRIVATE arm11host arm11rt arm11)
+  if(MSVC)
+    target_compile_options(host_prog_${t} PRIVATE /W3 /WX /utf-8 /bigobj /fp:precise /Od)
+    target_compile_definitions(host_prog_${t} PRIVATE _CRT_SECURE_NO_WARNINGS NOMINMAX)
+  else()
+    target_compile_options(host_prog_${t} PRIVATE -O0 -Wall -Wextra -Werror -ffp-contract=off)
+  endif()
+  arm11_utf8_manifest(host_prog_${t})
+  target_compile_definitions(test_host_${t} PRIVATE ${E2E_DEFS}
+    ARM11_TEST_GEN="$<TARGET_FILE:arm11-gen>"
+    ARM11_TEST_PROG="$<TARGET_FILE:host_prog_${t}>"
+    ARM11_TEST_IMAGE="${HD}/prog.cxi")
+  add_dependencies(test_host_${t} arm11-gen host_prog_${t})
+  add_test(NAME arm11_host_${t} COMMAND test_host_${t} ${t})
+  set_tests_properties(arm11_host_${t} PROPERTIES ENVIRONMENT "SDL_VIDEODRIVER=offscreen;SDL_AUDIODRIVER=dummy")
+endforeach()
 
 # arm11-gen command line, and the CMake project it writes
 add_executable(test_gen_cli test_gen_cli.cpp)

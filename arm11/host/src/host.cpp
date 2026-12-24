@@ -343,6 +343,7 @@ int run(int argc, char** argv, const arm11rt::Program& program) {
         std::string aerr;
         speaker = SdlAudio::create(aerr);
         if (!speaker) std::fprintf(stderr, "3ds-run: no audio device (%s): continuing without sound\n", aerr.c_str());
+        else std::fprintf(stderr, "3ds-run: audio: %s\n", speaker->describe().c_str());
     }
     if (wav || speaker)
         kernel.set_audio_sink([](const int16_t* s, uint32_t n) {

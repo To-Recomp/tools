@@ -38,6 +38,8 @@ public:
     void push(const int16_t* stereo, uint32_t frames);
     uint32_t queued_bytes() const;
     uint64_t dropped_frames() const { return dropped_; }
+    // "<SDL audio driver>, <device name>, <rate> Hz": what the sound goes to (printed at start, so a log says whether a device was really opened)
+    std::string describe() const;
 
 private:
     SdlAudio() = default;
