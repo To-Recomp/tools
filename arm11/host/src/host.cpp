@@ -43,7 +43,7 @@ void usage() {
         "  --timeout S  stop the process after S seconds (exit status 124)\n"
         "  --screenshot N FILE  N seconds after the start write both LCD framebuffers as FILE-top.png and FILE-bottom.png (repeatable)\n"
         "  --press KEY AT DURATION  hold a key (A B X Y L R ZL ZR START SELECT UP DOWN LEFT RIGHT) from AT seconds for DURATION seconds (repeatable)\n"
-        "  --control FILE  live input: lines appended to FILE while the run goes (`press KEY DURATION`, `stick X Y DURATION`, `touch X Y DURATION` from now, `shot FILE` a window screenshot of the next frame, `play FILE` a relative script in frames); `wait 600f` and `watch ADDR|*ADDR+OFF` logs each change of a guest word with its frame; `waitmem ADDR|*ADDR+OFF VALUE TIMEOUT [quit]` hold the file until the time or the guest word is reached (a milestone wait: with `quit` a timeout ends the run with status 4); for driving a title by hand or by a flow\n"
+        "  --control FILE  (repeatable: one reader per file) live input: lines appended to FILE while the run goes (`press KEY DURATION`, `stick X Y DURATION`, `touch X Y DURATION` from now, `shot FILE` a window screenshot of the next frame, `play FILE` a relative script in frames, `clear` drops the inputs still to come, `speed X` changes the clock speed of --speed); `wait 600f` and `watch ADDR|*ADDR+OFF` logs each change of a guest word with its frame; `waitmem ADDR|*ADDR+OFF VALUE TIMEOUT [quit]` hold the file until the time or the guest word is reached (a milestone wait: with `quit` a timeout ends the run with status 4); for driving a title by hand or by a flow\n"
         "  --script FILE  input script: lines `press KEY AT DURATION`, `stick X Y AT DURATION`, `touch X Y AT DURATION`, each optionally `every PERIOD until END`; times in seconds or frames (300f = the title's 300th GX display transfer); `#` comments (repeatable, merged with the options above)\n"
         "  --stick X Y AT DURATION  hold the circle pad at X Y (-156..156, y up) from AT seconds for DURATION seconds (repeatable)\n"
         "  --touch X Y AT DURATION  touch the bottom screen at pixel X Y (0..319, 0..239) from AT seconds for DURATION seconds (repeatable)\n"
@@ -93,7 +93,7 @@ int run(int argc, char** argv, const arm11rt::Program& program) {
     std::string gpu_dump_dir;
     int gpu_threads = -1;
     InputScript script;
-    std::string control_path;
+    std::vector<std::string> control_paths;
     bool use_window = false, want_audio = false, mute = false;
     std::string wav_path, aac_dump_path;
     int window_scale = 2;
@@ -136,7 +136,7 @@ int run(int argc, char** argv, const arm11rt::Program& program) {
             script.add_key(bit, std::atof(argv[i + 2]), std::atof(argv[i + 3]));
             i += 3;
         } else if (a == "--control" && i + 1 < argc) {
-            control_path = argv[++i];
+            control_paths.push_back(argv[++i]);
         } else if (a == "--script" && i + 1 < argc) {
             std::ifstream f(argv[i + 1]);
             if (!f) {
@@ -387,10 +387,11 @@ int run(int argc, char** argv, const arm11rt::Program& program) {
     static InputScript ctl_script;
     static std::deque<std::string> ctl_shots;
     static std::atomic<bool> quit_requested{false}, wait_failed{false};
-    if (!control_path.empty()) {
+    if (!control_paths.empty()) {
         const auto t0 = std::chrono::steady_clock::now();
         const auto now = [t0] { return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(); };
-        std::thread([control_path, now] {
+        // one reader per file: a file held by a wait does not stop the others (a second file answers `shot`, `peek` and `quit` while a flow waits)
+        for (const auto& control_path : control_paths) std::thread([control_path, now] {
             std::ifstream in(control_path);
             std::string line;
             for (;;) {
@@ -414,7 +415,7 @@ int run(int argc, char** argv, const arm11rt::Program& program) {
                         }
                         const auto read = [](uint32_t a, uint32_t& v) { return kernel.read_word(a, v); };
                         if (wait_for_word(cmd.ref, cmd.value, cmd.timeout, read, elapsed, poll)) {
-                            std::fprintf(stderr, "3ds-run: control: waitmem %s reached after %.0f %s (frame %llu)\n", line.c_str(), elapsed(), frames ? "frames" : "s",
+                            std::fprintf(stderr, "3ds-run: control: %s reached after %.0f %s (frame %llu)\n", line.c_str(), elapsed(), frames ? "frames" : "s",
                                          (unsigned long long)kernel.display_transfers());
                         } else {
                             uint32_t v = 0;
@@ -459,6 +460,8 @@ int run(int argc, char** argv, const arm11rt::Program& program) {
                             std::fprintf(stderr, "3ds-run: --control: play %s: %s\n", cmd.file.c_str(), cerr.c_str());
                         else std::fprintf(stderr, "3ds-run: control: play %s from frame %llu\n", cmd.file.c_str(), (unsigned long long)(kernel.display_transfers() + 3));
                     }
+                    else if (cmd.kind == ControlCommand::Kind::Clear) ctl_script = InputScript();
+                    else if (cmd.kind == ControlCommand::Kind::Speed) kernel.set_speed(cmd.speed), std::fprintf(stderr, "3ds-run: control: speed %g\n", cmd.speed);
                     else if (cmd.kind == ControlCommand::Kind::Peek) kernel.peek(cmd.ref.addr, cmd.count, cmd.ref.deref, cmd.ref.offset);
                     else if (cmd.kind == ControlCommand::Kind::Poke) kernel.poke(cmd.addr, cmd.value);
                     else if (cmd.kind == ControlCommand::Kind::Dump) kernel.dump(cmd.addr, cmd.count, cmd.file);

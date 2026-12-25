@@ -275,6 +275,14 @@ bool parse_control_line(const std::string& line_in, double now, uint64_t now_fra
         cmd.kind = ControlCommand::Kind::WaitMem;
         return true;
     }
+    if (verb == "speed") {
+        if (!(in >> a) || (in >> extra) || !parse_when(a, cmd.speed, cmd.timeout_frames) || cmd.timeout_frames || !(cmd.speed > 0 && cmd.speed <= 16)) {
+            error = "speed FACTOR (above 0, up to 16)";
+            return false;
+        }
+        cmd.kind = ControlCommand::Kind::Speed;
+        return true;
+    }
     if (verb == "watch") {
         if (!(in >> a) || (in >> extra) || !parse_word_ref(a, cmd.ref)) {
             error = "watch ADDR|*ADDR+OFF";
@@ -313,12 +321,12 @@ bool parse_control_line(const std::string& line_in, double now, uint64_t now_fra
         cmd.kind = ControlCommand::Kind::Poke;
         return true;
     }
-    if (verb == "stats" || verb == "quit") {
+    if (verb == "stats" || verb == "quit" || verb == "clear") {
         if (in >> a) {
             error = verb;
             return false;
         }
-        cmd.kind = verb == "stats" ? ControlCommand::Kind::Stats : ControlCommand::Kind::Quit;
+        cmd.kind = verb == "stats" ? ControlCommand::Kind::Stats : verb == "clear" ? ControlCommand::Kind::Clear : ControlCommand::Kind::Quit;
         return true;
     }
     if (verb == "press") {
@@ -334,7 +342,7 @@ bool parse_control_line(const std::string& line_in, double now, uint64_t now_fra
         }
         cmd.script_text = verb + " " + a + " " + b + " " + start(c) + " " + c;
     } else {
-        error = "unknown command '" + verb + "' (press, stick, touch, shot, play, wait, waitmem, watch, peek, poke, dump, stats, quit)";
+        error = "unknown command '" + verb + "' (press, stick, touch, shot, play, clear, speed, wait, waitmem, watch, peek, poke, dump, stats, quit)";
         return false;
     }
     // the same checks as a script line: key names, numbers

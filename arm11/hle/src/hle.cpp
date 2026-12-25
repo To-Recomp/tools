@@ -98,6 +98,7 @@ Hle::Hle(Env& env, Config cfg) : env_(env), cfg_(std::move(cfg)) {
     services_["dsp::DSP"] = dsp_;
     services_["ndm:u"] = make_ndm(*this);
     services_["y2r:u"] = make_y2r(*this);
+    clock_speed_ = cfg_.clock_speed > 0 ? cfg_.clock_speed : 1.0;
     if (cfg_.vblank_thread) {
         // Two host threads, one per clock: the display interrupts at 60 Hz (vblank takes the lock the GPU model holds for a whole command list, a
         // tenth of a second) and the DSP audio frames (160 samples at 32 728.5 Hz, which the DSP's own lock keeps independent of the GPU). One
@@ -105,20 +106,20 @@ Hle::Hle(Env& env, Config cfg) : env_(env), cfg_(std::move(cfg)) {
         using clock = std::chrono::steady_clock;
         auto run_clock = [this](std::chrono::nanoseconds period, std::chrono::nanoseconds max_behind, void (Hle::*tick)()) {
             std::unique_lock<std::mutex> lk(stop_mu_);
-            auto next = clock::now() + period;
+            auto next = clock::now() + std::chrono::nanoseconds(int64_t(double(period.count()) / clock_speed_));
             while (!stop_) {
                 if (stop_cv_.wait_until(lk, next, [this] { return stop_; })) break;
                 lk.unlock();
                 (this->*tick)();
                 lk.lock();
-                next += period;
+                next += std::chrono::nanoseconds(int64_t(double(period.count()) / clock_speed_));
                 // a clock that fell further behind than `max_behind` (the host did not schedule it) goes on from now
                 if (clock::now() - next > max_behind) next = clock::now();
             }
         };
-        const double speed = cfg_.clock_speed > 0 ? cfg_.clock_speed : 1.0;
-        const auto kVblank = std::chrono::nanoseconds(int64_t(16666667 / speed));
-        const auto kAudio = std::chrono::nanoseconds(int64_t(double(uint64_t(dsp::kFrameTicks) * 1000000000ull / 268111856ull) / speed));
+        // the periods of the console; run_clock divides them by the current speed at every tick
+        const auto kVblank = std::chrono::nanoseconds(16666667);
+        const auto kAudio = std::chrono::nanoseconds(int64_t(double(uint64_t(dsp::kFrameTicks) * 1000000000ull / 268111856ull)));
         frame_thread_ = std::thread(run_clock, kVblank, std::chrono::nanoseconds::max(), &Hle::vblank);
         audio_thread_ = std::thread(run_clock, kAudio, 8 * kAudio, &Hle::audio_frame);
     }

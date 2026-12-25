@@ -220,6 +220,14 @@ void test_control_lines() {
     CHECK(c.ref.deref && c.ref.addr == 0x4f5578 && c.ref.offset == 0x3dc && c.value == 649 && c.timeout == 9000 && c.timeout_frames && c.quit_on_timeout);
     CHECK(parse_control_line("waitmem 0x08550020 0x62 30", 0, 0, c, err) && !c.ref.deref && c.ref.addr == 0x08550020 && c.value == 0x62 && !c.timeout_frames && !c.quit_on_timeout);
     CHECK(!parse_control_line("waitmem 0x1 2", 0, 0, c, err) && !parse_control_line("waitmem 0x1 2 3f later", 0, 0, c, err) && !parse_control_line("waitmem zz 2 3f", 0, 0, c, err));
+    // clear: the played script's keys and stick are gone at once (a battle loop ends with the battle)
+    CHECK(parse_control_line("clear", 0, 0, c, err) && c.kind == ControlCommand::Kind::Clear && !parse_control_line("clear now", 0, 0, c, err));
+    InputScript loop;
+    CHECK(loop.parse("press A 0f 10f every 20f until 100f\nstick 0 -156 0f 500f\n", err) && loop.at(0, 5).buttons && loop.at(0, 5).circle_y != 0);
+    loop.clear();
+    CHECK(loop.empty() && !loop.at(0, 5).buttons && loop.at(0, 5).circle_y == 0);
+    CHECK(parse_control_line("speed 2.5", 0, 0, c, err) && c.kind == ControlCommand::Kind::Speed && c.speed == 2.5);
+    CHECK(!parse_control_line("speed", 0, 0, c, err) && !parse_control_line("speed 0", 0, 0, c, err) && !parse_control_line("speed 17", 0, 0, c, err) && !parse_control_line("speed 3f", 0, 0, c, err));
     CHECK(parse_control_line("watch *0x4f5578+0x3dc", 0, 0, c, err) && c.kind == ControlCommand::Kind::Watch && c.ref.deref && c.ref.offset == 0x3dc);
     CHECK(!parse_control_line("watch", 0, 0, c, err) && !parse_control_line("watch 0x10 0x20", 0, 0, c, err));
     CHECK(parse_control_line("peek *0x4f5578+0x3dc 2", 0, 0, c, err) && c.kind == ControlCommand::Kind::Peek && c.ref.deref && c.ref.offset == 0x3dc && c.count == 2);
