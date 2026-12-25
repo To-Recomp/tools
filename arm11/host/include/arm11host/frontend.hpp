@@ -23,6 +23,8 @@ public:
     void add_stick(int x, int y, double at, double duration, bool frames = false) { events_.push_back({Kind::Stick, at, duration, 0, x, y, frames}); }
     void add_touch(int x, int y, double at, double duration, bool frames = false) { events_.push_back({Kind::Touch, at, duration, 0, x, y, frames}); }
     bool empty() const { return events_.empty(); }
+    // Drops every event, started or not: the keys and the stick are released at once (control `clear`).
+    void clear() { events_.clear(); }
     // Adds the lines of a script (the text of a `--script` file). One event per line, the same words as the command line options:
     //   press KEY AT DURATION            stick X Y AT DURATION            touch X Y AT DURATION
     // each optionally followed by `every PERIOD until END`: the event repeats at AT, AT + PERIOD, ... while the start is not after END.
@@ -105,8 +107,9 @@ struct ControlCommand {
     // the word `ref`; Poke: write the word `value` at `addr`; Dump: write `count` guest bytes from `addr` to `file`;
     // Wait: hold the control file for `timeout` (frames when `timeout_frames`), inputs already started go on; WaitMem: hold it until the word `ref` equals
     // `value`, for at most `timeout` (a timeout is logged, and with `quit_on_timeout` ends the run with exit status 4);
+    // Clear: drop every scripted input still to come or being held (a battle loop that ended with the battle);
     // Watch: from now on log every change of the word `ref` with the frame it happened at (a milestone log: the map index of a title)
-    enum class Kind { None, Input, Shot, Stats, Quit, Play, Peek, Poke, Dump, Wait, WaitMem, Watch } kind = Kind::None;
+    enum class Kind { None, Input, Shot, Stats, Quit, Play, Peek, Poke, Dump, Wait, WaitMem, Watch, Clear } kind = Kind::None;
     uint32_t addr = 0, value = 0, count = 0;
     WordRef ref;
     double timeout = 0;
