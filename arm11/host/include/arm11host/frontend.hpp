@@ -3,6 +3,7 @@
 // controller model that turns keys and sticks into one `ctrhle::Input`. A window (SDL) only translates its events into calls on these.
 #pragma once
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -81,15 +82,35 @@ private:
     uint16_t touch_x_ = 0, touch_y_ = 0;
 };
 
+// A guest word named in a control line: `ADDR` is the word at ADDR, `*ADDR+OFF` the word at (the word stored at ADDR) + OFF (a global holding a pointer
+// to an object, then a field of it); numbers are decimal or 0x hex, `+OFF` is optional.
+struct WordRef {
+    uint32_t addr = 0, offset = 0;
+    bool deref = false;
+};
+bool parse_word_ref(const std::string& text, WordRef& ref);
+// Reads the word `ref` names through `read(address, word)` (false when an address is unmapped).
+bool read_word_ref(const WordRef& ref, const std::function<bool(uint32_t, uint32_t&)>& read, uint32_t& value);
+// Waits until the word `ref` names equals `value`, calling `poll()` between reads (it sleeps a little); `elapsed()` is the time spent, in the unit of
+// `timeout` (frames or seconds). True when the word matched, false when `timeout` passed first (an unreadable word counts as not matching).
+bool wait_for_word(const WordRef& ref, uint32_t value, double timeout, const std::function<bool(uint32_t, uint32_t&)>& read, const std::function<double()>& elapsed,
+                   const std::function<void()>& poll);
+
 // One line of `--control FILE`, the live input of a run: a file the run reads as it grows (`echo "press A 0.3" >> FILE`), so a person or a script can
 // drive the title and look at the result before choosing the next step. Lines: `press KEY DURATION`, `stick X Y DURATION`, `touch X Y DURATION` (held
 // from now, plus a short lead so that the run sees the key go down; DURATION may be frames, `27f`) and `shot FILE` (a window screenshot of the next frame, with `--window`).
 // `#` comments and blank lines are ignored.
 struct ControlCommand {
-    // Stats: log the GPU and service summaries now; Quit: end the run as the window's close button does; Play: a script file; Peek: log `count` guest words from `addr`;
-    // Poke: write the word `value` at `addr`; Dump: write `count` guest bytes from `addr` to `file`
-    enum class Kind { None, Input, Shot, Stats, Quit, Play, Peek, Poke, Dump } kind = Kind::None;
+    // Stats: log the GPU and service summaries now; Quit: end the run as the window's close button does; Play: a script file; Peek: log `count` guest words from
+    // the word `ref`; Poke: write the word `value` at `addr`; Dump: write `count` guest bytes from `addr` to `file`;
+    // Wait: hold the control file for `timeout` (frames when `timeout_frames`), inputs already started go on; WaitMem: hold it until the word `ref` equals
+    // `value`, for at most `timeout` (a timeout is logged, and with `quit_on_timeout` ends the run with exit status 4);
+    // Watch: from now on log every change of the word `ref` with the frame it happened at (a milestone log: the map index of a title)
+    enum class Kind { None, Input, Shot, Stats, Quit, Play, Peek, Poke, Dump, Wait, WaitMem, Watch } kind = Kind::None;
     uint32_t addr = 0, value = 0, count = 0;
+    WordRef ref;
+    double timeout = 0;
+    bool timeout_frames = false, quit_on_timeout = false;
     std::string script_text;  // Input: the line as an `InputScript::parse` line with its start time
     std::string file;         // Shot: where to write the PNG; Play: the script to start now
 };

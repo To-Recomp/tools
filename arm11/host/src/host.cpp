@@ -43,7 +43,7 @@ void usage() {
         "  --timeout S  stop the process after S seconds (exit status 124)\n"
         "  --screenshot N FILE  N seconds after the start write both LCD framebuffers as FILE-top.png and FILE-bottom.png (repeatable)\n"
         "  --press KEY AT DURATION  hold a key (A B X Y L R ZL ZR START SELECT UP DOWN LEFT RIGHT) from AT seconds for DURATION seconds (repeatable)\n"
-        "  --control FILE  live input: lines appended to FILE while the run goes (`press KEY DURATION`, `stick X Y DURATION`, `touch X Y DURATION` from now, `shot FILE` a window screenshot of the next frame); for driving a title by hand\n"
+        "  --control FILE  live input: lines appended to FILE while the run goes (`press KEY DURATION`, `stick X Y DURATION`, `touch X Y DURATION` from now, `shot FILE` a window screenshot of the next frame, `play FILE` a relative script in frames); `wait 600f` and `watch ADDR|*ADDR+OFF` logs each change of a guest word with its frame; `waitmem ADDR|*ADDR+OFF VALUE TIMEOUT [quit]` hold the file until the time or the guest word is reached (a milestone wait: with `quit` a timeout ends the run with status 4); for driving a title by hand or by a flow\n"
         "  --script FILE  input script: lines `press KEY AT DURATION`, `stick X Y AT DURATION`, `touch X Y AT DURATION`, each optionally `every PERIOD until END`; times in seconds or frames (300f = the title's 300th GX display transfer); `#` comments (repeatable, merged with the options above)\n"
         "  --stick X Y AT DURATION  hold the circle pad at X Y (-156..156, y up) from AT seconds for DURATION seconds (repeatable)\n"
         "  --touch X Y AT DURATION  touch the bottom screen at pixel X Y (0..319, 0..239) from AT seconds for DURATION seconds (repeatable)\n"
@@ -52,6 +52,7 @@ void usage() {
         "  --dump-aac FILE      append the ADTS data of every AAC decode request on the DSP binary pipe to FILE (debugging aid)\n"
         "  --audio              play the DSP's final mix through the default audio device (SDL3; implied by --window, --mute turns it off)\n"
         "  --mute               no audio device, even with --window\n"
+        "  --speed X            run the display and audio clocks X times faster than the console (up to 16; a fast-forward for scripted test runs, frame-timed scripts replay the same, audio is out of pace: use --mute)\n"
         "  --gpu-draws AT N     AT seconds after the start log the next N GPU draws in detail (target, viewport, state, first vertices; debugging aid; repeatable)\n"
         "  --trap-invalid AT N  from AT seconds on log the next N invalid VFP operations (a NaN made from numbers: 0/0, 0*inf, inf-inf, sqrt(-x)) with the thread, operands and guest call chain (debugging aid)\n"
         "  --gpu auto|software|gl  the GPU backend: auto (default: gl when there is a --window and an OpenGL 3.3 context can be made, else software; logged once), software (the reference model) or gl (OpenGL 3.3 core through SDL3: the PICA200 on the host GPU, see ADR 0006; with --window it draws into the window, else into a hidden one; no context is an error)\n"
@@ -79,7 +80,7 @@ int run(int argc, char** argv, const arm11rt::Program& program) {
         std::string file;
     };
     std::vector<Dump> dumps;
-    double timeout = 0;
+    double timeout = 0, speed = 1.0;
     std::vector<std::pair<double, std::string>> shots;
     struct Peek {
         uint32_t addr, words, offset;
@@ -162,6 +163,12 @@ int run(int argc, char** argv, const arm11rt::Program& program) {
             aac_dump_path = argv[++i];
         } else if (a == "--audio") {
             want_audio = true;
+        } else if (a == "--speed" && i + 1 < argc) {
+            speed = std::atof(argv[++i]);
+            if (!(speed > 0 && speed <= 16)) {
+                std::fprintf(stderr, "3ds-run: --speed takes a factor above 0 and up to 16\n");
+                return 2;
+            }
         } else if (a == "--mute") {
             mute = true;
         } else if (a == "--window") {
@@ -290,6 +297,7 @@ int run(int argc, char** argv, const arm11rt::Program& program) {
 #endif
     opt.lenient = lenient;
     opt.parallel = parallel;
+    opt.speed = speed;
     opt.save_dir = save_dir;
     opt.trace_ipc = trace_ipc;
     static Kernel kernel(sys, exe, program, source, opt);
@@ -378,7 +386,7 @@ int run(int argc, char** argv, const arm11rt::Program& program) {
     static std::mutex ctl_mu;
     static InputScript ctl_script;
     static std::deque<std::string> ctl_shots;
-    static std::atomic<bool> quit_requested{false};
+    static std::atomic<bool> quit_requested{false}, wait_failed{false};
     if (!control_path.empty()) {
         const auto t0 = std::chrono::steady_clock::now();
         const auto now = [t0] { return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(); };
@@ -391,6 +399,48 @@ int run(int argc, char** argv, const arm11rt::Program& program) {
                     std::string cerr;
                     if (!parse_control_line(line, now(), kernel.display_transfers(), cmd, cerr)) {
                         std::fprintf(stderr, "3ds-run: --control: %s: %s\n", line.c_str(), cerr.c_str());
+                        continue;
+                    }
+                    // waits hold this reader only (not ctl_mu: the inputs already started keep playing)
+                    if (cmd.kind == ControlCommand::Kind::Wait || cmd.kind == ControlCommand::Kind::WaitMem) {
+                        const bool frames = cmd.timeout_frames;
+                        const uint64_t f0 = kernel.display_transfers();
+                        const double s0 = now();
+                        const auto elapsed = [&] { return frames ? double(kernel.display_transfers() - f0) : now() - s0; };
+                        const auto poll = [] { std::this_thread::sleep_for(std::chrono::milliseconds(5)); };
+                        if (cmd.kind == ControlCommand::Kind::Wait) {
+                            while (elapsed() < cmd.timeout) poll();
+                            continue;
+                        }
+                        const auto read = [](uint32_t a, uint32_t& v) { return kernel.read_word(a, v); };
+                        if (wait_for_word(cmd.ref, cmd.value, cmd.timeout, read, elapsed, poll)) {
+                            std::fprintf(stderr, "3ds-run: control: waitmem %s reached after %.0f %s (frame %llu)\n", line.c_str(), elapsed(), frames ? "frames" : "s",
+                                         (unsigned long long)kernel.display_transfers());
+                        } else {
+                            uint32_t v = 0;
+                            const bool have = read_word_ref(cmd.ref, read, v);
+                            std::fprintf(stderr, "3ds-run: control: waitmem TIMEOUT after %.0f %s (frame %llu): %s (the word is %s0x%08x)\n", elapsed(), frames ? "frames" : "s",
+                                         (unsigned long long)kernel.display_transfers(), line.c_str(), have ? "" : "unreadable, last ", have ? v : 0u);
+                            if (cmd.quit_on_timeout) wait_failed = true, quit_requested = true;
+                        }
+                        continue;
+                    }
+                    if (cmd.kind == ControlCommand::Kind::Watch) {
+                        std::thread([ref = cmd.ref] {
+                            uint32_t last = 0;
+                            bool have = false;
+                            const auto read = [](uint32_t a, uint32_t& v) { return kernel.read_word(a, v); };
+                            for (;;) {
+                                uint32_t v = 0;
+                                if (read_word_ref(ref, read, v) && (!have || v != last)) {
+                                    char name[48];
+                                    std::snprintf(name, sizeof name, ref.deref ? "*0x%x+0x%x" : "0x%x", ref.addr, ref.offset);
+                                    std::fprintf(stderr, "3ds-run: watch %s: %s0x%08x at frame %llu\n", name, have ? "" : "first ", v, (unsigned long long)kernel.display_transfers());
+                                    last = v, have = true;
+                                }
+                                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                            }
+                        }).detach();
                         continue;
                     }
                     std::lock_guard<std::mutex> g(ctl_mu);
@@ -409,7 +459,7 @@ int run(int argc, char** argv, const arm11rt::Program& program) {
                             std::fprintf(stderr, "3ds-run: --control: play %s: %s\n", cmd.file.c_str(), cerr.c_str());
                         else std::fprintf(stderr, "3ds-run: control: play %s from frame %llu\n", cmd.file.c_str(), (unsigned long long)(kernel.display_transfers() + 3));
                     }
-                    else if (cmd.kind == ControlCommand::Kind::Peek) kernel.peek(cmd.addr, cmd.count);
+                    else if (cmd.kind == ControlCommand::Kind::Peek) kernel.peek(cmd.ref.addr, cmd.count, cmd.ref.deref, cmd.ref.offset);
                     else if (cmd.kind == ControlCommand::Kind::Poke) kernel.poke(cmd.addr, cmd.value);
                     else if (cmd.kind == ControlCommand::Kind::Dump) kernel.dump(cmd.addr, cmd.count, cmd.file);
                     else if (cmd.kind == ControlCommand::Kind::Stats) kernel.log_service_summary();
@@ -546,6 +596,7 @@ int run(int argc, char** argv, const arm11rt::Program& program) {
     } else {
         code = kernel.wait(timeout);
     }
+    if (wait_failed) code = 4;  // a `waitmem .. quit` timed out
     if (wav) wav->finish();
     for (const Dump& d : dumps) kernel.dump(d.addr, d.len, d.file);
     kernel.log_service_summary();

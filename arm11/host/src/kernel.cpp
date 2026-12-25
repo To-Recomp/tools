@@ -49,6 +49,7 @@ Kernel::Kernel(rt::System& sys, const arm11::Executable& exe, const rt::Program&
     cfg.title.save_data_size = exe.exheader.save_data_size;
     cfg.title.save_dir = opt.save_dir;
     cfg.vblank_thread = opt.frame_thread;
+    cfg.clock_speed = opt.speed;
     serialize_ = !opt.parallel;
     cfg.trace = sys.trace;
     cfg.trace_ipc = opt.trace_ipc;

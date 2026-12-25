@@ -195,7 +195,7 @@ void test_control_lines() {
     CHECK(parse_control_line("stats", 0, 0, c, err) && c.kind == ControlCommand::Kind::Stats);
     CHECK(parse_control_line("quit", 0, 0, c, err) && c.kind == ControlCommand::Kind::Quit);
     CHECK(!parse_control_line("quit now", 0, 0, c, err));
-    CHECK(parse_control_line("peek 0x08000000 4", 0, 0, c, err) && c.kind == ControlCommand::Kind::Peek && c.addr == 0x08000000 && c.count == 4);
+    CHECK(parse_control_line("peek 0x08000000 4", 0, 0, c, err) && c.kind == ControlCommand::Kind::Peek && c.ref.addr == 0x08000000 && c.count == 4);
     CHECK(parse_control_line("poke 0x0830a0c4 0xdeadbeef # flag", 0, 0, c, err) && c.kind == ControlCommand::Kind::Poke && c.addr == 0x0830a0c4 && c.value == 0xdeadbeef);
     CHECK(parse_control_line("dump 0x08000000 4096 /tmp/m.bin", 0, 0, c, err) && c.kind == ControlCommand::Kind::Dump && c.count == 4096 && c.file == "/tmp/m.bin");
     CHECK(!parse_control_line("poke 0x08000000", 0, 0, c, err) && !parse_control_line("poke zz 1", 0, 0, c, err) && !parse_control_line("dump 0 16", 0, 0, c, err));
@@ -212,6 +212,19 @@ void test_control_lines() {
     CHECK(moved.at(0, 1000).touching && !moved.at(0, 1009).touching);
     CHECK(!shift_script_frames("press A 1.5 0.3\n", 0, shifted, err) && err.find("frames") != std::string::npos);
     CHECK(!shift_script_frames("wave 1f 2f\n", 0, shifted, err) && err.find("not a script line") != std::string::npos);
+    // waits: a frame count, a guest word reached through a pointer, a timeout that can end the run
+    CHECK(parse_control_line("wait 600f", 0, 0, c, err) && c.kind == ControlCommand::Kind::Wait && c.timeout == 600 && c.timeout_frames);
+    CHECK(parse_control_line("wait 2.5", 0, 0, c, err) && c.timeout == 2.5 && !c.timeout_frames);
+    CHECK(!parse_control_line("wait", 0, 0, c, err) && !parse_control_line("wait soon", 0, 0, c, err) && !parse_control_line("wait -3f", 0, 0, c, err));
+    CHECK(parse_control_line("waitmem *0x4f5578+0x3dc 649 9000f quit  # Tataroo", 0, 0, c, err) && c.kind == ControlCommand::Kind::WaitMem);
+    CHECK(c.ref.deref && c.ref.addr == 0x4f5578 && c.ref.offset == 0x3dc && c.value == 649 && c.timeout == 9000 && c.timeout_frames && c.quit_on_timeout);
+    CHECK(parse_control_line("waitmem 0x08550020 0x62 30", 0, 0, c, err) && !c.ref.deref && c.ref.addr == 0x08550020 && c.value == 0x62 && !c.timeout_frames && !c.quit_on_timeout);
+    CHECK(!parse_control_line("waitmem 0x1 2", 0, 0, c, err) && !parse_control_line("waitmem 0x1 2 3f later", 0, 0, c, err) && !parse_control_line("waitmem zz 2 3f", 0, 0, c, err));
+    CHECK(parse_control_line("watch *0x4f5578+0x3dc", 0, 0, c, err) && c.kind == ControlCommand::Kind::Watch && c.ref.deref && c.ref.offset == 0x3dc);
+    CHECK(!parse_control_line("watch", 0, 0, c, err) && !parse_control_line("watch 0x10 0x20", 0, 0, c, err));
+    CHECK(parse_control_line("peek *0x4f5578+0x3dc 2", 0, 0, c, err) && c.kind == ControlCommand::Kind::Peek && c.ref.deref && c.ref.offset == 0x3dc && c.count == 2);
+    CHECK(parse_control_line("peek 0x08000000 4", 0, 0, c, err) && !c.ref.deref && c.ref.addr == 0x08000000);
+    CHECK(!parse_control_line("peek *0x10+ 2", 0, 0, c, err) && !parse_control_line("peek 0x10", 0, 0, c, err));
     // refusals say what is wrong and keep nothing
     CHECK(!parse_control_line("press A", 0, 0, c, err) && err.find("press KEY DURATION") != std::string::npos);
     CHECK(!parse_control_line("press NOPE 1", 0, 0, c, err));
@@ -219,6 +232,39 @@ void test_control_lines() {
     CHECK(!parse_control_line("shot", 0, 0, c, err));
     CHECK(!parse_control_line("jump 1", 0, 0, c, err) && err.find("unknown command") != std::string::npos);
     CHECK(!parse_control_line("press A 1 extra", 0, 0, c, err));
+}
+
+void test_word_waits() {
+    // a guest with the state pointer at 0x1000 (-> object at 0x2000) whose field +0x10 changes as time goes on
+    uint32_t field = 7;
+    const auto read = [&](uint32_t a, uint32_t& v) {
+        if (a == 0x1000) return v = 0x2000, true;
+        if (a == 0x2010) return v = field, true;
+        return false;
+    };
+    WordRef ref;
+    CHECK(parse_word_ref("*0x1000+0x10", ref) && ref.deref && ref.addr == 0x1000 && ref.offset == 0x10);
+    CHECK(parse_word_ref("0x2010", ref) && !ref.deref);
+    CHECK(parse_word_ref("*4096", ref) && ref.deref && ref.offset == 0 && ref.addr == 4096);
+    CHECK(!parse_word_ref("", ref) && !parse_word_ref("*", ref) && !parse_word_ref("0x2010+4", ref) && !parse_word_ref("*0x10+x", ref) && !parse_word_ref("*0x10+4z", ref));
+    uint32_t v = 0;
+    parse_word_ref("*0x1000+0x10", ref);
+    CHECK(read_word_ref(ref, read, v) && v == 7);
+    parse_word_ref("*0x1004+0x10", ref);
+    CHECK(!read_word_ref(ref, read, v));  // the pointer's own address is unmapped
+    // the word reaches its value after 3 polls: the wait returns true before the timeout
+    parse_word_ref("*0x1000+0x10", ref);
+    double t = 0;
+    CHECK(wait_for_word(ref, 9, 100, read, [&] { return t; }, [&] { if (++t == 3) field = 9; }) && t == 3);
+    // it never does: false once the timeout has passed, and not before
+    t = 0;
+    CHECK(!wait_for_word(ref, 5, 10, read, [&] { return t; }, [&] { t++; }) && t == 10);
+    // an unreadable word never matches, a match at once needs no poll
+    parse_word_ref("0x9999", ref);
+    t = 0;
+    CHECK(!wait_for_word(ref, 0, 4, read, [&] { return t; }, [&] { t++; }) && t == 4);
+    parse_word_ref("0x2010", ref);
+    CHECK(wait_for_word(ref, 9, 0, read, [&] { return t; }, [&] { t = 1e9; }) && t == 4);
 }
 
 void test_gpu_plan() {
@@ -252,6 +298,7 @@ int main() {
     test_gpu_plan();
     test_parse_when();
     test_control_lines();
+    test_word_waits();
     test_script();
     test_script_text();
     test_layout();

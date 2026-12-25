@@ -126,6 +126,7 @@ struct Options {
     std::string save_dir;      // host directory of the save-data archive; empty: no save data
     std::string trace_ipc;     // log the requests of the services whose name starts with this (ctrhle::Config::trace_ipc)
     bool parallel = false;     // run guest threads truly in parallel instead of one at a time on the application core (see Baton)
+    double speed = 1.0;        // ctrhle::Config::clock_speed
     bool frame_thread = true;  // the 60 Hz display interrupt thread of gsp::Gpu
     ctrhle::pica::BackendFactoryFn gpu_shadow;     // see ctrhle::Config::gpu_shadow
     std::string gpu_shadow_dir;
@@ -151,6 +152,8 @@ public:
     void peek(uint32_t addr, uint32_t words, bool deref = false, uint32_t offset = 0);
     // Writes the word `value` at guest `addr` (control `poke`: a debugging aid, e.g. to set a story flag); false when the address is not mapped writable.
     bool poke(uint32_t addr, uint32_t value);
+    // Reads the guest word at `addr`; false when it is not mapped (control `waitmem`).
+    bool read_word(uint32_t addr, uint32_t& value) { return sys_.mem.read(addr, &value, 4); }
     // Writes `len` guest bytes from `addr` to `file` (unmapped pages as zeros); false when the file cannot be written.
     bool dump(uint32_t addr, uint32_t len, const std::string& file);
     // The LCD as the title last handed it over (screen 0 top, 1 bottom); false before the first framebuffer.

@@ -180,6 +180,7 @@ struct Config {
     Title title;
     bool trace = false;         // log every request and reply (words of the command buffer)
     std::string trace_ipc;      // like `trace` for the requests of the services whose name starts with this text (e.g. "fs:USER"), nothing else
+    double clock_speed = 1.0;   // the display and DSP clocks run this many times faster than the console (a fast-forward for tests; guest tick counters stay in real time)
     bool vblank_thread = true;  // a 60 Hz host thread raises the display interrupts (tests call Hle::vblank() themselves)
     pica::BackendFactoryFn gpu_backend;  // the GPU backend below the register file (gpu_backend.hpp); empty: the software model
     pica::BackendFactoryFn gpu_shadow;   // with a factory: a second GPU model runs beside the first on the same commands and is compared with it (pica_shadow.hpp)
