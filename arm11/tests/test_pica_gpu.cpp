@@ -330,14 +330,14 @@ struct Scene {
         cl(w, 0x25E, {0});
     }
     // geometry shader stage: `mode` 0 point, 1 variable primitive, 2 fixed primitive; the unit takes two attributes per vertex (position, colour)
-    void geometry(uint32_t mode, uint32_t misc0, const std::vector<uint32_t>& prog) {
+    void geometry(uint32_t mode, uint32_t misc0, const std::vector<uint32_t>& prog, uint32_t inputs = 2) {
         cl(w, 0x244, {1});
         cl(w, 0x229, {2u | (mode == 1 ? 1u << 31 : 0)});
         cl(w, 0x24A, {1});
         cl(w, 0x251, {1});
         cl(w, 0x252, {misc0});
         cl(w, 0x25E, {3u << 8});
-        cl(w, 0x289, {1u | 8u << 24});
+        cl(w, 0x289, {(inputs - 1) | 8u << 24});
         cl(w, 0x28A, {0});
         cl(w, 0x28B, {0x10});
         cl(w, 0x28D, {3});
@@ -396,6 +396,26 @@ void test_gs_point_quad() {
     CHECK((f1 == 256 && f2 == 0) || (f1 == 0 && f2 == 256));
 }
 
+void test_gs_point_narrow_input() {
+    // A geometry shader that reads only the position (input of 1 attribute) behind a vertex shader that outputs position and colour (2): each vertex
+    // is one run with its first attribute, the colour comes from a uniform. The draw used to be refused as "not a multiple".
+    auto s = std::make_unique<Scene>(std::vector<std::array<float, 8>>{red_at(-0.5f, -0.5f), red_at(0.5f, 0.5f)});
+    s->geometry(0, 0,
+                {setemit(0, false), fmt1(OP_ADD, 0, 0x20, 0, 0), mov(1, 0x24), emit_op, setemit(1, false), fmt1(OP_ADD, 0, 0x21, 0, 0), mov(1, 0x24), emit_op,
+                 setemit(2, true), fmt1(OP_ADD, 0, 0x22, 0, 0), mov(1, 0x24), emit_op, end_op},
+                1);
+    uniform(s->w, 0x280, 0, -0.25f, -0.25f, 0, 0);
+    uniform(s->w, 0x280, 1, 0.25f, -0.25f, 0, 0);
+    uniform(s->w, 0x280, 2, -0.25f, 0.25f, 0, 0);
+    uniform(s->w, 0x280, 4, 0, 1, 0, 1);
+    s->draw(2);
+    CHECK_EQ(s->g.stats().geometry_runs, uint64_t(2));
+    CHECK_EQ(s->g.stats().triangles, uint64_t(2));
+    CHECK(s->g.stats().unsupported.empty());
+    CHECK(s->px(2, 2).g == 255 && s->px(2, 2).r == 0 && s->px(10, 10).g == 255 && s->px(10, 10).r == 0);  // green from the uniform, not the vertices' red
+    CHECK(s->px(5, 5).a == 0 && s->coverage() == 12);
+}
+
 void test_gs_fixed_primitive() {
     // three vertices per invocation arrive in the float uniforms from start index 0, two registers each (position, colour); the program passes
     // them on: the picture equals the plain triangle draw
@@ -447,6 +467,44 @@ void test_output_mask_compaction() {
     s.draw(3);
     CHECK_EQ(s.coverage(), 256);
     CHECK(s.px(8, 8).r == 255 && s.px(8, 8).g == 0);
+}
+
+void test_gs_unit_mirrors_constants() {
+    // one binary for both stages: with VSH_COM_MODE bit 0 clear and the geometry stage off, the vertex unit's float, integer and boolean constants and its output
+    // mask are also the geometry unit's; with the stage on (GEOSTAGE_CONFIG = 2) or the unit's own configuration (bit 0 set) they are not
+    Scene s({red_at(0, 0)});
+    s.w.clear();
+    auto upload_consts = [&](float x, uint32_t mask, uint32_t b, uint32_t i0) {
+        uniform(s.w, 0x2B0, 3, x, x + 1, x + 2, x + 3);
+        cl(s.w, 0x2B0, {b});
+        cl(s.w, 0x2B1, {i0});
+        cl(s.w, 0x2BD, {mask});
+    };
+    auto run = [&] {
+        s.w.push_back(0);
+        s.w.push_back(0);
+        s.m.write(ADDR_LIST, s.w.data(), uint32_t(s.w.size() * 4));
+        s.g.process_command_list(ADDR_LIST, uint32_t(s.w.size() * 4));
+        s.w.clear();
+    };
+    cl(s.w, 0x244, {0});
+    cl(s.w, 0x229, {0});
+    upload_consts(1, 0x5, 0x2A, 0x04030201);
+    run();
+    CHECK(s.g.geometry_shader().f[3][0] == 1.0f && s.g.geometry_shader().f[3][3] == 4.0f);
+    CHECK_EQ(s.g.geometry_shader().b, uint16_t(0x2A));
+    CHECK_EQ(s.g.geometry_shader().i[0][2], uint8_t(3));
+    CHECK_EQ(s.g.reg(0x28D), 0x5u);
+    cl(s.w, 0x229, {2});  // the geometry stage on: later vertex unit writes stay in the vertex unit
+    upload_consts(10, 0x7, 0x15, 0x08070605);
+    run();
+    CHECK(s.g.vertex_shader().f[3][0] == 10.0f && s.g.geometry_shader().f[3][0] == 1.0f);
+    CHECK(s.g.geometry_shader().b == 0x2A && s.g.geometry_shader().i[0][2] == 3 && s.g.reg(0x28D) == 0x5u);
+    cl(s.w, 0x229, {0});
+    cl(s.w, 0x244, {1});  // the geometry unit's own configuration
+    upload_consts(20, 0x3, 0x11, 0x0C0B0A09);
+    run();
+    CHECK(s.g.vertex_shader().f[3][0] == 20.0f && s.g.geometry_shader().f[3][0] == 1.0f && s.g.reg(0x28D) == 0x5u);
 }
 
 void test_gs_unit_sharing() {
@@ -740,9 +798,11 @@ int main() {
     test_fog_table();
     test_triangle(128);
     test_gs_point_quad();
+    test_gs_point_narrow_input();
     test_gs_fixed_primitive();
     test_gs_variable_primitive();
     test_gs_unit_sharing();
+    test_gs_unit_mirrors_constants();
     test_output_mask_compaction();
     test_texture_filter();
     test_texture_mipmaps();
