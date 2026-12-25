@@ -116,8 +116,9 @@ Hle::Hle(Env& env, Config cfg) : env_(env), cfg_(std::move(cfg)) {
                 if (clock::now() - next > max_behind) next = clock::now();
             }
         };
-        constexpr auto kVblank = std::chrono::nanoseconds(16666667);
-        constexpr auto kAudio = std::chrono::nanoseconds(uint64_t(dsp::kFrameTicks) * 1000000000ull / 268111856ull);
+        const double speed = cfg_.clock_speed > 0 ? cfg_.clock_speed : 1.0;
+        const auto kVblank = std::chrono::nanoseconds(int64_t(16666667 / speed));
+        const auto kAudio = std::chrono::nanoseconds(int64_t(double(uint64_t(dsp::kFrameTicks) * 1000000000ull / 268111856ull) / speed));
         frame_thread_ = std::thread(run_clock, kVblank, std::chrono::nanoseconds::max(), &Hle::vblank);
         audio_thread_ = std::thread(run_clock, kAudio, 8 * kAudio, &Hle::audio_frame);
     }

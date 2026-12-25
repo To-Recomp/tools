@@ -29,6 +29,43 @@ ctrhle::Input InputScript::at(double seconds, uint64_t frames) const {
     return in;
 }
 
+bool parse_word_ref(const std::string& text, WordRef& ref) {
+    const bool deref = !text.empty() && text[0] == '*';
+    const char* s = text.c_str() + (deref ? 1 : 0);
+    char* end = nullptr;
+    const unsigned long long a = std::strtoull(s, &end, 0);
+    if (end == s || a > 0xffffffffull) return false;
+    unsigned long long off = 0;
+    if (deref && *end == '+') {
+        const char* o = end + 1;
+        off = std::strtoull(o, &end, 0);
+        if (end == o || off > 0xffffffffull) return false;
+    }
+    if (*end) return false;
+    ref = WordRef{uint32_t(a), uint32_t(off), deref};
+    return true;
+}
+
+bool read_word_ref(const WordRef& ref, const std::function<bool(uint32_t, uint32_t&)>& read, uint32_t& value) {
+    uint32_t addr = ref.addr;
+    if (ref.deref) {
+        uint32_t p = 0;
+        if (!read(addr, p)) return false;
+        addr = p + ref.offset;
+    }
+    return read(addr, value);
+}
+
+bool wait_for_word(const WordRef& ref, uint32_t value, double timeout, const std::function<bool(uint32_t, uint32_t&)>& read, const std::function<double()>& elapsed,
+                   const std::function<void()>& poll) {
+    for (;;) {
+        uint32_t v = 0;
+        if (read_word_ref(ref, read, v) && v == value) return true;
+        if (elapsed() >= timeout) return false;
+        poll();
+    }
+}
+
 bool parse_when(const std::string& w, double& value, bool& frames) {
     frames = !w.empty() && w.back() == 'f';
     const std::string digits = frames ? w.substr(0, w.size() - 1) : w;
@@ -207,15 +244,55 @@ bool parse_control_line(const std::string& line_in, double now, uint64_t now_fra
         cmd.file = a;
         return true;
     }
-    if (verb == "peek" || verb == "poke" || verb == "dump") {
-        const char* usage = verb == "peek" ? "peek ADDR WORDS" : verb == "poke" ? "poke ADDR VALUE" : "dump ADDR BYTES FILE";
-        auto number = [](const std::string& t, uint32_t& v) {
-            char* end = nullptr;
-            const unsigned long long n = std::strtoull(t.c_str(), &end, 0);
-            if (t.empty() || *end || n > 0xffffffffull) return false;
-            v = uint32_t(n);
-            return true;
-        };
+    auto number = [](const std::string& t, uint32_t& v) {
+        char* end = nullptr;
+        const unsigned long long n = std::strtoull(t.c_str(), &end, 0);
+        if (t.empty() || *end || n > 0xffffffffull) return false;
+        v = uint32_t(n);
+        return true;
+    };
+    if (verb == "wait") {
+        if (!(in >> a) || (in >> extra) || !parse_when(a, cmd.timeout, cmd.timeout_frames) || cmd.timeout < 0) {
+            error = "wait DURATION (seconds, or frames: 600f)";
+            return false;
+        }
+        cmd.kind = ControlCommand::Kind::Wait;
+        return true;
+    }
+    if (verb == "waitmem") {
+        const char* usage = "waitmem ADDR|*ADDR+OFF VALUE TIMEOUT [quit]";
+        if (!(in >> a >> b >> c) || !parse_word_ref(a, cmd.ref) || !number(b, cmd.value) || !parse_when(c, cmd.timeout, cmd.timeout_frames) || cmd.timeout < 0) {
+            error = usage;
+            return false;
+        }
+        if (in >> extra) {
+            if (extra != "quit" || (in >> extra)) {
+                error = usage;
+                return false;
+            }
+            cmd.quit_on_timeout = true;
+        }
+        cmd.kind = ControlCommand::Kind::WaitMem;
+        return true;
+    }
+    if (verb == "watch") {
+        if (!(in >> a) || (in >> extra) || !parse_word_ref(a, cmd.ref)) {
+            error = "watch ADDR|*ADDR+OFF";
+            return false;
+        }
+        cmd.kind = ControlCommand::Kind::Watch;
+        return true;
+    }
+    if (verb == "peek") {
+        if (!(in >> a >> b) || (in >> extra) || !parse_word_ref(a, cmd.ref) || !number(b, cmd.count)) {
+            error = "peek ADDR|*ADDR+OFF WORDS";
+            return false;
+        }
+        cmd.kind = ControlCommand::Kind::Peek;
+        return true;
+    }
+    if (verb == "poke" || verb == "dump") {
+        const char* usage = verb == "poke" ? "poke ADDR VALUE" : "dump ADDR BYTES FILE";
         if (!(in >> a >> b) || !number(a, cmd.addr)) {
             error = usage;
             return false;
@@ -229,11 +306,11 @@ bool parse_control_line(const std::string& line_in, double now, uint64_t now_fra
             cmd.kind = ControlCommand::Kind::Dump;
             return true;
         }
-        if ((in >> extra) || !number(b, verb == "peek" ? cmd.count : cmd.value)) {
+        if ((in >> extra) || !number(b, cmd.value)) {
             error = usage;
             return false;
         }
-        cmd.kind = verb == "peek" ? ControlCommand::Kind::Peek : ControlCommand::Kind::Poke;
+        cmd.kind = ControlCommand::Kind::Poke;
         return true;
     }
     if (verb == "stats" || verb == "quit") {
@@ -257,7 +334,7 @@ bool parse_control_line(const std::string& line_in, double now, uint64_t now_fra
         }
         cmd.script_text = verb + " " + a + " " + b + " " + start(c) + " " + c;
     } else {
-        error = "unknown command '" + verb + "' (press, stick, touch, shot, play, peek, poke, dump, stats, quit)";
+        error = "unknown command '" + verb + "' (press, stick, touch, shot, play, wait, waitmem, watch, peek, poke, dump, stats, quit)";
         return false;
     }
     // the same checks as a script line: key names, numbers
