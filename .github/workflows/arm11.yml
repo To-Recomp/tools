@@ -1,9 +1,8 @@
 name: arm11
 on:
   push:
-    paths: ['arm11/**', '.github/workflows/arm11.yml']
-  pull_request:
-    paths: ['arm11/**', '.github/workflows/arm11.yml']
+    tags: ["v*"]
+  workflow_dispatch:
 jobs:
   build-and-test:
     runs-on: ubuntu-latest
