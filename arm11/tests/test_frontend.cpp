@@ -226,6 +226,8 @@ void test_control_lines() {
     CHECK(loop.parse("press A 0f 10f every 20f until 100f\nstick 0 -156 0f 500f\n", err) && loop.at(0, 5).buttons && loop.at(0, 5).circle_y != 0);
     loop.clear();
     CHECK(loop.empty() && !loop.at(0, 5).buttons && loop.at(0, 5).circle_y == 0);
+    CHECK(parse_control_line("speed 2.5", 0, 0, c, err) && c.kind == ControlCommand::Kind::Speed && c.speed == 2.5);
+    CHECK(!parse_control_line("speed", 0, 0, c, err) && !parse_control_line("speed 0", 0, 0, c, err) && !parse_control_line("speed 17", 0, 0, c, err) && !parse_control_line("speed 3f", 0, 0, c, err));
     CHECK(parse_control_line("watch *0x4f5578+0x3dc", 0, 0, c, err) && c.kind == ControlCommand::Kind::Watch && c.ref.deref && c.ref.offset == 0x3dc);
     CHECK(!parse_control_line("watch", 0, 0, c, err) && !parse_control_line("watch 0x10 0x20", 0, 0, c, err));
     CHECK(parse_control_line("peek *0x4f5578+0x3dc 2", 0, 0, c, err) && c.kind == ControlCommand::Kind::Peek && c.ref.deref && c.ref.offset == 0x3dc && c.count == 2);

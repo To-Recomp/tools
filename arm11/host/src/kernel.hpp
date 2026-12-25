@@ -172,6 +172,7 @@ public:
     }
     const char* gpu_backend_name() const { return hle_->gpu_backend_name(); }
     uint64_t display_transfers() const { return hle_->display_transfers(); }
+    void set_speed(double speed) { hle_->set_clock_speed(speed); }
 
 private:
     arm11rt::System& sys_;

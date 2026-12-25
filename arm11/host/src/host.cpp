@@ -43,7 +43,7 @@ void usage() {
         "  --timeout S  stop the process after S seconds (exit status 124)\n"
         "  --screenshot N FILE  N seconds after the start write both LCD framebuffers as FILE-top.png and FILE-bottom.png (repeatable)\n"
         "  --press KEY AT DURATION  hold a key (A B X Y L R ZL ZR START SELECT UP DOWN LEFT RIGHT) from AT seconds for DURATION seconds (repeatable)\n"
-        "  --control FILE  (repeatable: one reader per file) live input: lines appended to FILE while the run goes (`press KEY DURATION`, `stick X Y DURATION`, `touch X Y DURATION` from now, `shot FILE` a window screenshot of the next frame, `play FILE` a relative script in frames, `clear` drops the inputs still to come); `wait 600f` and `watch ADDR|*ADDR+OFF` logs each change of a guest word with its frame; `waitmem ADDR|*ADDR+OFF VALUE TIMEOUT [quit]` hold the file until the time or the guest word is reached (a milestone wait: with `quit` a timeout ends the run with status 4); for driving a title by hand or by a flow\n"
+        "  --control FILE  (repeatable: one reader per file) live input: lines appended to FILE while the run goes (`press KEY DURATION`, `stick X Y DURATION`, `touch X Y DURATION` from now, `shot FILE` a window screenshot of the next frame, `play FILE` a relative script in frames, `clear` drops the inputs still to come, `speed X` changes the clock speed of --speed); `wait 600f` and `watch ADDR|*ADDR+OFF` logs each change of a guest word with its frame; `waitmem ADDR|*ADDR+OFF VALUE TIMEOUT [quit]` hold the file until the time or the guest word is reached (a milestone wait: with `quit` a timeout ends the run with status 4); for driving a title by hand or by a flow\n"
         "  --script FILE  input script: lines `press KEY AT DURATION`, `stick X Y AT DURATION`, `touch X Y AT DURATION`, each optionally `every PERIOD until END`; times in seconds or frames (300f = the title's 300th GX display transfer); `#` comments (repeatable, merged with the options above)\n"
         "  --stick X Y AT DURATION  hold the circle pad at X Y (-156..156, y up) from AT seconds for DURATION seconds (repeatable)\n"
         "  --touch X Y AT DURATION  touch the bottom screen at pixel X Y (0..319, 0..239) from AT seconds for DURATION seconds (repeatable)\n"
@@ -461,6 +461,7 @@ int run(int argc, char** argv, const arm11rt::Program& program) {
                         else std::fprintf(stderr, "3ds-run: control: play %s from frame %llu\n", cmd.file.c_str(), (unsigned long long)(kernel.display_transfers() + 3));
                     }
                     else if (cmd.kind == ControlCommand::Kind::Clear) ctl_script = InputScript();
+                    else if (cmd.kind == ControlCommand::Kind::Speed) kernel.set_speed(cmd.speed), std::fprintf(stderr, "3ds-run: control: speed %g\n", cmd.speed);
                     else if (cmd.kind == ControlCommand::Kind::Peek) kernel.peek(cmd.ref.addr, cmd.count, cmd.ref.deref, cmd.ref.offset);
                     else if (cmd.kind == ControlCommand::Kind::Poke) kernel.poke(cmd.addr, cmd.value);
                     else if (cmd.kind == ControlCommand::Kind::Dump) kernel.dump(cmd.addr, cmd.count, cmd.file);

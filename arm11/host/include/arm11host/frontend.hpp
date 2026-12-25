@@ -107,10 +107,12 @@ struct ControlCommand {
     // the word `ref`; Poke: write the word `value` at `addr`; Dump: write `count` guest bytes from `addr` to `file`;
     // Wait: hold the control file for `timeout` (frames when `timeout_frames`), inputs already started go on; WaitMem: hold it until the word `ref` equals
     // `value`, for at most `timeout` (a timeout is logged, and with `quit_on_timeout` ends the run with exit status 4);
+    // Speed: the display and DSP clocks run `speed` times the console's from now on (`--speed` sets the start value; 1 to measure a frame rate);
     // Clear: drop every scripted input still to come or being held (a battle loop that ended with the battle);
     // Watch: from now on log every change of the word `ref` with the frame it happened at (a milestone log: the map index of a title)
-    enum class Kind { None, Input, Shot, Stats, Quit, Play, Peek, Poke, Dump, Wait, WaitMem, Watch, Clear } kind = Kind::None;
+    enum class Kind { None, Input, Shot, Stats, Quit, Play, Peek, Poke, Dump, Wait, WaitMem, Watch, Clear, Speed } kind = Kind::None;
     uint32_t addr = 0, value = 0, count = 0;
+    double speed = 1;
     WordRef ref;
     double timeout = 0;
     bool timeout_frames = false, quit_on_timeout = false;
