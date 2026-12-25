@@ -220,6 +220,49 @@ void test_control_lines() {
     CHECK(c.ref.deref && c.ref.addr == 0x4f5578 && c.ref.offset == 0x3dc && c.value == 649 && c.timeout == 9000 && c.timeout_frames && c.quit_on_timeout);
     CHECK(parse_control_line("waitmem 0x08550020 0x62 30", 0, 0, c, err) && !c.ref.deref && c.ref.addr == 0x08550020 && c.value == 0x62 && !c.timeout_frames && !c.quit_on_timeout);
     CHECK(!parse_control_line("waitmem 0x1 2", 0, 0, c, err) && !parse_control_line("waitmem 0x1 2 3f later", 0, 0, c, err) && !parse_control_line("waitmem zz 2 3f", 0, 0, c, err));
+    // gate: a script played while words hold: equal and different conditions, at least one, each a word reference
+    CHECK(parse_control_line("gate walk.txt *0x4f5578+0x3dc==0x139 0x2000!=1  # field, menu closed", 0, 0, c, err) && c.kind == ControlCommand::Kind::Gate && c.file == "walk.txt" && c.gate.size() == 2);
+    CHECK(c.gate[0].ref.deref && c.gate[0].ref.offset == 0x3dc && c.gate[0].value == 0x139 && c.gate[0].op == GateCond::Op::Eq && !c.gate[1].ref.deref && c.gate[1].value == 1 && c.gate[1].op == GateCond::Op::Ne);
+    CHECK(!parse_control_line("gate walk.txt", 0, 0, c, err) && !parse_control_line("gate", 0, 0, c, err) && !parse_control_line("gate f.txt 0x10=3", 0, 0, c, err) && !parse_control_line("gate f.txt 0x10<fx", 0, 0, c, err) && !parse_control_line("gate f.txt 0x10==x", 0, 0, c, err) && !parse_control_line("gate f.txt ==3", 0, 0, c, err));
+    // a gated script: its clock stands still (and nothing is held) while closed, runs from where it stopped when open again
+    InputScript walk;
+    CHECK(walk.parse("press A 10f 5f\nstick 0 -156 20f 30f\n", err));
+    GatedScript gs(walk, 1000);
+    CHECK(!gs.step(1005, false).buttons);                         // closed: the clock stays at 0
+    CHECK(gs.step(1015, true).buttons && !gs.step(1020, true).buttons);  // open: local 10 (A held), local 15 (A released)
+    CHECK(gs.step(1030, true).circle_y != 0);                     // local 25: the stick
+    CHECK(gs.step(1035, false).circle_y == 0);                    // closed in the middle of the stick: released, the clock stops at 25
+    CHECK(gs.step(1050, true).circle_y != 0);                     // open again: local 40, still inside the 20..50 stick
+    CHECK(gs.step(1060, true).circle_y == 0);                     // local 50: the script is over
+    std::function<bool(uint32_t, uint32_t&)> mem = [](uint32_t a, uint32_t& w) { return a == 0x10 ? (w = 7, true) : false; };
+    c = ControlCommand{};
+    CHECK(parse_control_line("gate f.txt 0x10==7 0x10!=3", 0, 0, c, err) && gate_open(c.gate, mem));
+    CHECK(parse_control_line("gate f.txt 0x10==7 0x10==8", 0, 0, c, err) && !gate_open(c.gate, mem));
+    CHECK(parse_control_line("gate f.txt 0x20==0", 0, 0, c, err) && !gate_open(c.gate, mem));  // unreadable: closed
+    // orderings: unsigned integers, and floats (a position) with a negative bound; the word 0xC0A00000 is -5.0f, 0x40A00000 is 5.0f
+    std::function<bool(uint32_t, uint32_t&)> fl = [](uint32_t a, uint32_t& w) { return a == 0x10 ? (w = 0xC0A00000u, true) : a == 0x14 ? (w = 0x40A00000u, true) : false; };
+    CHECK(parse_control_line("gate f.txt 0x10>f-6.5 0x10<f-4 0x14>f0 0x14<f5.5", 0, 0, c, err) && c.gate.size() == 4 && gate_open(c.gate, fl));
+    CHECK(parse_control_line("gate f.txt 0x10<f-5.5", 0, 0, c, err) && !gate_open(c.gate, fl));
+    CHECK(parse_control_line("gate f.txt 0x10>0x7fffffff 0x14<0x7fffffff", 0, 0, c, err) && gate_open(c.gate, fl));  // as integers the negative float is the larger
+    // steer: the line, and the pad that walks toward a point through the camera's matrix
+    CHECK(parse_control_line("steer *0x4fcf7c+0xd8 *0x4fcf7c+0xe0 1200.5 -300 40 1800f 1 0 0 -1 quit", 0, 0, c, err) && c.kind == ControlCommand::Kind::Steer && c.ref.deref && c.ref.offset == 0xd8 && c.ref2.offset == 0xe0);
+    CHECK(c.tx == 1200.5f && c.tz == -300 && c.radius == 40 && c.timeout == 1800 && c.timeout_frames && c.pad[3] == -1 && c.pad[0] == 1 && c.quit_on_timeout);
+    CHECK(!parse_control_line("steer 0x1 0x2 3 4 5 600f 1 0 0", 0, 0, c, err) && !parse_control_line("steer 0x1 0x2 3 4 -5 600f 1 0 0 1", 0, 0, c, err) && !parse_control_line("steer 0x1 0x2 x 4 5 600f 1 0 0 1", 0, 0, c, err));
+    CHECK(parse_control_line("steer 0x1 0x2 3 4 5 600f 1 0 0 1 *0x4f5578+0x3dc==0x139 quit", 0, 0, c, err) && c.gate.size() == 1 && c.gate[0].value == 0x139 && c.quit_on_timeout);
+    CHECK(parse_control_line("steer 0x1 0x2 3 4 5 600f 1 0 0 1 0x10==1 while 0x50b3dc==3 0x4d0a1c==0", 0, 0, c, err) && c.gate.size() == 1 && c.hold.size() == 2 && c.hold[1].value == 0);
+    CHECK(!parse_control_line("steer 0x1 0x2 3 4 5 600f 1 0 0 1 later", 0, 0, c, err));
+    int px = 0, py = 0;
+    const float id[4] = {1, 0, 0, 1}, flip[4] = {1, 0, 0, -1}, turn[4] = {0, 1, -1, 0};
+    steer_pad(0, 0, 100, 0, id, px, py);
+    CHECK(px == 156 && py == 0);                    // the identity: +x is the pad's right, +z its up
+    steer_pad(0, 0, 0, 100, flip, px, py);
+    CHECK(px == 0 && py == -156);                   // a camera that looks the other way: +z is the pad's down
+    steer_pad(0, 0, 0, 100, turn, px, py);
+    CHECK(px == 156 && py == 0);                    // a quarter turn: +z is the pad's right
+    steer_pad(0, 0, 100, 100, id, px, py);
+    CHECK(px == 110 && py == 110);                  // diagonals keep the full deflection
+    steer_pad(5, 5, 5, 5, id, px, py);
+    CHECK(px == 0 && py == 0);                      // there already
     // clear: the played script's keys and stick are gone at once (a battle loop ends with the battle)
     CHECK(parse_control_line("clear", 0, 0, c, err) && c.kind == ControlCommand::Kind::Clear && !parse_control_line("clear now", 0, 0, c, err));
     InputScript loop;
