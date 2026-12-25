@@ -83,6 +83,17 @@ if(TARGET SDL3::SDL3)
   target_include_directories(test_window PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../host/include)
   add_test(NAME arm11_window COMMAND test_window)
   set_tests_properties(arm11_window PROPERTIES ENVIRONMENT "SDL_VIDEODRIVER=dummy;SDL_AUDIODRIVER=dummy")
+  # The window on a real X server (Xvfb, Xephyr or a nested Xwayland started by the script) with real key and mouse events; skipped without one.
+  if(UNIX AND NOT APPLE)
+    add_executable(test_window_real test_window_real.cpp)
+    target_link_libraries(test_window_real PRIVATE arm11_testlib ctrhle arm11host SDL3::SDL3)
+    target_include_directories(test_window_real PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../host/include)
+    add_test(NAME arm11_window_real COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/window_real.sh $<TARGET_FILE:test_window_real>)
+    set_tests_properties(arm11_window_real PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 90)
+    # A virtual controller made through /dev/uinput that SDL opens (skipped without access to it).
+    add_test(NAME arm11_window_pad COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/window_pad.sh $<TARGET_FILE:test_window_real>)
+    set_tests_properties(arm11_window_pad PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
+  endif()
 endif()
 
 # The audio outputs: the WAV writer and (SDL3) the audio stream on the dummy driver.

@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // The audio outputs: the WAV writer (header, data, a file that is cut short stays valid) and, with SDL3, the audio stream on the dummy driver.
+#include <chrono>
+#include <thread>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -74,6 +76,21 @@ void test_sdl() {
     CHECK(a->queued_bytes() <= 13091 + 640);
     CHECK(a->queued_bytes() > 0);
     CHECK(a->dropped_frames() > 0 || a->queued_bytes() >= 100 * 640 - 640 * 2);
+    CHECK_EQ(a->pushed_frames(), 100u * 160);
+
+    // a device that takes the sound at rate: 0.6 s pushed in real time is mostly consumed 0.7 s after the start (the dummy driver paces itself like a device)
+    auto b = SdlAudio::create(err, 1000);
+    CHECK(b != nullptr);
+    if (!b) return;
+    const auto t0 = std::chrono::steady_clock::now();
+    for (int i = 0; i < 120; i++) {
+        b->push(frame.data(), 160);
+        std::this_thread::sleep_until(t0 + std::chrono::microseconds(int64_t(i + 1) * 160 * 1000000 / kAudioRate));
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    const double consumed_s = double(b->consumed_frames()) / kAudioRate;
+    CHECK(consumed_s > 0.3 && consumed_s <= 0.6 + 1e-9);
+    CHECK(b->stats().find("consumed by the device") != std::string::npos);
 }
 #endif
 

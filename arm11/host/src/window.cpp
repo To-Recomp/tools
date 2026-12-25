@@ -7,13 +7,55 @@
 
 #include <algorithm>
 #include <cmath>
+#include <chrono>
+#include <condition_variable>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <map>
+#include <mutex>
+#include <thread>
 #include <vector>
 
 namespace arm11host {
 
 namespace {
+
+// SDL's X11 driver waits for the MapNotify of a new window with no limit. A desktop whose window manager never maps X windows (observed: KWin's
+// rootless Xwayland session that stopped mapping them) leaves SDL_CreateWindow blocked for ever with no message. This ends such a run with the
+// reason and the way out; the other drivers never take long enough to notice it.
+class MapWatchdog {
+public:
+    explicit MapWatchdog(int seconds) {
+        const char* drv = SDL_GetCurrentVideoDriver();
+        if (!drv || std::strcmp(drv, "x11") != 0) return;
+        thread_ = std::thread([this, seconds] {
+            std::unique_lock<std::mutex> lock(m_);
+            if (cv_.wait_for(lock, std::chrono::seconds(seconds), [this] { return done_; })) return;
+            std::fprintf(stderr,
+                         "3ds-run: the X11 window was not mapped within %d s: the window manager of this X server does not map new windows. "
+                         "Use another video driver (SDL_VIDEODRIVER=wayland, or unset it) or another DISPLAY.\n",
+                         seconds);
+            std::fflush(stderr);
+            std::_Exit(3);
+        });
+    }
+    ~MapWatchdog() {
+        if (!thread_.joinable()) return;
+        {
+            std::lock_guard<std::mutex> lock(m_);
+            done_ = true;
+        }
+        cv_.notify_one();
+        thread_.join();
+    }
+
+private:
+    std::mutex m_;
+    std::condition_variable cv_;
+    bool done_ = false;
+    std::thread thread_;
+};
 
 Control key_control(SDL_Scancode s, bool& known) {
     known = true;
@@ -155,7 +197,10 @@ std::unique_ptr<Window> Window::create(int scale, const std::string& title, std:
     Impl& i = *w->impl_;
     i.opengl = opengl;
     if (opengl) ctrhle::pica::gl_set_context_attributes();
-    i.window = SDL_CreateWindow(title.c_str(), 400 * scale, 480 * scale, SDL_WINDOW_RESIZABLE | (opengl ? SDL_WINDOW_OPENGL : 0));
+    {
+        MapWatchdog watchdog(20);
+        i.window = SDL_CreateWindow(title.c_str(), 400 * scale, 480 * scale, SDL_WINDOW_RESIZABLE | (opengl ? SDL_WINDOW_OPENGL : 0));
+    }
     if (!i.window) {
         err = std::string("SDL_CreateWindow: ") + SDL_GetError();
         return nullptr;

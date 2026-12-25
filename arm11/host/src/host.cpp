@@ -462,7 +462,12 @@ int run(int argc, char** argv, const arm11rt::Program& program) {
                     else if (cmd.kind == ControlCommand::Kind::Peek) kernel.peek(cmd.ref.addr, cmd.count, cmd.ref.deref, cmd.ref.offset);
                     else if (cmd.kind == ControlCommand::Kind::Poke) kernel.poke(cmd.addr, cmd.value);
                     else if (cmd.kind == ControlCommand::Kind::Dump) kernel.dump(cmd.addr, cmd.count, cmd.file);
-                    else if (cmd.kind == ControlCommand::Kind::Stats) kernel.log_service_summary();
+                    else if (cmd.kind == ControlCommand::Kind::Stats) {
+                        kernel.log_service_summary();
+#ifdef ARM11_HAVE_SDL
+                        if (speaker) std::fprintf(stderr, "3ds-run: %s\n", speaker->stats().c_str());
+#endif
+                    }
                     else if (cmd.kind == ControlCommand::Kind::Quit) quit_requested = true;
                 }
                 in.clear();
@@ -600,6 +605,9 @@ int run(int argc, char** argv, const arm11rt::Program& program) {
     if (wav) wav->finish();
     for (const Dump& d : dumps) kernel.dump(d.addr, d.len, d.file);
     kernel.log_service_summary();
+#ifdef ARM11_HAVE_SDL
+    if (speaker) std::fprintf(stderr, "3ds-run: %s\n", speaker->stats().c_str());
+#endif
     std::fflush(stdout);
     std::fflush(stderr);
     std::_Exit(code);  // other guest threads may be blocked in host waits: do not join them
