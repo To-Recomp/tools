@@ -443,8 +443,7 @@ int run(int argc, char** argv, const arm11rt::Program& program) {
                         bool arrived = false;
                         float x = 0, z = 0;
                         bool left = false;
-                        float anchor_x = 0, anchor_z = 0, side = 1;
-                        uint64_t anchor_at = 0, side_until = 0;
+                        Sidestep sidestep;
                         uint64_t paused = 0, last = kernel.display_transfers();  // frames spent held (a fight, a menu) do not count against the timeout
                         const auto spent = [&] { return frames ? double(kernel.display_transfers() - f0 - paused) : now() - s0; };
                         while (spent() < cmd.timeout) {
@@ -469,15 +468,9 @@ int run(int argc, char** argv, const arm11rt::Program& program) {
                                     arrived = true;
                                     break;
                                 }
-                                // a bush or a wall that holds the walker: after 90 frames with less than 15 units of progress, 60 frames aside (the world direction
-                                // turned 70 degrees, the other way each time), then on toward the point
-                                if (at - anchor_at >= 90 && std::hypot(x - anchor_x, z - anchor_z) < 15) side_until = at + 60, side = -side;
-                                if (at - anchor_at >= 90 || std::hypot(x - anchor_x, z - anchor_z) >= 15) anchor_x = x, anchor_z = z, anchor_at = at;
-                                float tx = cmd.tx, tz = cmd.tz;
-                                if (at < side_until) {
-                                    const float a = 1.2217f * side, c = std::cos(a), s = std::sin(a), dx = cmd.tx - x, dz = cmd.tz - z;
-                                    tx = x + dx * c - dz * s, tz = z + dx * s + dz * c;
-                                }
+                                sidestep.update(at, x, z);
+                                float tx = 0, tz = 0;
+                                sidestep.aim(at, x, z, cmd.tx, cmd.tz, tx, tz);
                                 int px = 0, py = 0;
                                 steer_pad(x, z, tx, tz, cmd.pad, px, py);
                                 ctrhle::Input in;

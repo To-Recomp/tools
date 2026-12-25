@@ -129,6 +129,15 @@ private:
 // right = m0 dx + m1 dz, pad up = m2 dx + m3 dz), at full deflection.
 void steer_pad(float x, float z, float tx, float tz, const float m[4], int& pad_x, int& pad_y);
 
+// The walker held by a bush or a wall: after 90 frames with less than 15 units of progress it walks 60 frames aside (the world direction toward the point turned
+// 70 degrees, the other way each time), then on toward the point. `update` once per frame with the frame count and the position, `aim` gives the point to steer to.
+struct Sidestep {
+    float anchor_x = 0, anchor_z = 0, side = 1;
+    uint64_t anchor_at = 0, side_until = 0;
+    void update(uint64_t at, float x, float z);
+    void aim(uint64_t at, float x, float z, float tx, float tz, float& out_x, float& out_z) const;
+};
+
 // One line of `--control FILE`, the live input of a run: a file the run reads as it grows (`echo "press A 0.3" >> FILE`), so a person or a script can
 // drive the title and look at the result before choosing the next step. Lines: `press KEY DURATION`, `stick X Y DURATION`, `touch X Y DURATION` (held
 // from now, plus a short lead so that the run sees the key go down; DURATION may be frames, `27f`) and `shot FILE` (a window screenshot of the next frame, with `--window`).

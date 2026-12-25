@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // The front end model without a window: scripted input over time, the two-screen layout and its touch mapping, the controller state.
+#include <cmath>
 #include "arm11host/frontend.hpp"
 #include "check.hpp"
 
@@ -263,6 +264,30 @@ void test_control_lines() {
     CHECK(px == 110 && py == 110);                  // diagonals keep the full deflection
     steer_pad(5, 5, 5, 5, id, px, py);
     CHECK(px == 0 && py == 0);                      // there already
+    // sidestep: moving on keeps the way to the point; 90 frames without 15 units turn the aim 70 degrees for 60 frames, the other way the next time
+    {
+        Sidestep sd;
+        float ax = 0, az = 0;
+        sd.update(0, 100, 0);
+        for (uint64_t f = 1; f <= 200; f += 10) sd.update(f, 100 + 20.0f * f, 0);  // 20 units a frame: never stuck
+        sd.aim(200, 4100, 0, 5000, 0, ax, az);
+        CHECK(ax == 5000 && az == 0);
+        Sidestep st;
+        st.update(0, 0, 0);
+        for (uint64_t f = 10; f < 90; f += 10) st.update(f, 2, 0);
+        st.aim(89, 2, 0, 100, 0, ax, az);
+        CHECK(ax == 100 && az == 0);                  // not yet
+        st.update(90, 3, 0);
+        st.aim(90, 3, 0, 103, 0, ax, az);
+        CHECK(std::fabs((ax - 3) - 100 * std::cos(1.2217f)) < 0.01f && std::fabs(az + 100 * std::sin(1.2217f)) < 0.01f);  // aside, -70 degrees
+        st.aim(149, 3, 0, 103, 0, ax, az);
+        CHECK(az < -90);
+        st.aim(150, 3, 0, 103, 0, ax, az);
+        CHECK(ax == 103 && az == 0);                  // 60 frames later: toward the point again
+        st.update(180, 3, 0);
+        st.aim(200, 3, 0, 103, 0, ax, az);
+        CHECK(az > 90);                               // stuck again: the other side
+    }
     // clear: the played script's keys and stick are gone at once (a battle loop ends with the battle)
     CHECK(parse_control_line("clear", 0, 0, c, err) && c.kind == ControlCommand::Kind::Clear && !parse_control_line("clear now", 0, 0, c, err));
     InputScript loop;

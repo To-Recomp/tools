@@ -92,6 +92,19 @@ void steer_pad(float x, float z, float tx, float tz, const float m[4], int& pad_
     pad_y = int(std::lround(ctrhle::kCirclePadMax * py / pn));
 }
 
+void Sidestep::update(uint64_t at, float x, float z) {
+    const bool moved = std::hypot(x - anchor_x, z - anchor_z) >= 15;
+    if (at - anchor_at >= 90 && !moved) side_until = at + 60, side = -side;
+    if (at - anchor_at >= 90 || moved) anchor_x = x, anchor_z = z, anchor_at = at;
+}
+
+void Sidestep::aim(uint64_t at, float x, float z, float tx, float tz, float& out_x, float& out_z) const {
+    out_x = tx, out_z = tz;
+    if (at >= side_until) return;
+    const float a = 1.2217f * side, c = std::cos(a), s = std::sin(a), dx = tx - x, dz = tz - z;
+    out_x = x + dx * c - dz * s, out_z = z + dx * s + dz * c;
+}
+
 bool parse_when(const std::string& w, double& value, bool& frames) {
     frames = !w.empty() && w.back() == 'f';
     const std::string digits = frames ? w.substr(0, w.size() - 1) : w;
