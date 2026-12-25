@@ -2,6 +2,7 @@
 // Where the DSP model's final mix goes: a WAV file (always available, for measuring) and an SDL3 audio stream (when built with SDL3).
 // Both take what `ctrhle::Hle::set_audio_sink` delivers: 160 interleaved stereo s16 pairs per audio frame at 32 728 Hz.
 #pragma once
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <memory>
@@ -38,6 +39,11 @@ public:
     void push(const int16_t* stereo, uint32_t frames);
     uint32_t queued_bytes() const;
     uint64_t dropped_frames() const { return dropped_; }
+    // What the device took: frames pushed, dropped (the stream was full), still queued, and so consumed by the device in the wall time since the first
+    // push ("audio: pushed .. consumed .. of .. s"). A device that takes sound at rate consumes about as many seconds as have passed.
+    std::string stats() const;
+    uint64_t pushed_frames() const { return pushed_; }
+    uint64_t consumed_frames() const;
     // "<SDL audio driver>, <device name>, <rate> Hz": what the sound goes to (printed at start, so a log says whether a device was really opened)
     std::string describe() const;
 
@@ -46,7 +52,8 @@ private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
     uint32_t max_queued_ms_ = 250;
-    uint64_t dropped_ = 0;
+    uint64_t dropped_ = 0, pushed_ = 0;
+    std::chrono::steady_clock::time_point first_push_{};
 };
 #endif
 

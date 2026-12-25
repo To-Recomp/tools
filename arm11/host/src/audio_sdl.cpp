@@ -2,6 +2,7 @@
 #include <SDL3/SDL.h>
 
 #include <algorithm>
+#include <cstdio>
 
 #include "arm11host/audio.hpp"
 
@@ -46,7 +47,24 @@ std::string SdlAudio::describe() const {
 
 uint32_t SdlAudio::queued_bytes() const { return uint32_t(std::max(0, SDL_GetAudioStreamQueued(impl_->stream))); }
 
+uint64_t SdlAudio::consumed_frames() const {
+    const uint64_t accepted = pushed_ - dropped_;
+    return accepted - std::min<uint64_t>(queued_bytes() / 4, accepted);
+}
+
+std::string SdlAudio::stats() const {
+    const double wall = pushed_ ? std::chrono::duration<double>(std::chrono::steady_clock::now() - first_push_).count() : 0.0;
+    const uint64_t queued = queued_bytes() / 4;
+    const uint64_t consumed = consumed_frames();
+    char buf[200];
+    std::snprintf(buf, sizeof buf, "audio: pushed %.1f s, dropped %.1f s, queued %.0f ms, consumed by the device %.1f s in %.1f s of run time",
+                  double(pushed_) / kAudioRate, double(dropped_) / kAudioRate, 1000.0 * double(queued) / kAudioRate, double(consumed) / kAudioRate, wall);
+    return buf;
+}
+
 void SdlAudio::push(const int16_t* stereo, uint32_t frames) {
+    if (!pushed_) first_push_ = std::chrono::steady_clock::now();
+    pushed_ += frames;
     const uint32_t limit = kAudioRate * 4 / 1000 * max_queued_ms_;
     if (queued_bytes() > limit) {
         dropped_ += frames;

@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // The window on a real video driver (an X server, nested or virtual): created and mapped, sized, drawn, and, with `--input`, driven by the real key
 // and mouse events another process sends (window_real.sh: xdotool). Prints what it saw; exit 0 only when everything expected happened.
-//   test_window_real DRIVER [--input]
+//   test_window_real DRIVER [--input | --pad]
+// `--pad`: waits for a game controller SDL really opened (window_pad.sh makes one with tests/devices/vpad.py through /dev/uinput) and for the buttons,
+// the D-pad, the stick and the triggers it sends to arrive as the 3DS input.
 // Without a display server the window cannot be created: skipped (exit code 77).
 #include <SDL3/SDL.h>
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 
@@ -17,7 +20,9 @@ using ctrhle::key_bit;
 int main(int argc, char** argv) {
     const char* driver = argc > 1 ? argv[1] : "x11";
     const bool want_input = argc > 2 && std::strcmp(argv[2], "--input") == 0;
+    const bool want_pad = argc > 2 && std::strcmp(argv[2], "--pad") == 0;
     SDL_SetHint(SDL_HINT_VIDEO_DRIVER, driver);
+    SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
     std::string err;
     auto w = Window::create(1, "window-real", err);
     if (!w) {
@@ -45,6 +50,31 @@ int main(int argc, char** argv) {
     CHECK(ww == 400.0f && wh == 480.0f);
     std::printf("size %gx%g\nSHOWN\n", ww, wh);
     std::fflush(stdout);
+    if (want_pad) {
+        int n = 0;
+        for (Uint64 t0 = SDL_GetTicks(); SDL_GetTicks() - t0 < 15000 && n == 0;) {
+            CHECK(w->pump());
+            SDL_free(SDL_GetGamepads(&n));
+            SDL_Delay(20);
+        }
+        std::printf("gamepads %d\nPAD\n", n);
+        std::fflush(stdout);
+        CHECK(n > 0);
+        const uint32_t want = key_bit("A") | key_bit("LEFT") | key_bit("START") | key_bit("ZL") | key_bit("R");
+        uint32_t seen = 0;
+        int max_x = 0, max_y = 0;
+        for (Uint64 t0 = SDL_GetTicks(); SDL_GetTicks() - t0 < 20000 && !((seen & want) == want && max_x >= 100 && max_y >= 100);) {
+            CHECK(w->pump());
+            const ctrhle::Input in = w->input();
+            seen |= in.buttons;
+            max_x = std::max<int>(max_x, in.circle_x), max_y = std::max<int>(max_y, in.circle_y);
+            SDL_Delay(1);
+        }
+        std::printf("seen %08x stick %d,%d\n", seen, max_x, max_y);
+        CHECK((seen & want) == want);
+        CHECK(max_x >= 100 && max_y >= 100);
+        return check_result();
+    }
     if (!want_input) return check_result();
 
     // wait for a real Start key (Return) and a touch on the bottom screen, sent from outside

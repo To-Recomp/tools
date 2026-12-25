@@ -90,6 +90,9 @@ if(TARGET SDL3::SDL3)
     target_include_directories(test_window_real PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../host/include)
     add_test(NAME arm11_window_real COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/window_real.sh $<TARGET_FILE:test_window_real>)
     set_tests_properties(arm11_window_real PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 90)
+    # A virtual controller made through /dev/uinput that SDL opens (skipped without access to it).
+    add_test(NAME arm11_window_pad COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/window_pad.sh $<TARGET_FILE:test_window_real>)
+    set_tests_properties(arm11_window_pad PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
   endif()
 endif()
 
