@@ -2,6 +2,7 @@
 #include "arm11host/host.hpp"
 
 #include <atomic>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -43,7 +44,7 @@ void usage() {
         "  --timeout S  stop the process after S seconds (exit status 124)\n"
         "  --screenshot N FILE  N seconds after the start write both LCD framebuffers as FILE-top.png and FILE-bottom.png (repeatable)\n"
         "  --press KEY AT DURATION  hold a key (A B X Y L R ZL ZR START SELECT UP DOWN LEFT RIGHT) from AT seconds for DURATION seconds (repeatable)\n"
-        "  --control FILE  (repeatable: one reader per file) live input: lines appended to FILE while the run goes (`press KEY DURATION`, `stick X Y DURATION`, `touch X Y DURATION` from now, `shot FILE` a window screenshot of the next frame, `play FILE` a relative script in frames, `clear` drops the inputs still to come, `speed X` changes the clock speed of --speed); `wait 600f` and `watch ADDR|*ADDR+OFF` logs each change of a guest word with its frame; `waitmem ADDR|*ADDR+OFF VALUE TIMEOUT [quit]` hold the file until the time or the guest word is reached (a milestone wait: with `quit` a timeout ends the run with status 4); for driving a title by hand or by a flow\n"
+        "  --control FILE  (repeatable: one reader per file) live input: lines appended to FILE while the run goes (`press KEY DURATION`, `stick X Y DURATION`, `touch X Y DURATION` from now, `shot FILE` a window screenshot of the next frame, `play FILE` a relative script in frames, `clear` drops the inputs still to come, `speed X` changes the clock speed of --speed); `wait 600f` and `watch ADDR|*ADDR+OFF` logs each change of a guest word with its frame; `gate FILE WORD==VALUE ...` plays a frame script only while the conditions hold, `steer XWORD ZWORD TX TZ RADIUS TIMEOUT M0 M1 M2 M3 [quit] [WORD==VALUE ...]` walks the pad toward a point; `waitmem ADDR|*ADDR+OFF VALUE TIMEOUT [quit]` hold the file until the time or the guest word is reached (a milestone wait: with `quit` a timeout ends the run with status 4); for driving a title by hand or by a flow\n"
         "  --script FILE  input script: lines `press KEY AT DURATION`, `stick X Y AT DURATION`, `touch X Y AT DURATION`, each optionally `every PERIOD until END`; times in seconds or frames (300f = the title's 300th GX display transfer); `#` comments (repeatable, merged with the options above)\n"
         "  --stick X Y AT DURATION  hold the circle pad at X Y (-156..156, y up) from AT seconds for DURATION seconds (repeatable)\n"
         "  --touch X Y AT DURATION  touch the bottom screen at pixel X Y (0..319, 0..239) from AT seconds for DURATION seconds (repeatable)\n"
@@ -386,6 +387,14 @@ int run(int argc, char** argv, const arm11rt::Program& program) {
     static std::mutex ctl_mu;
     static InputScript ctl_script;
     static std::deque<std::string> ctl_shots;
+    // gates: scripts whose clock (frames) runs only while their conditions hold; each one is a source of the mixer
+    struct Gate {
+        GatedScript script;
+        std::vector<GateCond> conds;
+        int source = 0;
+    };
+    static std::vector<Gate> gates;
+    static int gate_sources = 0;
     static std::atomic<bool> quit_requested{false}, wait_failed{false};
     if (!control_paths.empty()) {
         const auto t0 = std::chrono::steady_clock::now();
@@ -426,6 +435,57 @@ int run(int argc, char** argv, const arm11rt::Program& program) {
                         }
                         continue;
                     }
+                    if (cmd.kind == ControlCommand::Kind::Steer) {
+                        const bool frames = cmd.timeout_frames;
+                        const uint64_t f0 = kernel.display_transfers();
+                        const double s0 = now();
+                        const auto read = [](uint32_t a, uint32_t& v) { return kernel.read_word(a, v); };
+                        bool arrived = false;
+                        float x = 0, z = 0;
+                        bool left = false;
+                        Sidestep sidestep;
+                        uint64_t paused = 0, last = kernel.display_transfers();  // frames spent held (a fight, a menu) do not count against the timeout
+                        const auto spent = [&] { return frames ? double(kernel.display_transfers() - f0 - paused) : now() - s0; };
+                        while (spent() < cmd.timeout) {
+                            if (!gate_open(cmd.gate, read)) {  // the place of this waypoint is gone
+                                left = true;
+                                break;
+                            }
+                            const uint64_t at = kernel.display_transfers();
+                            if (!gate_open(cmd.hold, read)) {
+                                if (frames) paused += at - last;
+                                last = at;
+                                mixer.set(8, ctrhle::Input());
+                                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                                continue;
+                            }
+                            last = at;
+                            uint32_t wx = 0, wz = 0;
+                            if (read_word_ref(cmd.ref, read, wx) && read_word_ref(cmd.ref2, read, wz)) {
+                                std::memcpy(&x, &wx, 4);
+                                std::memcpy(&z, &wz, 4);
+                                if (std::hypot(cmd.tx - x, cmd.tz - z) <= cmd.radius) {
+                                    arrived = true;
+                                    break;
+                                }
+                                sidestep.update(at, x, z);
+                                float tx = 0, tz = 0;
+                                sidestep.aim(at, x, z, cmd.tx, cmd.tz, tx, tz);
+                                int px = 0, py = 0;
+                                steer_pad(x, z, tx, tz, cmd.pad, px, py);
+                                ctrhle::Input in;
+                                in.circle_x = int16_t(px), in.circle_y = int16_t(py);
+                                mixer.set(8, in);
+                            }
+                            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                        }
+                        mixer.set(8, ctrhle::Input());
+                        if (left) continue;  // skipped without a word: a route whose map has changed passes its lines at once
+                        std::fprintf(stderr, "3ds-run: control: %s %s at (%.1f, %.1f) after %.0f %s (frame %llu): %s\n", arrived ? "steer arrived" : "steer TIMEOUT", arrived ? "" : "still",
+                                     x, z, spent(), frames ? "frames" : "s", (unsigned long long)kernel.display_transfers(), line.c_str());
+                        if (!arrived && cmd.quit_on_timeout) wait_failed = true, quit_requested = true;
+                        continue;
+                    }
                     if (cmd.kind == ControlCommand::Kind::Watch) {
                         std::thread([ref = cmd.ref] {
                             uint32_t last = 0;
@@ -460,7 +520,25 @@ int run(int argc, char** argv, const arm11rt::Program& program) {
                             std::fprintf(stderr, "3ds-run: --control: play %s: %s\n", cmd.file.c_str(), cerr.c_str());
                         else std::fprintf(stderr, "3ds-run: control: play %s from frame %llu\n", cmd.file.c_str(), (unsigned long long)(kernel.display_transfers() + 3));
                     }
-                    else if (cmd.kind == ControlCommand::Kind::Clear) ctl_script = InputScript();
+                    else if (cmd.kind == ControlCommand::Kind::Gate) {
+                        std::ifstream f(cmd.file);
+                        std::stringstream body;
+                        body << f.rdbuf();
+                        std::string unshifted;
+                        InputScript parsed;
+                        if (!f) std::fprintf(stderr, "3ds-run: --control: cannot read %s\n", cmd.file.c_str());
+                        else if (!shift_script_frames(body.str(), 0, unshifted, cerr) || !parsed.parse(unshifted, cerr))
+                            std::fprintf(stderr, "3ds-run: --control: gate %s: %s\n", cmd.file.c_str(), cerr.c_str());
+                        else {
+                            gates.push_back({GatedScript(std::move(parsed), kernel.display_transfers()), cmd.gate, 16 + gate_sources++});
+                            std::fprintf(stderr, "3ds-run: control: gate %s (%zu conditions) from frame %llu\n", cmd.file.c_str(), cmd.gate.size(), (unsigned long long)kernel.display_transfers());
+                        }
+                    }
+                    else if (cmd.kind == ControlCommand::Kind::Clear) {
+                        ctl_script = InputScript();
+                        for (const Gate& g : gates) mixer.set(g.source, ctrhle::Input());
+                        gates.clear();
+                    }
                     else if (cmd.kind == ControlCommand::Kind::Speed) kernel.set_speed(cmd.speed), std::fprintf(stderr, "3ds-run: control: speed %g\n", cmd.speed);
                     else if (cmd.kind == ControlCommand::Kind::Peek) kernel.peek(cmd.ref.addr, cmd.count, cmd.ref.deref, cmd.ref.offset);
                     else if (cmd.kind == ControlCommand::Kind::Poke) kernel.poke(cmd.addr, cmd.value);
@@ -483,8 +561,11 @@ int run(int argc, char** argv, const arm11rt::Program& program) {
                 const double t = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
                 ctrhle::Input cur;
                 {
-                    std::lock_guard<std::mutex> g(ctl_mu);
-                    cur = ctl_script.at(t, kernel.display_transfers());
+                    std::lock_guard<std::mutex> lock(ctl_mu);
+                    const uint64_t frames = kernel.display_transfers();
+                    cur = ctl_script.at(t, frames);
+                    for (Gate& g : gates)
+                        mixer.set(g.source, g.script.step(frames, gate_open(g.conds, [](uint32_t a, uint32_t& w) { return kernel.read_word(a, w); })));
                 }
                 if (cur != last) mixer.set(2, cur);
                 last = cur;

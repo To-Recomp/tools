@@ -98,6 +98,46 @@ bool read_word_ref(const WordRef& ref, const std::function<bool(uint32_t, uint32
 bool wait_for_word(const WordRef& ref, uint32_t value, double timeout, const std::function<bool(uint32_t, uint32_t&)>& read, const std::function<double()>& elapsed,
                    const std::function<void()>& poll);
 
+// One condition of a `gate`: the guest word `ref` against a number. `Lt`/`Gt` compare it as an unsigned integer, `FLt`/`FGt` as an IEEE float
+// (a position of the field) against `fvalue`.
+struct GateCond {
+    enum class Op { Eq, Ne, Lt, Gt, FLt, FGt } op = Op::Eq;
+    WordRef ref;
+    uint32_t value = 0;
+    float fvalue = 0;
+};
+
+// True when every condition holds (an unreadable word counts as not holding).
+bool gate_open(const std::vector<GateCond>& conds, const std::function<bool(uint32_t, uint32_t&)>& read);
+// A script on a clock that runs only while its gate is open: `step(frames, open)` is called with the frame count now; while `open` the script's own
+// frame clock (from 0) advances by the frames since the last call, otherwise it stands still and nothing is held.
+class GatedScript {
+public:
+    GatedScript(InputScript script, uint64_t now_frames) : script_(std::move(script)), last_(now_frames) {}
+    ctrhle::Input step(uint64_t frames, bool open) {
+        if (open) local_ += frames - last_;
+        last_ = frames;
+        return open ? script_.at(0, local_) : ctrhle::Input();
+    }
+
+private:
+    InputScript script_;
+    uint64_t local_ = 0, last_;
+};
+
+// The circle pad (x right, y up, -156..156) that walks from (`x`, `z`) toward (`tx`, `tz`): the direction there, turned by the matrix `m` (row major: pad
+// right = m0 dx + m1 dz, pad up = m2 dx + m3 dz), at full deflection.
+void steer_pad(float x, float z, float tx, float tz, const float m[4], int& pad_x, int& pad_y);
+
+// The walker held by a bush or a wall: after 90 frames with less than 15 units of progress it walks 60 frames aside (the world direction toward the point turned
+// 70 degrees, the other way each time), then on toward the point. `update` once per frame with the frame count and the position, `aim` gives the point to steer to.
+struct Sidestep {
+    float anchor_x = 0, anchor_z = 0, side = 1;
+    uint64_t anchor_at = 0, side_until = 0;
+    void update(uint64_t at, float x, float z);
+    void aim(uint64_t at, float x, float z, float tx, float tz, float& out_x, float& out_z) const;
+};
+
 // One line of `--control FILE`, the live input of a run: a file the run reads as it grows (`echo "press A 0.3" >> FILE`), so a person or a script can
 // drive the title and look at the result before choosing the next step. Lines: `press KEY DURATION`, `stick X Y DURATION`, `touch X Y DURATION` (held
 // from now, plus a short lead so that the run sees the key go down; DURATION may be frames, `27f`) and `shot FILE` (a window screenshot of the next frame, with `--window`).
@@ -108,9 +148,17 @@ struct ControlCommand {
     // Wait: hold the control file for `timeout` (frames when `timeout_frames`), inputs already started go on; WaitMem: hold it until the word `ref` equals
     // `value`, for at most `timeout` (a timeout is logged, and with `quit_on_timeout` ends the run with exit status 4);
     // Speed: the display and DSP clocks run `speed` times the console's from now on (`--speed` sets the start value; 1 to measure a frame rate);
-    // Clear: drop every scripted input still to come or being held (a battle loop that ended with the battle);
-    // Watch: from now on log every change of the word `ref` with the frame it happened at (a milestone log: the map index of a title)
-    enum class Kind { None, Input, Shot, Stats, Quit, Play, Peek, Poke, Dump, Wait, WaitMem, Watch, Clear, Speed } kind = Kind::None;
+    // Clear: drop every scripted input still to come or being held, gates included (a battle loop that ended with the battle);
+    // Watch: from now on log every change of the word `ref` with the frame it happened at (a milestone log: the map index of a title);
+    // Gate: a script (`file`, in frames) whose clock runs only while every condition of `gate` holds and stands still otherwise, its inputs released
+    // (a walk that waits out a battle, a battle loop, the keys that close a menu); `clear` removes the gates with the other scripted input
+    // Steer: hold the control file and push the circle pad toward the point (`tx`, `tz`) until the position (`ref`, `ref2`: two float words) is within
+    // `radius` of it, for at most `timeout` (a timeout is logged, with `quit_on_timeout` it ends the run as in WaitMem); `pad` is the matrix that turns
+    // a direction in the world (x, z) into the pad's (right, up) as the camera sees it: a title whose pad down walks toward +z has 1 0 0 -1; after the matrix `quit`, then `WORD==VALUE` conditions under which the line is passed at once when one fails (the waypoints of a place after the place has changed), then `while` and conditions that pause it (a fight, a menu)
+    enum class Kind { None, Input, Shot, Stats, Quit, Play, Peek, Poke, Dump, Wait, WaitMem, Watch, Clear, Speed, Gate, Steer } kind = Kind::None;
+    std::vector<GateCond> gate, hold;  // Steer: `gate` skips the line, `hold` pauses it (pad released, timeout stands still) while a condition fails
+    WordRef ref2;
+    float tx = 0, tz = 0, radius = 0, pad[4] = {1, 0, 0, 1};
     uint32_t addr = 0, value = 0, count = 0;
     double speed = 1;
     WordRef ref;

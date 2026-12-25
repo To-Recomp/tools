@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <cstdio>
 #include <cstdlib>
 #include <sstream>
@@ -64,6 +65,44 @@ bool wait_for_word(const WordRef& ref, uint32_t value, double timeout, const std
         if (elapsed() >= timeout) return false;
         poll();
     }
+}
+
+bool gate_open(const std::vector<GateCond>& conds, const std::function<bool(uint32_t, uint32_t&)>& read) {
+    for (const GateCond& c : conds) {
+        uint32_t v = 0;
+        if (!read_word_ref(c.ref, read, v)) return false;
+        float f;
+        std::memcpy(&f, &v, sizeof f);
+        using Op = GateCond::Op;
+        const bool hold = c.op == Op::Eq ? v == c.value : c.op == Op::Ne ? v != c.value : c.op == Op::Lt ? v < c.value : c.op == Op::Gt ? v > c.value
+                          : c.op == Op::FLt ? f < c.fvalue : f > c.fvalue;
+        if (!hold) return false;
+    }
+    return true;
+}
+
+void steer_pad(float x, float z, float tx, float tz, const float m[4], int& pad_x, int& pad_y) {
+    const float dx = tx - x, dz = tz - z, n = std::hypot(dx, dz);
+    const float px = m[0] * dx + m[1] * dz, py = m[2] * dx + m[3] * dz, pn = std::hypot(px, py);
+    if (!(n > 0) || !(pn > 0)) {
+        pad_x = pad_y = 0;
+        return;
+    }
+    pad_x = int(std::lround(ctrhle::kCirclePadMax * px / pn));
+    pad_y = int(std::lround(ctrhle::kCirclePadMax * py / pn));
+}
+
+void Sidestep::update(uint64_t at, float x, float z) {
+    const bool moved = std::hypot(x - anchor_x, z - anchor_z) >= 15;
+    if (at - anchor_at >= 90 && !moved) side_until = at + 60, side = -side;
+    if (at - anchor_at >= 90 || moved) anchor_x = x, anchor_z = z, anchor_at = at;
+}
+
+void Sidestep::aim(uint64_t at, float x, float z, float tx, float tz, float& out_x, float& out_z) const {
+    out_x = tx, out_z = tz;
+    if (at >= side_until) return;
+    const float a = 1.2217f * side, c = std::cos(a), s = std::sin(a), dx = tx - x, dz = tz - z;
+    out_x = x + dx * c - dz * s, out_z = z + dx * s + dz * c;
 }
 
 bool parse_when(const std::string& w, double& value, bool& frames) {
@@ -251,6 +290,24 @@ bool parse_control_line(const std::string& line_in, double now, uint64_t now_fra
         v = uint32_t(n);
         return true;
     };
+    // `WORD==VALUE`, `WORD!=VALUE`, `WORD<VALUE`, `WORD>VALUE` (unsigned), `WORD<fVALUE`, `WORD>fVALUE` (float); WORD is ADDR or *ADDR+OFF
+    auto parse_cond = [&](const std::string& token, GateCond& g) {
+        const size_t at = token.find_first_of("=!<>");
+        if (at == std::string::npos || !parse_word_ref(token.substr(0, at), g.ref)) return false;
+        using Op = GateCond::Op;
+        const std::string op = token.substr(at, 2);
+        std::string val;
+        if (op == "==" || op == "!=") g.op = op[0] == '=' ? Op::Eq : Op::Ne, val = token.substr(at + 2);
+        else if (op == "<f" || op == ">f") g.op = op[0] == '<' ? Op::FLt : Op::FGt, val = token.substr(at + 2);
+        else if (token[at] == '<' || token[at] == '>') g.op = token[at] == '<' ? Op::Lt : Op::Gt, val = token.substr(at + 1);
+        else return false;
+        if (g.op == Op::FLt || g.op == Op::FGt) {
+            char* end = nullptr;
+            g.fvalue = std::strtof(val.c_str(), &end);
+            return !val.empty() && !*end && std::isfinite(g.fvalue);
+        }
+        return number(val, g.value);
+    };
     if (verb == "wait") {
         if (!(in >> a) || (in >> extra) || !parse_when(a, cmd.timeout, cmd.timeout_frames) || cmd.timeout < 0) {
             error = "wait DURATION (seconds, or frames: 600f)";
@@ -265,14 +322,67 @@ bool parse_control_line(const std::string& line_in, double now, uint64_t now_fra
             error = usage;
             return false;
         }
-        if (in >> extra) {
-            if (extra != "quit" || (in >> extra)) {
+        bool pausing = false;
+        while (in >> extra) {  // `quit`, conditions under which the line is skipped (the map the waypoint belongs to), `while` and conditions under which it is paused
+            GateCond g;
+            if (extra == "quit") cmd.quit_on_timeout = true;
+            else if (extra == "while") pausing = true;
+            else if (parse_cond(extra, g)) (pausing ? cmd.hold : cmd.gate).push_back(g);
+            else {
                 error = usage;
                 return false;
             }
-            cmd.quit_on_timeout = true;
         }
         cmd.kind = ControlCommand::Kind::WaitMem;
+        return true;
+    }
+    if (verb == "gate") {
+        const char* usage = "gate FILE WORD OP VALUE ... (WORD: ADDR or *ADDR+OFF glued to OP: == != < > (integers) <f >f (float))";
+        if (!(in >> a)) {
+            error = usage;
+            return false;
+        }
+        while (in >> b) {
+            GateCond g;
+            if (!parse_cond(b, g)) {
+                error = usage;
+                return false;
+            }
+            cmd.gate.push_back(g);
+        }
+        if (cmd.gate.empty()) {
+            error = usage;
+            return false;
+        }
+        cmd.kind = ControlCommand::Kind::Gate;
+        cmd.file = a;
+        return true;
+    }
+    if (verb == "steer") {
+        const char* usage = "steer XWORD ZWORD TX TZ RADIUS TIMEOUT M0 M1 M2 M3 [quit] [WORD==VALUE ...] [while WORD==VALUE ...]";
+        std::string tx, tz, radius, timeout, m[4];
+        auto flt = [](const std::string& t, float& v) {
+            char* end = nullptr;
+            v = std::strtof(t.c_str(), &end);
+            return !t.empty() && !*end && std::isfinite(v);
+        };
+        if (!(in >> a >> b >> tx >> tz >> radius >> timeout >> m[0] >> m[1] >> m[2] >> m[3]) || !parse_word_ref(a, cmd.ref) || !parse_word_ref(b, cmd.ref2) || !flt(tx, cmd.tx) || !flt(tz, cmd.tz) ||
+            !flt(radius, cmd.radius) || cmd.radius < 0 || !parse_when(timeout, cmd.timeout, cmd.timeout_frames) || cmd.timeout < 0 || !flt(m[0], cmd.pad[0]) || !flt(m[1], cmd.pad[1]) || !flt(m[2], cmd.pad[2]) || !flt(m[3], cmd.pad[3])) {
+            error = usage;
+            return false;
+        }
+        bool pausing = false;
+        while (in >> extra) {  // `quit`, conditions under which the line is skipped (the map the waypoint belongs to), `while` and conditions under which it is paused
+            GateCond g;
+            if (extra == "quit") cmd.quit_on_timeout = true;
+            else if (extra == "while") pausing = true;
+            else if (parse_cond(extra, g)) (pausing ? cmd.hold : cmd.gate).push_back(g);
+            else {
+                error = usage;
+                return false;
+            }
+        }
+        cmd.kind = ControlCommand::Kind::Steer;
         return true;
     }
     if (verb == "speed") {
@@ -342,7 +452,7 @@ bool parse_control_line(const std::string& line_in, double now, uint64_t now_fra
         }
         cmd.script_text = verb + " " + a + " " + b + " " + start(c) + " " + c;
     } else {
-        error = "unknown command '" + verb + "' (press, stick, touch, shot, play, clear, speed, wait, waitmem, watch, peek, poke, dump, stats, quit)";
+        error = "unknown command '" + verb + "' (press, stick, touch, shot, play, gate, steer, clear, speed, wait, waitmem, watch, peek, poke, dump, stats, quit)";
         return false;
     }
     // the same checks as a script line: key names, numbers
