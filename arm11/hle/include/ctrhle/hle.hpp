@@ -230,6 +230,8 @@ public:
     const char* gpu_backend_name() const;
     // How many GX display transfers the title has issued so far: its frames, whatever the speed of the model (a title sends one per screen it draws).
     uint64_t display_transfers() const;
+    // The 60 Hz display interrupts raised so far: the console's clock (guest seconds are this over 60), which follows the speed of the model.
+    uint64_t vblanks() const { return vblanks_; }
     // Changes the speed of the display and DSP clocks while the title runs (`Config::clock_speed` sets the start value; control `speed`).
     void set_clock_speed(double speed) { clock_speed_ = speed > 0 ? speed : 1.0; }
     // One line of GPU statistics, with the features a draw asked for that the model does not implement.
@@ -281,6 +283,7 @@ private:
     std::mutex stop_mu_;
     std::condition_variable stop_cv_;
     std::atomic<double> clock_speed_{1.0};
+    std::atomic<uint64_t> vblanks_{0};
     bool stop_ = false;
 };
 

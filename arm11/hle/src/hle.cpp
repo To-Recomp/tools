@@ -136,6 +136,7 @@ Hle::~Hle() {
 }
 
 void Hle::vblank() {
+    vblanks_++;
     std::lock_guard<std::mutex> g(mu_);
     gsp_->vblank();
     hid_->update();

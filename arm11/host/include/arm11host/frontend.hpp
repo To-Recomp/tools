@@ -17,6 +17,12 @@ namespace arm11host {
 // A time on the command line or in a script: seconds ("12.5") or frames with a trailing f ("300f"). False when it is neither (empty, junk, not finite).
 bool parse_when(const std::string& word, double& value, bool& frames);
 
+// The line `--log-speed` prints once per wall second, the same words as the PS2 runner's `--speed` line (tools/ps2_soak.py and tools/arm11_soak.py read both):
+// `[speed] guest S s: F fps, X x real time, P pictures shown`. `vblanks` and `transfers` are the totals so far, `d_vblanks` and `d_transfers` those of the last
+// `wall` seconds: guest seconds are vblanks / 60 (the console's clock, scaled by `--speed`), F the GX display transfers per guest second, X the guest seconds per
+// wall second, P the display transfers per wall second (0 when the title drew nothing: the signal of a hang).
+std::string speed_line(uint64_t vblanks, uint64_t d_vblanks, uint64_t d_transfers, double wall);
+
 class InputScript {
 public:
     void add_key(uint32_t bit, double at, double duration, bool frames = false) { events_.push_back({Kind::Key, at, duration, bit, 0, 0, frames}); }
