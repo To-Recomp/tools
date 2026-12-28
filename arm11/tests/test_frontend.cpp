@@ -368,9 +368,17 @@ void test_gpu_plan() {
         }
 }
 
+void test_speed_line() {
+    // 600 vblanks (10 guest s) in 5 wall s with 300 display transfers: 30 fps, 2x real time, 60 pictures a second
+    CHECK_EQ(speed_line(1200, 600, 300, 5.0), "[speed] guest 20.0 s: 30.0 fps, 2.00x real time, 60.0 pictures shown");
+    // a title that drew nothing for the second: 0 pictures, and no division by zero when the clock stood still
+    CHECK_EQ(speed_line(60, 0, 0, 1.0), "[speed] guest 1.0 s: 0.0 fps, 0.00x real time, 0.0 pictures shown");
+}
+
 }  // namespace
 
 int main() {
+    test_speed_line();
     test_gpu_plan();
     test_parse_when();
     test_control_lines();

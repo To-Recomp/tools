@@ -52,6 +52,7 @@ void usage() {
         "  --wav FILE           write the DSP's final mix (16-bit stereo, 32728 Hz) to FILE as a WAV file\n"
         "  --dump-aac FILE      append the ADTS data of every AAC decode request on the DSP binary pipe to FILE (debugging aid)\n"
         "  --audio              play the DSP's final mix through the default audio device (SDL3; implied by --window, --mute turns it off)\n"
+        "  --log-speed          once per second print `[speed] guest S s: F fps, X x real time, P pictures shown` (stderr; P is 0 while the title draws nothing: a hang)\n"
         "  --mute               no audio device, even with --window\n"
         "  --speed X            run the display and audio clocks X times faster than the console (up to 16; a fast-forward for scripted test runs, frame-timed scripts replay the same, audio is out of pace: use --mute)\n"
         "  --gpu-draws AT N     AT seconds after the start log the next N GPU draws in detail (target, viewport, state, first vertices; debugging aid; repeatable)\n"
@@ -95,7 +96,7 @@ int run(int argc, char** argv, const arm11rt::Program& program) {
     int gpu_threads = -1;
     InputScript script;
     std::vector<std::string> control_paths;
-    bool use_window = false, want_audio = false, mute = false;
+    bool use_window = false, want_audio = false, mute = false, log_speed = false;
     std::string wav_path, aac_dump_path;
     int window_scale = 2;
     GpuMode gpu_mode = GpuMode::Auto;
@@ -170,6 +171,8 @@ int run(int argc, char** argv, const arm11rt::Program& program) {
                 std::fprintf(stderr, "3ds-run: --speed takes a factor above 0 and up to 16\n");
                 return 2;
             }
+        } else if (a == "--log-speed") {
+            log_speed = true;
         } else if (a == "--mute") {
             mute = true;
         } else if (a == "--window") {
@@ -364,6 +367,18 @@ int run(int argc, char** argv, const arm11rt::Program& program) {
     if (wav) kernel.set_audio_sink([](const int16_t* s, uint32_t n) { wav->push(s, n); });
 #endif
     kernel.start_main();
+    if (log_speed)
+        std::thread([] {
+            auto last = std::chrono::steady_clock::now();
+            uint64_t v0 = 0, t0 = 0;
+            for (;;) {
+                std::this_thread::sleep_for(std::chrono::seconds(1));
+                const auto now = std::chrono::steady_clock::now();
+                const uint64_t v = kernel.vblanks(), t = kernel.display_transfers();
+                std::fprintf(stderr, "3ds-run: %s\n", speed_line(v, v - v0, t - t0, std::chrono::duration<double>(now - last).count()).c_str());
+                last = now, v0 = v, t0 = t;
+            }
+        }).detach();
     // input sources: 0 the command line script, 1 the window
     static ctrhle::InputMixer mixer([](const ctrhle::Input& in) { kernel.set_input(in); });
     if (!script.empty()) {

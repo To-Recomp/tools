@@ -105,6 +105,14 @@ void Sidestep::aim(uint64_t at, float x, float z, float tx, float tz, float& out
     out_x = x + dx * c - dz * s, out_z = z + dx * s + dz * c;
 }
 
+std::string speed_line(uint64_t vblanks, uint64_t d_vblanks, uint64_t d_transfers, double wall) {
+    const double guest = double(d_vblanks) / 60.0;
+    char buf[160];
+    std::snprintf(buf, sizeof buf, "[speed] guest %.1f s: %.1f fps, %.2fx real time, %.1f pictures shown", double(vblanks) / 60.0, guest > 0 ? double(d_transfers) / guest : 0.0,
+                  wall > 0 ? guest / wall : 0.0, wall > 0 ? double(d_transfers) / wall : 0.0);
+    return buf;
+}
+
 bool parse_when(const std::string& w, double& value, bool& frames) {
     frames = !w.empty() && w.back() == 'f';
     const std::string digits = frames ? w.substr(0, w.size() - 1) : w;
