@@ -91,12 +91,18 @@ private:
 };
 
 // A guest word named in a control line: `ADDR` is the word at ADDR, `*ADDR+OFF` the word at (the word stored at ADDR) + OFF (a global holding a pointer
-// to an object, then a field of it); numbers are decimal or 0x hex, `+OFF` is optional.
+// to an object, then a field of it). Each further `*` follows one more pointer, with its own `+OFF`: `**ADDR+A+B` is the word at (the word at (the word
+// at ADDR) + A) + B. Numbers are decimal or 0x hex, a trailing `+OFF` may be left out (0).
 struct WordRef {
-    uint32_t addr = 0, offset = 0;
-    bool deref = false;
+    static constexpr int kMaxDepth = 4;
+    uint32_t addr = 0, depth = 0;
+    uint32_t offset[kMaxDepth] = {};
 };
 bool parse_word_ref(const std::string& text, WordRef& ref);
+// The address `ref` names: its pointers followed through `read(address, word)` (false when one of them is in an unmapped address).
+bool resolve_word_ref(const WordRef& ref, const std::function<bool(uint32_t, uint32_t&)>& read, uint32_t& addr);
+// `ref` as it is written in a control line.
+std::string word_ref_name(const WordRef& ref);
 // Reads the word `ref` names through `read(address, word)` (false when an address is unmapped).
 bool read_word_ref(const WordRef& ref, const std::function<bool(uint32_t, uint32_t&)>& read, uint32_t& value);
 // Waits until the word `ref` names equals `value`, calling `poll()` between reads (it sleeps a little); `elapsed()` is the time spent, in the unit of

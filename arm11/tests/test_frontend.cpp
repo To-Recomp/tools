@@ -218,12 +218,12 @@ void test_control_lines() {
     CHECK(parse_control_line("wait 2.5", 0, 0, c, err) && c.timeout == 2.5 && !c.timeout_frames);
     CHECK(!parse_control_line("wait", 0, 0, c, err) && !parse_control_line("wait soon", 0, 0, c, err) && !parse_control_line("wait -3f", 0, 0, c, err));
     CHECK(parse_control_line("waitmem *0x4f5578+0x3dc 649 9000f quit  # Tataroo", 0, 0, c, err) && c.kind == ControlCommand::Kind::WaitMem);
-    CHECK(c.ref.deref && c.ref.addr == 0x4f5578 && c.ref.offset == 0x3dc && c.value == 649 && c.timeout == 9000 && c.timeout_frames && c.quit_on_timeout);
-    CHECK(parse_control_line("waitmem 0x08550020 0x62 30", 0, 0, c, err) && !c.ref.deref && c.ref.addr == 0x08550020 && c.value == 0x62 && !c.timeout_frames && !c.quit_on_timeout);
+    CHECK(c.ref.depth && c.ref.addr == 0x4f5578 && c.ref.offset[0] == 0x3dc && c.value == 649 && c.timeout == 9000 && c.timeout_frames && c.quit_on_timeout);
+    CHECK(parse_control_line("waitmem 0x08550020 0x62 30", 0, 0, c, err) && !c.ref.depth && c.ref.addr == 0x08550020 && c.value == 0x62 && !c.timeout_frames && !c.quit_on_timeout);
     CHECK(!parse_control_line("waitmem 0x1 2", 0, 0, c, err) && !parse_control_line("waitmem 0x1 2 3f later", 0, 0, c, err) && !parse_control_line("waitmem zz 2 3f", 0, 0, c, err));
     // gate: a script played while words hold: equal and different conditions, at least one, each a word reference
     CHECK(parse_control_line("gate walk.txt *0x4f5578+0x3dc==0x139 0x2000!=1  # field, menu closed", 0, 0, c, err) && c.kind == ControlCommand::Kind::Gate && c.file == "walk.txt" && c.gate.size() == 2);
-    CHECK(c.gate[0].ref.deref && c.gate[0].ref.offset == 0x3dc && c.gate[0].value == 0x139 && c.gate[0].op == GateCond::Op::Eq && !c.gate[1].ref.deref && c.gate[1].value == 1 && c.gate[1].op == GateCond::Op::Ne);
+    CHECK(c.gate[0].ref.depth && c.gate[0].ref.offset[0] == 0x3dc && c.gate[0].value == 0x139 && c.gate[0].op == GateCond::Op::Eq && !c.gate[1].ref.depth && c.gate[1].value == 1 && c.gate[1].op == GateCond::Op::Ne);
     CHECK(!parse_control_line("gate walk.txt", 0, 0, c, err) && !parse_control_line("gate", 0, 0, c, err) && !parse_control_line("gate f.txt 0x10=3", 0, 0, c, err) && !parse_control_line("gate f.txt 0x10<fx", 0, 0, c, err) && !parse_control_line("gate f.txt 0x10==x", 0, 0, c, err) && !parse_control_line("gate f.txt ==3", 0, 0, c, err));
     // a gated script: its clock stands still (and nothing is held) while closed, runs from where it stopped when open again
     InputScript walk;
@@ -246,7 +246,7 @@ void test_control_lines() {
     CHECK(parse_control_line("gate f.txt 0x10<f-5.5", 0, 0, c, err) && !gate_open(c.gate, fl));
     CHECK(parse_control_line("gate f.txt 0x10>0x7fffffff 0x14<0x7fffffff", 0, 0, c, err) && gate_open(c.gate, fl));  // as integers the negative float is the larger
     // steer: the line, and the pad that walks toward a point through the camera's matrix
-    CHECK(parse_control_line("steer *0x4fcf7c+0xd8 *0x4fcf7c+0xe0 1200.5 -300 40 1800f 1 0 0 -1 quit", 0, 0, c, err) && c.kind == ControlCommand::Kind::Steer && c.ref.deref && c.ref.offset == 0xd8 && c.ref2.offset == 0xe0);
+    CHECK(parse_control_line("steer *0x4fcf7c+0xd8 *0x4fcf7c+0xe0 1200.5 -300 40 1800f 1 0 0 -1 quit", 0, 0, c, err) && c.kind == ControlCommand::Kind::Steer && c.ref.depth && c.ref.offset[0] == 0xd8 && c.ref2.offset[0] == 0xe0);
     CHECK(c.tx == 1200.5f && c.tz == -300 && c.radius == 40 && c.timeout == 1800 && c.timeout_frames && c.pad[3] == -1 && c.pad[0] == 1 && c.quit_on_timeout);
     CHECK(!parse_control_line("steer 0x1 0x2 3 4 5 600f 1 0 0", 0, 0, c, err) && !parse_control_line("steer 0x1 0x2 3 4 -5 600f 1 0 0 1", 0, 0, c, err) && !parse_control_line("steer 0x1 0x2 x 4 5 600f 1 0 0 1", 0, 0, c, err));
     CHECK(parse_control_line("steer 0x1 0x2 3 4 5 600f 1 0 0 1 *0x4f5578+0x3dc==0x139 quit", 0, 0, c, err) && c.gate.size() == 1 && c.gate[0].value == 0x139 && c.quit_on_timeout);
@@ -296,10 +296,10 @@ void test_control_lines() {
     CHECK(loop.empty() && !loop.at(0, 5).buttons && loop.at(0, 5).circle_y == 0);
     CHECK(parse_control_line("speed 2.5", 0, 0, c, err) && c.kind == ControlCommand::Kind::Speed && c.speed == 2.5);
     CHECK(!parse_control_line("speed", 0, 0, c, err) && !parse_control_line("speed 0", 0, 0, c, err) && !parse_control_line("speed 17", 0, 0, c, err) && !parse_control_line("speed 3f", 0, 0, c, err));
-    CHECK(parse_control_line("watch *0x4f5578+0x3dc", 0, 0, c, err) && c.kind == ControlCommand::Kind::Watch && c.ref.deref && c.ref.offset == 0x3dc);
+    CHECK(parse_control_line("watch *0x4f5578+0x3dc", 0, 0, c, err) && c.kind == ControlCommand::Kind::Watch && c.ref.depth && c.ref.offset[0] == 0x3dc);
     CHECK(!parse_control_line("watch", 0, 0, c, err) && !parse_control_line("watch 0x10 0x20", 0, 0, c, err));
-    CHECK(parse_control_line("peek *0x4f5578+0x3dc 2", 0, 0, c, err) && c.kind == ControlCommand::Kind::Peek && c.ref.deref && c.ref.offset == 0x3dc && c.count == 2);
-    CHECK(parse_control_line("peek 0x08000000 4", 0, 0, c, err) && !c.ref.deref && c.ref.addr == 0x08000000);
+    CHECK(parse_control_line("peek *0x4f5578+0x3dc 2", 0, 0, c, err) && c.kind == ControlCommand::Kind::Peek && c.ref.depth && c.ref.offset[0] == 0x3dc && c.count == 2);
+    CHECK(parse_control_line("peek 0x08000000 4", 0, 0, c, err) && !c.ref.depth && c.ref.addr == 0x08000000);
     CHECK(!parse_control_line("peek *0x10+ 2", 0, 0, c, err) && !parse_control_line("peek 0x10", 0, 0, c, err));
     // refusals say what is wrong and keep nothing
     CHECK(!parse_control_line("press A", 0, 0, c, err) && err.find("press KEY DURATION") != std::string::npos);
@@ -319,15 +319,29 @@ void test_word_waits() {
         return false;
     };
     WordRef ref;
-    CHECK(parse_word_ref("*0x1000+0x10", ref) && ref.deref && ref.addr == 0x1000 && ref.offset == 0x10);
-    CHECK(parse_word_ref("0x2010", ref) && !ref.deref);
-    CHECK(parse_word_ref("*4096", ref) && ref.deref && ref.offset == 0 && ref.addr == 4096);
+    CHECK(parse_word_ref("*0x1000+0x10", ref) && ref.depth == 1 && ref.addr == 0x1000 && ref.offset[0] == 0x10);
+    CHECK(parse_word_ref("0x2010", ref) && !ref.depth);
+    CHECK(parse_word_ref("*4096", ref) && ref.depth == 1 && ref.offset[0] == 0 && ref.addr == 4096);
+    CHECK(parse_word_ref("**0x1000+0xc4+0x2a4", ref) && ref.depth == 2 && ref.offset[0] == 0xc4 && ref.offset[1] == 0x2a4 && word_ref_name(ref) == "**0x1000+0xc4+0x2a4");
+    CHECK(!parse_word_ref("*0x10+1+2", ref) && !parse_word_ref("*****0x10", ref));
     CHECK(!parse_word_ref("", ref) && !parse_word_ref("*", ref) && !parse_word_ref("0x2010+4", ref) && !parse_word_ref("*0x10+x", ref) && !parse_word_ref("*0x10+4z", ref));
     uint32_t v = 0;
     parse_word_ref("*0x1000+0x10", ref);
     CHECK(read_word_ref(ref, read, v) && v == 7);
     parse_word_ref("*0x1004+0x10", ref);
     CHECK(!read_word_ref(ref, read, v));  // the pointer's own address is unmapped
+    // two pointers deep: 0x1000 -> 0x2000, 0x2000+0x8 -> 0x3000, the word is at 0x3000+0x4; a null pointer on the way reads nothing
+    uint32_t inner = 0x3000;
+    const auto chain = [&](uint32_t a, uint32_t& w) {
+        if (a == 0x1000) return w = 0x2000, true;
+        if (a == 0x2008) return w = inner, true;
+        if (a == 0x3004) return w = 42, true;
+        return false;
+    };
+    parse_word_ref("**0x1000+0x8+0x4", ref);
+    CHECK(read_word_ref(ref, chain, v) && v == 42);
+    inner = 0;
+    CHECK(!read_word_ref(ref, chain, v));
     // the word reaches its value after 3 polls: the wait returns true before the timeout
     parse_word_ref("*0x1000+0x10", ref);
     double t = 0;

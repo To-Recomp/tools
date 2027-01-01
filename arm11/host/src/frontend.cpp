@@ -31,30 +31,50 @@ ctrhle::Input InputScript::at(double seconds, uint64_t frames) const {
 }
 
 bool parse_word_ref(const std::string& text, WordRef& ref) {
-    const bool deref = !text.empty() && text[0] == '*';
-    const char* s = text.c_str() + (deref ? 1 : 0);
+    WordRef r;
+    const char* s = text.c_str();
+    for (; *s == '*'; s++)
+        if (++r.depth > WordRef::kMaxDepth) return false;
     char* end = nullptr;
     const unsigned long long a = std::strtoull(s, &end, 0);
     if (end == s || a > 0xffffffffull) return false;
-    unsigned long long off = 0;
-    if (deref && *end == '+') {
+    r.addr = uint32_t(a);
+    for (uint32_t i = 0; i < r.depth && *end == '+'; i++) {
         const char* o = end + 1;
-        off = std::strtoull(o, &end, 0);
+        const unsigned long long off = std::strtoull(o, &end, 0);
         if (end == o || off > 0xffffffffull) return false;
+        r.offset[i] = uint32_t(off);
     }
     if (*end) return false;
-    ref = WordRef{uint32_t(a), uint32_t(off), deref};
+    ref = r;
+    return true;
+}
+
+bool resolve_word_ref(const WordRef& ref, const std::function<bool(uint32_t, uint32_t&)>& read, uint32_t& addr) {
+    addr = ref.addr;
+    for (uint32_t i = 0; i < ref.depth; i++) {
+        uint32_t p = 0;
+        if (!read(addr, p)) return false;
+        addr = p + ref.offset[i];
+    }
     return true;
 }
 
 bool read_word_ref(const WordRef& ref, const std::function<bool(uint32_t, uint32_t&)>& read, uint32_t& value) {
-    uint32_t addr = ref.addr;
-    if (ref.deref) {
-        uint32_t p = 0;
-        if (!read(addr, p)) return false;
-        addr = p + ref.offset;
+    uint32_t addr = 0;
+    return resolve_word_ref(ref, read, addr) && read(addr, value);
+}
+
+std::string word_ref_name(const WordRef& ref) {
+    char buf[16];
+    std::string name(ref.depth, '*');
+    std::snprintf(buf, sizeof buf, "0x%x", ref.addr);
+    name += buf;
+    for (uint32_t i = 0; i < ref.depth; i++) {
+        std::snprintf(buf, sizeof buf, "+0x%x", ref.offset[i]);
+        name += buf;
     }
-    return read(addr, value);
+    return name;
 }
 
 bool wait_for_word(const WordRef& ref, uint32_t value, double timeout, const std::function<bool(uint32_t, uint32_t&)>& read, const std::function<double()>& elapsed,

@@ -85,8 +85,8 @@ int run(int argc, char** argv, const arm11rt::Program& program) {
     double timeout = 0, speed = 1.0;
     std::vector<std::pair<double, std::string>> shots;
     struct Peek {
-        uint32_t addr, words, offset;
-        bool deref;
+        WordRef ref;
+        uint32_t words;
     };
     std::vector<Peek> peeks;
     std::vector<std::pair<double, uint32_t>> draw_logs;
@@ -122,12 +122,12 @@ int run(int argc, char** argv, const arm11rt::Program& program) {
             dumps.push_back({uint32_t(std::strtoul(argv[i + 1], nullptr, 0)), uint32_t(std::strtoul(argv[i + 2], nullptr, 0)), argv[i + 3]});
             i += 3;
         } else if (a == "--peek" && i + 2 < argc) {
-            const char* t = argv[i + 1];
-            const bool deref = *t == '*';  // *ADDR+OFF: the words at (the word at ADDR) + OFF
-            char* end = nullptr;
-            const uint32_t addr = uint32_t(std::strtoul(deref ? t + 1 : t, &end, 0));
-            const uint32_t off = deref && *end == '+' ? uint32_t(std::strtoul(end + 1, nullptr, 0)) : 0;
-            peeks.push_back(Peek{addr, uint32_t(std::atoi(argv[i + 2])), off, deref});
+            WordRef ref;
+            if (!parse_word_ref(argv[i + 1], ref)) {
+                std::fprintf(stderr, "3ds-run: bad --peek address %s\n", argv[i + 1]);
+                return 2;
+            }
+            peeks.push_back(Peek{ref, uint32_t(std::atoi(argv[i + 2]))});
             i += 2;
         } else if (a == "--press" && i + 3 < argc) {
             const uint32_t bit = ctrhle::key_bit(argv[i + 1]);
@@ -509,9 +509,7 @@ int run(int argc, char** argv, const arm11rt::Program& program) {
                             for (;;) {
                                 uint32_t v = 0;
                                 if (read_word_ref(ref, read, v) && (!have || v != last)) {
-                                    char name[48];
-                                    std::snprintf(name, sizeof name, ref.deref ? "*0x%x+0x%x" : "0x%x", ref.addr, ref.offset);
-                                    std::fprintf(stderr, "3ds-run: watch %s: %s0x%08x at frame %llu\n", name, have ? "" : "first ", v, (unsigned long long)kernel.display_transfers());
+                                    std::fprintf(stderr, "3ds-run: watch %s: %s0x%08x at frame %llu\n", word_ref_name(ref).c_str(), have ? "" : "first ", v, (unsigned long long)kernel.display_transfers());
                                     last = v, have = true;
                                 }
                                 std::this_thread::sleep_for(std::chrono::milliseconds(2));
@@ -555,7 +553,7 @@ int run(int argc, char** argv, const arm11rt::Program& program) {
                         gates.clear();
                     }
                     else if (cmd.kind == ControlCommand::Kind::Speed) kernel.set_speed(cmd.speed), std::fprintf(stderr, "3ds-run: control: speed %g\n", cmd.speed);
-                    else if (cmd.kind == ControlCommand::Kind::Peek) kernel.peek(cmd.ref.addr, cmd.count, cmd.ref.deref, cmd.ref.offset);
+                    else if (cmd.kind == ControlCommand::Kind::Peek) kernel.peek(cmd.ref, cmd.count);
                     else if (cmd.kind == ControlCommand::Kind::Poke) kernel.poke(cmd.addr, cmd.value);
                     else if (cmd.kind == ControlCommand::Kind::Dump) kernel.dump(cmd.addr, cmd.count, cmd.file);
                     else if (cmd.kind == ControlCommand::Kind::Stats) {
@@ -597,7 +595,7 @@ int run(int argc, char** argv, const arm11rt::Program& program) {
             for (const auto& s : shots) {
                 std::this_thread::sleep_until(t0 + std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double>(s.first)));
                 if (!s.second.empty()) kernel.screenshot(s.second);
-                for (const auto& p : peeks) kernel.peek(p.addr, p.words, p.deref, p.offset);
+                for (const auto& p : peeks) kernel.peek(p.ref, p.words);
             }
         });
         shooter.detach();
