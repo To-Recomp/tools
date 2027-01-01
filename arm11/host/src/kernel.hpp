@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "arm11/container.hpp"
+#include "arm11host/frontend.hpp"
 #include "ctrhle/hle.hpp"
 #include "arm11rt/ops.hpp"
 
@@ -149,7 +150,8 @@ public:
     // (size, share of non-black pixels). False when the title has not handed over a framebuffer yet.
     bool screenshot(const std::string& file);
     // Logs `words` guest words from `addr` (a debugging aid: what a polling thread is waiting for).
-    void peek(uint32_t addr, uint32_t words, bool deref = false, uint32_t offset = 0);
+    void peek(uint32_t addr, uint32_t words);
+    void peek(const WordRef& ref, uint32_t words);  // the words at the address `ref` names
     // Writes the word `value` at guest `addr` (control `poke`: a debugging aid, e.g. to set a story flag); false when the address is not mapped writable.
     bool poke(uint32_t addr, uint32_t value);
     // Reads the guest word at `addr`; false when it is not mapped (control `waitmem`).

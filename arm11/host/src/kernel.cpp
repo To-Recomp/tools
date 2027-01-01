@@ -274,16 +274,7 @@ bool Kernel::screenshot(const std::string& file) {
     return any;
 }
 
-void Kernel::peek(uint32_t addr, uint32_t words, bool deref, uint32_t offset) {
-    if (deref) {
-        uint32_t p = 0;
-        if (!sys_.mem.read(addr, &p, 4)) {
-            hostlog(sys_, "peek *0x%08x: unmapped", addr);
-            return;
-        }
-        hostlog(sys_, "peek *0x%08x = 0x%08x", addr, p);
-        addr = p + offset;
-    }
+void Kernel::peek(uint32_t addr, uint32_t words) {
     std::string line;
     char b[16];
     for (uint32_t i = 0; i < words; i++) {
@@ -296,6 +287,17 @@ void Kernel::peek(uint32_t addr, uint32_t words, bool deref, uint32_t offset) {
         line += b;
     }
     hostlog(sys_, "peek 0x%08x:%s", addr, line.c_str());
+}
+
+void Kernel::peek(const WordRef& ref, uint32_t words) {
+    uint32_t addr = 0;
+    const auto read = [this](uint32_t a, uint32_t& v) { return read_word(a, v); };
+    if (!resolve_word_ref(ref, read, addr)) {
+        hostlog(sys_, "peek %s: unmapped", word_ref_name(ref).c_str());
+        return;
+    }
+    if (ref.depth) hostlog(sys_, "peek %s = 0x%08x", word_ref_name(ref).c_str(), addr);
+    peek(addr, words);
 }
 
 bool Kernel::poke(uint32_t addr, uint32_t value) {
